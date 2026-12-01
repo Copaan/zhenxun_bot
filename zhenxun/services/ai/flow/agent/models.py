@@ -48,6 +48,8 @@ class AgentState(BaseModel):
 
     _origin_msg_len: int = PrivateAttr(default=0)
     """进入循环时的消息历史长度，用于增量保存记忆"""
+    _omitted_history: set[int] = PrivateAttr(default_factory=set)
+    """本次运行的请求视图已裁去的旧消息位置，不修改原始历史。"""
     _pending_input: LLMMessage | None = PrivateAttr(default=None)
     """含媒体的本轮输入，执行后与回复一起写入记忆，以便保存媒体转换出的文字"""
     _input: LLMMessage | None = PrivateAttr(default=None)

@@ -158,6 +158,7 @@ class ChatHistory(Model):
             ("user_id", "group_id"),
             ("bot_id", "group_id", "create_time"),
             ("bot_id", "create_time"),
+            ("is_bot", "create_time"),
         ]
 
     @staticmethod

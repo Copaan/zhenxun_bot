@@ -260,9 +260,12 @@ class InMemoryChatContext(BaseChatContext):
         """初始化内存聊天上下文"""
         self._messages: dict[str, list[LLMMessage]] = {}
 
-    async def get_messages(self, session_id: str) -> list[LLMMessage]:
+    async def get_messages(
+        self, session_id: str, *, limit: int | None = None
+    ) -> list[LLMMessage]:
         """获取指定会话的所有短期历史消息"""
-        return visible_messages(list(self._messages.get(session_id, [])))
+        rows = self._messages.get(session_id, [])
+        return visible_messages(list(rows[-limit:] if limit else rows))
 
     async def add_messages(self, session_id: str, messages: list[LLMMessage]) -> None:
         """向指定会话中追加历史消息，消息时间保持严格递增"""
@@ -320,10 +323,12 @@ class DatabaseChatContext(BaseChatContext):
 
         return database_ready()
 
-    async def get_messages(self, session_id: str) -> list[LLMMessage]:
+    async def get_messages(
+        self, session_id: str, *, limit: int | None = None
+    ) -> list[LLMMessage]:
         """获取最新摘要及其之后的消息"""
         if not self._ready():
-            return await self._memory.get_messages(session_id)
+            return await self._memory.get_messages(session_id, limit=limit)
         model = self._model()
         query = model.filter(session_id=session_id, is_summary=False)
         summary = (
@@ -337,7 +342,9 @@ class DatabaseChatContext(BaseChatContext):
                 gap = summary.created_at.timestamp() - until
                 bound = summary.created_at - datetime.timedelta(seconds=gap + 1)
                 query = query.filter(created_at__gte=bound)
-        rows = list(reversed(await query.order_by("-id").limit(1000)))
+        rows = list(
+            reversed(await query.order_by("-id").limit(min(limit or 1000, 1000)))
+        )
         messages = [_row_to_message(row) for row in rows]
         if summary:
             messages.insert(0, _row_to_message(summary))

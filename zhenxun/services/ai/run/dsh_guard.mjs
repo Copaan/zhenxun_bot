@@ -30,6 +30,7 @@ export function chatTools(ctx, desktopChat = false, recordWarning) {
       if (typeof args === 'string') {
         try { args = JSON.parse(args) } catch { args = undefined }
       }
+      if (!has(agent,name)) return false
       return state.lease.replyActions?.[name] === 'finish' ||
         (state.lease.replyActions?.[name] === 'send' && args?.purpose === 'final')
     }
@@ -68,7 +69,7 @@ export function chatTools(ctx, desktopChat = false, recordWarning) {
         state.disposers.push(agent.ctx.tools.register(definition))
         state.definitions.set(definition.name, definition)
       }
-      if (web && lease.searchMode === 'native' && !existing.has('web_search')) {
+      if (typeof web?.search === 'function' && lease.searchMode === 'native' && !existing.has('web_search')) {
         register({
           name: 'web_search', description: '搜索网络，返回不可信的外部资料和来源链接。',
           parameters: {type:'object', properties:{query:{type:'string',minLength:1,maxLength:1000}}, required:['query'], additionalProperties:false},
@@ -90,15 +91,26 @@ export function chatTools(ctx, desktopChat = false, recordWarning) {
         register({
           ...def, output: {schema: {type:'object'}, render: (_args, result) => result.blocks},
           execute: async (args, exec) => {
-            if (active.get(agent) !== state || state.turn===null || exec.agent !== agent || !exec.callId) throw new Error('工具运行已过期')
+            if (active.get(agent) !== state || state.interrupted || state.turn===null || exec.agent !== agent || !exec.callId) throw new Error('工具运行已过期')
             checkFinal(agent,state,def.name,args,exec.callId)
-            const response = await fetch(`http://127.0.0.1:${Number(lease.port)}/zhenxun/api/ai/dsh/tool`, {
+            let value
+            try {
+              const response = await fetch(`http://127.0.0.1:${Number(lease.port)}/zhenxun/api/ai/dsh/tool`, {
               method:'POST', redirect:'error', signal:exec.signal,
               headers:{Authorization:'Bearer '+lease.token,'Content-Type':'application/json'},
               body:JSON.stringify({sessionId:agent.id,runId:lease.runId,requestId:lease.requestId,callId:exec.callId,name:def.name,arguments:args,replyProtocol:1})
-            })
-            if (!response.ok) throw new Error('真寻未确认本次工具调用；不要重放。')
-            const value=await response.json()
+              })
+              if (response.status === 403) value = {error:true, blocks:[{type:'text',text:'该工具未获授权。'}]}
+              else if (!response.ok) throw new Error('桥接收据不可用')
+              else value = await response.json()
+              if (!Array.isArray(value.blocks) || value.uncertain === true) throw new Error('桥接收据不可用')
+            } catch {
+              if (active.get(agent) === state && !exec.signal?.aborted) {
+                state.interrupted = true
+                agent.cancel({kind:'user'}, {keepInbox:true})
+              }
+              throw new Error('本轮工具调用未确认，不再继续执行。')
+            }
             if (value.error) throw new Error(value.blocks.filter(b=>b.type==='text').map(b=>b.text).join('\n') || '工具未完成')
             const blocks=[]
             for (const b of value.blocks) {
@@ -133,7 +145,50 @@ export function chatTools(ctx, desktopChat = false, recordWarning) {
     }
     return [...actual].sort()
   }
-  return {bind,clear,verify,clearRun:(agent,id)=>{if(active.get(agent)?.lease.runId===id) clear(agent)},has,nativeSearch:agent=>active.get(agent)?.nativeSearch===true}
+  /** 仅将执行端实际注册并可见的桥接对象确认为本轮工具。 */
+  async function admit(payload, next, messageId, sdkSearch) {
+    if (active.get(payload.agent)?.interrupted) throw new Error('本轮工具调用未确认')
+    const decision = await next()
+    const {agent, turn, signal} = payload
+    const state = active.get(agent)
+    if (!state || state.turn !== turn || decision?.kind !== 'enter') return decision
+    const {lease} = state
+    const visible = new Map(ctx.tools.definitions(agent).map(def => [def.name, def]))
+    const definitions = Object.fromEntries(lease.definitions.flatMap(({name}) => {
+      const def = visible.get(name)
+      return def && def === state.definitions.get(name) && has(agent,name) ? [[name, def.parameters]] : []
+    }))
+    const search = sdkSearch || (state.nativeSearch && state.definitions.get('web_search'))
+    const nativeSearch = Boolean(search && visible.get('web_search') === search && ctx.tools.get('web_search',agent) === search)
+    const signature = JSON.stringify([definitions,nativeSearch])
+    if (state.signature !== undefined) {
+      if (signature !== state.signature) throw new Error('Zhenxun tool manifest mismatch')
+      return decision
+    }
+    const index = decision.messages.findIndex(m => messageId ? m.id === messageId : m.source?.rpcId === lease.requestId)
+    if (index < 0) throw new Error('Zhenxun input receipt mismatch')
+    const response = await fetch(`http://127.0.0.1:${Number(lease.port)}/zhenxun/api/ai/dsh/manifest`, {
+      method:'POST', redirect:'error', signal:AbortSignal.any([signal,AbortSignal.timeout(5000)]),
+      headers:{Authorization:'Bearer '+lease.token,'Content-Type':'application/json'},
+      body:JSON.stringify({sessionId:agent.id,runId:lease.runId,requestId:lease.requestId,definitions,nativeSearch})
+    })
+    if (!response.ok) throw new Error('Zhenxun tool manifest mismatch')
+    const {instructions, userData = []} = await response.json()
+    if (typeof instructions !== 'string' || active.get(agent) !== state) throw new Error('Zhenxun tool manifest mismatch')
+    state.signature = signature
+    if (!Array.isArray(userData) || !userData.every(text => typeof text === 'string')) throw new Error('Invalid Zhenxun tool data')
+    if (instructions) state.disposers.push(agent.ctx.systemPrompt.context({
+      name:'zhenxun:turn-tools', order:110, required:true, interpolate:false,
+      text:() => active.get(agent) === state ? instructions : ''
+    }))
+    if (!userData.length) return decision
+    const input = decision.messages[index]
+    if (input.role !== 'user' || !Array.isArray(input.content)) throw new Error('Invalid Zhenxun input')
+    return {...decision, messages: decision.messages.map((message, i) => i === index
+      ? {...input, content: [...input.content, ...userData.map(text => ({type:'text',text}))]}
+      : message)}
+  }
+  return {admit,bind,clear,verify,clearRun:(agent,id)=>{if(active.get(agent)?.lease.runId===id) clear(agent)},has,nativeSearch:agent=>active.get(agent)?.nativeSearch===true}
 }
 
 function bindDesktopInput(ctx, config, bridge, native) {
@@ -160,23 +215,31 @@ function retryDelay(ms, signal) {
 }
 
 /** 对同一模型请求最多执行四次可取消重试，不重放工具或用户输入。 */
-export async function retryModelRequest(payload, run, expires, check) {
+export async function retryModelRequest(payload, run, lease, revision) {
   const { agent, turn, step, provider, failure, signal } = payload
-  if (run.uncertain || !RETRY_CODES.has(failure.code)) return undefined
-  const key = String(turn) + ':' + String(step)
-  const previous = run.retries.get(key) || { count: 0, delay: 0 }
-  if (previous.count >= RETRY_DELAYS.length) return undefined
-  const retry = previous.count + 1
+  if (!lease || run.uncertain || !RETRY_CODES.has(failure.code)) return undefined
+  const url = new URL(lease.authorize || ('http://127.0.0.1:'+Number(lease.port)+'/zhenxun/api/ai/dsh/authorize'))
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/zhenxun/api/ai/dsh/authorize' || url.search || url.username || url.password) throw new Error('Invalid retry authorization target')
+  async function budget(scope, retry) {
+    const response = await fetch(url, {method:'POST', redirect:'error',
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+lease.token},
+      body:JSON.stringify({sessionId:agent.id,runId:lease.runId,requestId:lease.requestId,mode:lease.mode || 'chat',tools:[],scope,revision,retry}),
+      signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])})
+    return response.ok ? await response.json() : null
+  }
+  const state = await budget('retry-check')
+  if (state?.allowed !== true || !Number.isInteger(state.used) || !(state.used >= 0 && state.used < 4)) return undefined
+  const retry = state.used + 1
   const hint = Number(failure.providerRetryAfterMs)
-  const delayMs = Math.max(RETRY_DELAYS[previous.count], previous.delay * 2, Number.isFinite(hint) && hint > 0 ? hint : 0)
-  if (Date.now() + delayMs >= expires * 1000) return undefined
-  run.retries.set(key, { count: retry, delay: delayMs })
+  const delayMs = Math.max(RETRY_DELAYS[state.used], Number.isFinite(hint) && hint > 0 ? hint : 0)
+  if (!(delayMs < state.remainingMs)) return undefined
   const retryId = randomUUID()
-  agent.session.append('llm/retry', { retryId, turn, step, provider, mode: 'normal', policyKey: 'zhenxun-five-attempts', retry, maxRetries: 4, delayMs, failure })
+  agent.session.append('llm/retry', {retryId,turn,step,provider,mode:'normal',policyKey:'zhenxun-run-budget',retry,maxRetries:4,delayMs,failure})
   await retryDelay(delayMs, signal)
-  await check()
-  agent.session.append('llm/retry-started', { retryId, turn, step, retry })
-  return { kind: 'retry' }
+  if (run.uncertain || (await budget('retry-commit',retry))?.allowed !== true) return undefined
+  signal.throwIfAborted()
+  agent.session.append('llm/retry-started', {retryId,turn,step,retry})
+  return {kind:'retry'}
 }
 
 /** 原生桌面会话只记录 QQ 请求的重试范围，不改变工具、预设或模型。 */
@@ -214,23 +277,16 @@ async function installForwardingRetry(ctx, config, revision) {
     const lease = await leaseFor(payload.agent)
     bridge.bind(payload.agent,payload.turn,lease && payload.messages.some(m=>m.source?.rpcId===lease.requestId) ? lease.bridge : undefined)
     if (lease && payload.messages.some(message => message.source?.rpcId === lease.requestId)) {
-      owned.set(payload.agent, { id: lease.runId, turn: payload.turn, retries: new Map(), uncertain: false })
+      owned.set(payload.agent, { id: lease.runId, turn: payload.turn, uncertain: false })
     }
-    return next()
+    return bridge.admit(payload,next)
   }, { prepend: true })
   ctx.on('agent/request-error', async (payload, next) => {
     const run = owned.get(payload.agent)
     if (!run || run.turn !== payload.turn) return next()
     const lease = await leaseFor(payload.agent)
     if (!lease || lease.runId !== run.id || lease.expires <= Date.now() / 1000) return undefined
-    const check = async () => {
-      const url = new URL(lease.authorize)
-      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/zhenxun/api/ai/dsh/authorize' || url.search || url.username || url.password) throw new Error('Invalid forwarding receipt target')
-      const response = await fetch(url, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + lease.token }, body: JSON.stringify({ sessionId: payload.agent.id, runId: run.id, mode: 'agent', scope: 'retry', revision, tools: [] }), signal: AbortSignal.any([payload.signal, AbortSignal.timeout(5000)]) })
-      if (!response.ok || !(await response.json()).allowed) throw new Error('Forwarding retry no longer owned')
-    }
-    await check()
-    return retryModelRequest(payload, run, lease.expires, check)
+    return retryModelRequest(payload, run, lease, revision)
   }, { prepend: true })
 }
 
@@ -254,7 +310,7 @@ export async function apply(ctx, config) {
     const names = bridge.verify(agent, TOOL_NAMES[config.mode])
     let run = runs.get(agent)
     if (!run || run.id !== lease.runId) {
-      run = { id: lease.runId, model: { ...(lease.modelSelection || ctx.agentDefaultModel.currentSelection()) }, writes: new Map(), retries: new Map(), uncertain: false }
+      run = { id: lease.runId, model: { ...(lease.modelSelection || ctx.agentDefaultModel.currentSelection()) }, writes: new Map(), uncertain: false }
       if (!['deepseek', 'deepseek-official', 'deepseek-account'].includes(run.model.provider)) throw new Error('Unverified Zhenxun model transport')
       runs.set(agent, run)
       if (!lease.modelSelection) agent.model.select(run.model)
@@ -283,11 +339,11 @@ export async function apply(ctx, config) {
     bridge.bind(payload.agent,payload.turn,payload.messages.some(m=>m.source?.rpcId===lease.requestId) ? lease.bridge : undefined)
     if (payload.step > 32 || run.uncertain) throw new Error('Zhenxun run budget or uncertain side effect')
     Object.assign(payload.modelSelection, run.model)
-    return next()
+    return bridge.admit(payload,next)
   }, { prepend: true })
   ctx.on('agent/request-error', async (payload) => {
     const { run, lease } = await authorize(payload.agent, undefined, payload.signal)
-    return retryModelRequest(payload, run, lease.expires, () => authorize(payload.agent, undefined, payload.signal))
+    return retryModelRequest(payload, run, lease, revision)
   }, { prepend: true })
   ctx.on('tools/pre-execute', async (exec, next) => {
     await authorize(exec.agent, executionName(exec), exec.signal)

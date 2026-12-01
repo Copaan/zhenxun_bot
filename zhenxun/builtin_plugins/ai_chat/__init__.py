@@ -2,7 +2,7 @@ import asyncio
 import time
 from typing import Any
 
-from nonebot import on_message
+from nonebot import on_message, on_notice
 from nonebot.adapters import Bot, Event
 from nonebot.plugin import PluginMetadata
 from nonebot.typing import T_State
@@ -19,16 +19,23 @@ from zhenxun.models.ai_token_usage import AITokenUsage
 from zhenxun.services.ai.context.memory.storage import HISTORY_RETAIN
 from zhenxun.services.ai.run.context import NoneBotDeps
 from zhenxun.services.ai.run.dsh import DshRuntime
-from zhenxun.services.ai.utils.runtime import ContextUtils
+from zhenxun.services.ai.utils.runtime import ChatAddress, ContextUtils
 from zhenxun.services.log import logger
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 from zhenxun.utils.message import MessageUtils
 
-from ._buffer import AtWaiter, ChatBuffer, ChatLine, sender_name, summarize
+from ._buffer import (
+    AtWaiter,
+    ChatBuffer,
+    ChatLine,
+    sender_name,
+    source_message_id,
+    summarize,
+)
 from ._data_source import MODULE, AIChatManager, is_blank, strip_slash
 from ._memory import Memory
 from ._proactive import PROACTIVE_KEY, Proactive
-from ._reply import quote_reply
+from ._reply import quote_reply, reply_to_event
 from ._steal import Steal
 from ._tasks import AITasks, register_task_job
 from .config import CONFIGS
@@ -71,23 +78,41 @@ async def _with_reply(bot: Bot, event: Event, message: UniMessage) -> UniMessage
     返回:
         UniMessage: 带引用的消息副本，没有引用时为原消息
     """
-    if getattr(event, "reply", None) is None or message.has(Reply):
-        return message
-    try:
-        return await UniMessage(message).attach_reply(event, bot)
-    except SerializeFailed:
-        return message
+    from nonebot.adapters.qq.event import GroupMessageCreateEvent
+
+    if getattr(event, "reply", None) is not None and not message.has(Reply):
+        try:
+            message = await UniMessage(message).attach_reply(event, bot)
+        except SerializeFailed:
+            pass
+    if isinstance(event, GroupMessageCreateEvent) and message.has(Reply):
+        address = ChatAddress.resolve(bot, event)
+        target = (
+            ChatBuffer.reply_id(bot.self_id, address.group, event, message)
+            if address and address.group
+            else None
+        )
+        # msg_idx 不能作为工具可读取的消息 ID 暴露。
+        return UniMessage(
+            [
+                *([Reply(target)] if target else []),
+                *(s for s in message if not isinstance(s, Reply)),
+            ]
+        )
+    return message
 
 
 async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) -> bool:
     """供模糊词条判断定向唤醒，不消费补问、不登记消息或触发插话。"""
     from ._commands import command_text
 
+    if not ChatAddress.resolve(bot, event):
+        return False
     deps = NoneBotDeps(bot=bot, event=event)
     group = ContextUtils.extract_group_id(deps)
     user = ContextUtils.extract_user_id(deps) or ""
     if group:
-        if await AIChatManager.blocked(bot, group, user):
+        if await AIChatManager.blocked(bot, group, user, event=event):
             return False
         if AtWaiter.pending(bot.self_id, group, user):
             return True
@@ -106,7 +131,7 @@ async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) ->
 
 
 async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool:
-    if not message:
+    if not message or not (address := ChatAddress.resolve(bot, event)):
         return False
     from ._commands import command_text
 
@@ -118,35 +143,72 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
     line = None
     if group_id:
         user_id = ContextUtils.extract_user_id(deps) or ""
-        if await AIChatManager.blocked(bot, group_id, user_id):
+        if await AIChatManager.blocked(bot, group_id, user_id, event=event):
             return False
-        message_id = getattr(event, "message_id", None)
         line = ChatLine(
-            str(message_id) if message_id is not None else None,
+            source_message_id(event),
             user_id,
             sender_name(event, user_id),
             summarize(message),
             time.time(),
+            reply_to=ChatBuffer.reply_id(bot.self_id, group_id, event, message),
+            message_index=ChatBuffer.message_index(event),
+            native_user=address.native_user,
         )
         ChatBuffer.record(bot.self_id, group_id, line)
+        if line.reply_to and (claim := Proactive.active(bot, group_id)):
+            Proactive.note_reply(claim, line)
         state["ai_chat_anchor"] = line.sequence
-        Proactive.wake(bot.self_id, group_id)
+        Proactive.wake(bot, group_id)
         await Steal.observe(bot, group_id, user_id, message)
         if AtWaiter.feed(bot.self_id, group_id, user_id, message, line.message_id):
             return False
     if await AIChatManager.should_reply(event, message, group_id, bot):
         if group_id and line:
-            Proactive.answered(bot.self_id, group_id)
+            Proactive.answered(bot, group_id)
             if event.is_tome() and is_blank(strip_slash(message)):
                 AtWaiter.expect(bot.self_id, group_id, line.user_id, line.message_id)
         return True
     if not group_id or not line or not line.text:
         return False
-    Proactive.observe(bot.self_id, group_id, line)
-    if (hint := await Proactive.decide(bot, group_id)) is not None:
+    Proactive.observe(bot, group_id, line)
+    if (hint := await Proactive.decide(bot, group_id, line)) is not None:
         state[PROACTIVE_KEY] = hint
         return True
     return False
+
+
+async def _group_recall(event: Event, state: T_State) -> bool:
+    from nonebot.adapters.onebot.v11 import GroupRecallNoticeEvent
+    from nonebot.adapters.qq.event import DirectMessageDeleteEvent, MessageDeleteEvent
+
+    if isinstance(event, GroupRecallNoticeEvent):
+        address = str(event.group_id), str(event.message_id)
+    elif isinstance(event, MessageDeleteEvent) and not isinstance(
+        event, DirectMessageDeleteEvent
+    ):
+        address = event.message.channel_id, event.message.id
+    else:
+        return False
+    state["ai_chat_recall"] = address
+    return True
+
+
+@on_notice(rule=_group_recall, priority=1, block=False).handle()
+async def _withdraw(bot: Bot, state: T_State):
+    group, message_id = state["ai_chat_recall"]
+    from zhenxun.utils.platform import PlatformUtils
+
+    if PlatformUtils.get_platform_scope(bot) == "qq_api":
+        group = f"qq_api:{bot.self_id}:channel:{group}"
+    ChatBuffer.withdraw(bot.self_id, group, message_id)
+    if claim := Proactive.active(bot, group):
+        if row := claim.watching.get(message_id):
+            row.withdrawn = True
+        for rows in claim.quotes.values():
+            for row in rows:
+                if row.message_id == message_id:
+                    row.withdrawn = True
 
 
 _chat_matcher = on_message(rule=_rule, priority=999, block=False)
@@ -170,7 +232,10 @@ _control_matcher = on_message(rule=_control_rule, priority=98, block=True)
 async def _control(bot: Bot, event: Event, state: T_State):
     from ._commands import CommandDenied, execute
 
-    group_id = ContextUtils.extract_group_id(NoneBotDeps(bot=bot, event=event))
+    address = ChatAddress.resolve(bot, event)
+    if not address:
+        return
+    group_id = address.group
     try:
         result = await execute(bot, event, state["ai_control_command"])
     except CommandDenied as error:
@@ -184,6 +249,9 @@ async def _control(bot: Bot, event: Event, state: T_State):
     except Exception as error:
         logger.warning(f"AI 控制命令未完成: {type(error).__name__}", "ai_chat")
         result = "操作未完成；没有发送给模型。请刷新状态后重试，详细原因见管理日志。"
+    if address.platform == "qq_api":
+        await reply_to_event(bot, event, UniMessage.text(result), expected=address)
+        return
     await MessageUtils.build_message(UniMessage.text(result)).finish(
         reply_to=quote_reply(group_id)
     )
@@ -241,19 +309,31 @@ if Memory.cursors not in HISTORY_RETAIN:
 
 
 @PriorityLifecycle.on_startup(
+    priority=89,
+    stage="runtime",
+    component_id="runtime:ai_chat_runs",
+    depends_on=("management:database",),
+    failure_policy="degrade",
+)
+async def _start_ai_runs():
+    from zhenxun.services.ai.run.dsh_sdk import SdkClient
+    from zhenxun.services.ai.run.session import session_manager
+
+    SdkClient.start_lifecycle()
+    await session_manager.start()
+
+
+@PriorityLifecycle.on_startup(
     priority=90,
     stage="warmup",
     timeout=60,
     component_id="warmup:ai_chat_persona_upgrade",
-    depends_on=("management:database",),
+    depends_on=("runtime:ai_chat_runs",),
     failure_policy="degrade",
 )
 async def _():
     Proactive.upgrade_config()
     await AITasks.upgrade_options()
-    from zhenxun.services.ai.run.session import session_manager
-
-    await session_manager.start()
     await AIChatManager.upgrade_personas()
     if Config.get_config(MODULE, "MEMORY_MODE", "off") != "off" or (
         await AIKnowledgeBase.exists()
@@ -264,18 +344,30 @@ async def _():
 
 
 @PriorityLifecycle.on_shutdown(
-    priority=60, timeout=15, component_id="runtime:ai_chat_dsh"
+    priority=60, timeout=15, component_id="runtime:ai_chat_runs"
 )
 async def _():
     from zhenxun.services.ai.run.dsh_sdk import SdkClient
     from zhenxun.services.ai.run.session import session_manager
+    from zhenxun.services.lifecycle.deadline import remaining_timeout
 
-    from ._runner import dsh_settings
-
-    await session_manager.shutdown()
-    await Memory.stop(shutdown=True)
-    await DshRuntime.close()
-    await SdkClient.shutdown(dsh_settings())
+    SdkClient.closing = True
+    try:
+        await asyncio.wait_for(
+            session_manager.shutdown(), max(0.01, min(10, remaining_timeout(15) - 3))
+        )
+    finally:
+        results = await asyncio.gather(
+            Memory.stop(shutdown=True),
+            DshRuntime.close(),
+            SdkClient.shutdown(),
+            return_exceptions=True,
+        )
+        for component, result in zip(("记忆", "DSH 转发", "SDK 宿主"), results):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    f"{component}停止待核验：{type(result).__name__}", MODULE
+                )
 
 
 @scheduler.scheduled_job("cron", hour=4, minute=50, id="ai_chat_token_cleanup")

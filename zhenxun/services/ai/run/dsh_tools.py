@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 
 from nonebot import get_driver
@@ -32,6 +33,47 @@ EXECUTOR_TOOL_NAMES = {
 """执行端保留或自带的工具名，同名工具不桥接"""
 
 
+def _tool_text(value) -> str:
+    """保留结构和普通编码文本，先清理工具结果中的 CQ 媒体再限制长度。"""
+    from zhenxun.builtin_plugins.ai_chat._buffer import media_summary
+
+    def clean(item):
+        if isinstance(item, str):
+            return media_summary(item)
+        if isinstance(item, dict):
+            return {key: clean(part) for key, part in item.items()}
+        if isinstance(item, list | tuple):
+            return [clean(part) for part in item]
+        return item
+
+    if isinstance(value, TextPart):
+        value = value.text
+    if isinstance(value, str):
+        return media_summary(value)[:16000]
+    if isinstance(value, dict | list | int | float | bool):
+        return json.dumps(clean(value), ensure_ascii=False)[:16000]
+    return "不支持该附件类型。"
+
+
+def schema_digest(parameters: dict) -> str:
+    """计算参数定义的稳定指纹，不记录调用参数。"""
+
+    def normalize(value):
+        if isinstance(value, dict):
+            return {k: normalize(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    return hashlib.sha256(
+        json.dumps(
+            normalize(parameters), sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+
+
 class ChatToolBridge:
     """保存在根运行内的定义快照、执行权限及调用收据。"""
 
@@ -43,10 +85,14 @@ class ChatToolBridge:
         )
         self.lock = asyncio.Lock()
         self.receipts = {}
+        self.original_names = {}
         self.identities = {}
         self.definitions = []
-        self.instructions = ""
+        self.builders = []
+        self.confirmed = None
+        self.hint_budget = 8192
         self.reminders = []
+        self.tool_data = {}
         self.reply_actions = {}
         self.result_bytes = 0
 
@@ -86,11 +132,18 @@ class ChatToolBridge:
         后续调用只能使用这里记录的工具身份，权限复核只会收窄范围。
         """
         tools, payload = await self.agent.resolve_run_tools(
-            self.context, self.capability, include=self.allowed
+            self.context,
+            self.capability,
+            include=self.allowed,
+            defer_tool_reminders=True,
         )
-        self.identities = {t.name: t.identity for t in tools}
+        native = self.context.state["_dsh_binding"].get("native")
+        aliases = {"send_message": "zx_send_message"} if native else {}
+        tools = [t for t in tools if t.name not in aliases.values()]
+        self.original_names = {aliases.get(t.name, t.name): t.name for t in tools}
+        self.identities = {aliases.get(t.name, t.name): t.identity for t in tools}
         self.reply_actions = {
-            t.name: t.metadata["reply_action"]
+            aliases.get(t.name, t.name): t.metadata["reply_action"]
             for t in tools
             if (t.metadata or {}).get("reply_action")
         }
@@ -100,14 +153,20 @@ class ChatToolBridge:
             )
             for t in tools
         ]
-        self.instructions = "\n".join(payload.injected_prompts)
+        for definition in self.definitions:
+            definition["name"] = aliases.get(definition["name"], definition["name"])
+        if self.context.prepare_chat_reminders:
+            for identity, build in payload.tool_reminders.items():
+                if identity in self.identities.values() and (text := await build()):
+                    self.tool_data[identity] = text
+        self.builders = payload.instruction_builders
         binding = self.context.state["_dsh_binding"]
         if not (binding.get("native") and binding.get("inherited")):
             self.reminders = list(dict.fromkeys(payload.reminders))
         self.context.state["_injections"] = {
             "system": {
-                "count": int(bool(self.instructions)),
-                "characters": len(self.instructions),
+                "count": 0,
+                "characters": 0,
                 "temporary": True,
             },
             "reminders": {
@@ -116,8 +175,89 @@ class ChatToolBridge:
                 "temporary": True,
             },
             "tools": sorted(self.identities),
-            "sources": list(payload.injection_sources),
+            "sources": [
+                s
+                for s in payload.injection_sources
+                if s.get("source") != "filtered_tool_instructions"
+            ],
         }
+
+    def confirm(self, schemas: dict, native_search: bool) -> str:
+        """按守卫确认的桥接定义生成本轮说明，不将同名原生工具当作真寻工具。"""
+        expected = {d["name"]: d["parameters"] for d in self.definitions}
+        if any(
+            name not in expected
+            or schema_digest(params) != schema_digest(expected[name])
+            for name, params in schemas.items()
+        ):
+            raise PermissionError
+        names = frozenset(schemas)
+        configured = self.context.state.get("_dsh_search_source", "off")
+        if native_search and configured != "native":
+            raise PermissionError
+        receipt = (names, native_search)
+        if self.confirmed is not None and self.confirmed != receipt:
+            raise PermissionError
+        originals = frozenset(self.original_names[n] for n in names)
+        hints = [hint for build in self.builders for hint in build(originals)]
+        if "zx_send_message" in names:
+            hints = [re.sub(r"\bsend_message\b", "zx_send_message", h) for h in hints]
+        source = (
+            "native"
+            if native_search
+            else "api"
+            if configured == "api" and "web_search" in names
+            else "off"
+        )
+        priority = []
+        if self.context.state["_dsh_binding"]["mode"] == "chat":
+            priority.append(
+                "需要核实的事实先用 web_search 搜索。"
+                if source != "off"
+                else "本轮没有联网搜索工具，不要声称已查询。"
+            )
+            if source != "off" and "web_fetch" not in names:
+                priority.append("搜索摘要不是网页正文，不要声称已读取原文。")
+        self.confirmed = receipt
+        info = self.context.run.operations.setdefault("dsh", {})
+        info.update(
+            bridge_registered={n: self.identities[n] for n in sorted(names)},
+            bridge_schemas={n: schema_digest(schemas[n]) for n in sorted(names)},
+            search_source=source,
+        )
+        # 只附完整提示，不截断工具名或参数说明。
+        lines = []
+        size = 0
+        for hint in dict.fromkeys([*priority, *hints]):
+            cost = len(hint.encode()) + bool(lines)
+            if size + cost <= self.hint_budget:
+                size += cost
+                lines.append(hint)
+        text = "\n".join(lines)
+        self.context.state["_injections"]["system"].update(
+            count=int(bool(text)), characters=len(text)
+        )
+        return text
+
+    def permits(self, name: str, identity: str) -> bool:
+        """核验最终清单中的桥接工具身份。"""
+        return (
+            self.confirmed is not None
+            and name in self.confirmed[0]
+            and self.identities.get(name) == identity
+        )
+
+    def confirmed_data(self, instructions: str) -> list[str]:
+        """返回可放入本轮用户输入的已确认工具数据。"""
+        remaining = self.hint_budget - len(instructions.encode())
+        data = []
+        for name, identity in self.identities.items():
+            if self.permits(name, identity) and (text := self.tool_data.get(identity)):
+                cost = len(text.encode())
+                if cost <= remaining:
+                    data.append(text)
+                    remaining -= cost
+        return data
 
     async def call(self, turn, call_id: str, name: str, arguments: dict) -> dict:
         """复核本轮授权后执行一次桥接工具调用，同一调用编号只执行一次
@@ -144,7 +284,12 @@ class ChatToolBridge:
             )
             if (
                 turn.revoked
-                or name not in self.identities
+                or any(
+                    row.get("uncertain")
+                    for row in context.run.operations.get("deliveries", {}).values()
+                )
+                or self.confirmed is None
+                or name not in self.confirmed[0]
                 or record.get("local_id") != binding["local_id"]
                 or record.get("remote_id") != binding["remote_id"]
                 or (record.get("inflight") or {}).get("run_id") != context.run.run_id
@@ -159,8 +304,15 @@ class ChatToolBridge:
                     )
                 finally:
                     context.state.pop("_tool_recheck", None)
-                tool = tools.get(name)
+                original = self.original_names.get(name, name)
+                tool = tools.get(original)
                 if turn.revoked or not tool or tool.identity != self.identities[name]:
+                    raise PermissionError
+                definition = await tool.get_definition(context)
+                if (
+                    schema_digest(definition.model_dump()["parameters"])
+                    != context.run.operations["dsh"]["bridge_schemas"][name]
+                ):
                     raise PermissionError
                 digest = hashlib.sha256(
                     json.dumps([name, arguments], sort_keys=True).encode()
@@ -175,15 +327,16 @@ class ChatToolBridge:
                     digest,
                     {
                         "error": True,
+                        "uncertain": True,
                         "blocks": [
                             {"type": "text", "text": "执行结果待核验，不能重试。"}
                         ],
                     },
                 )
                 executor = ToolExecutor()
-                call = ToolCallPart(id=call_id, tool_name=name, args=arguments)
+                call = ToolCallPart(id=call_id, tool_name=original, args=arguments)
                 checked = await executor.validate_tool_call(call, tools, context)
-                tool_context = context.clone_for_tool_call(call_id, name)
+                tool_context = context.clone_for_tool_call(call_id, original)
                 tool_context.capabilities = self.capability.capabilities
                 _, result = await executor.execute_tool_call(
                     checked, tool_context, context.run.event_bus
@@ -217,16 +370,7 @@ class ChatToolBridge:
                             continue
                         blocks.append(image)
                     else:
-                        text = (
-                            item.text
-                            if isinstance(item, TextPart)
-                            else item
-                            if isinstance(item, str)
-                            else json.dumps(item, ensure_ascii=False)
-                            if isinstance(item, dict | list | int | float | bool)
-                            else "不支持该附件类型。"
-                        )
-                        blocks.append({"type": "text", "text": text[:16000]})
+                        blocks.append({"type": "text", "text": _tool_text(item)})
                 response = {"blocks": blocks, "error": failed}
                 size = sum(
                     len(b.get("data", "")) + len(b.get("text", "").encode())
@@ -244,6 +388,11 @@ class ChatToolBridge:
                     }
                 else:
                     self.result_bytes += size
+                if any(
+                    row.get("uncertain")
+                    for row in context.run.operations.get("deliveries", {}).values()
+                ):
+                    response["uncertain"] = True
                 self.receipts[call_id] = digest, response
                 return response
 
@@ -273,19 +422,8 @@ def bridge_lease(turn) -> dict | None:
     }
 
 
-async def invoke_bridge(token: str, payload) -> dict:
-    """核对执行器的本轮凭据后执行桥接工具调用
-
-    参数:
-        token: 执行器携带的本轮凭据
-        payload: 工具调用请求，含会话、运行、请求与调用编号、工具名和参数
-
-    返回:
-        dict: 工具结果
-
-    异常:
-        PermissionError: 凭据、运行或会话不匹配，或本轮已撤销
-    """
+def owned_bridge(token: str, payload):
+    """取得本轮本机会话对应的桥接，过期或归属不符时拒绝。"""
     from .dsh import DshRuntime
 
     turn = DshRuntime._turns.get(payload.runId)
@@ -300,6 +438,23 @@ async def invoke_bridge(token: str, payload) -> dict:
     bridge = turn.context.state.get("_dsh_chat_tools")
     if not bridge:
         raise PermissionError
+    return turn, bridge
+
+
+async def invoke_bridge(token: str, payload) -> dict:
+    """核对执行器的本轮凭据后执行桥接工具调用
+
+    参数:
+        token: 执行器携带的本轮凭据
+        payload: 工具调用请求，含会话、运行、请求与调用编号、工具名和参数
+
+    返回:
+        dict: 工具结果
+
+    异常:
+        PermissionError: 凭据、运行或会话不匹配，或本轮已撤销
+    """
+    turn, bridge = owned_bridge(token, payload)
     if bridge.reply_actions and getattr(payload, "replyProtocol", None) != 1:
         raise PermissionError("DSH 发送协议已变化，请重新加载真寻工具集。")
     task = asyncio.current_task()

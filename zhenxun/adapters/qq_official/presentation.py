@@ -290,13 +290,32 @@ def validate_cards(cards: dict) -> dict:
     return result
 
 
+def _stored_cards(cards: dict) -> dict:
+    """读取账号卡片，旧菜单开关不授权替换全部帮助入口。"""
+    cards = deepcopy(cards)
+    if isinstance(cards, dict) and isinstance(cards.get("help"), dict):
+        help_card = cards["help"]
+        migrated = help_card.pop("replace_help", None)
+        if migrated is not None:
+            help_card["enabled"] = migrated
+        elif isinstance(help_card.get("enabled"), bool):
+            help_card["enabled"] = False
+    return validate_cards(cards)
+
+
+def _encode_cards(cards: dict) -> dict:
+    result = deepcopy(cards)
+    result["help"]["replace_help"] = result["help"].pop("enabled")
+    return result
+
+
 def read_cards(app_id: str) -> dict:
     """读取账号图文配置，损坏记录不能当作默认配置。"""
     record = read_json_locked(CARD_PATH, {}, strict=True)
     if not isinstance(record, dict):
         raise ValueError("图文配置记录结构不可确认。")
     cards = record.get(app_id, {kind: empty_card() for kind in CARD_KINDS})
-    validated = validate_cards(cards)
+    validated = _stored_cards(cards)
     return {"revision": digest(cards), "cards": validated}
 
 
@@ -308,15 +327,15 @@ def save_cards(app_id: str, revision: str, cards: dict) -> dict:
         if not isinstance(record, dict):
             raise ValueError("图文配置记录结构不可确认。")
         current = record.get(app_id, {kind: empty_card() for kind in CARD_KINDS})
-        validate_cards(current)
-        if digest(current) == digest(validated):
+        _stored_cards(current)
+        if digest(current) == digest(_encode_cards(validated)):
             return
         if digest(current) != revision:
             raise ValueError("图文配置已被其他页面修改，请重新读取并比较草稿。")
-        record[app_id] = validated
+        record[app_id] = _encode_cards(validated)
 
     mutate_json_locked(CARD_PATH, {}, update, strict=True)
-    return {"revision": digest(validated), "cards": validated}
+    return {"revision": digest(_encode_cards(validated)), "cards": validated}
 
 
 def recover_cards(
@@ -334,7 +353,7 @@ def recover_cards(
         whole_file = not isinstance(record, dict)
         if not whole_file:
             try:
-                validate_cards(
+                _stored_cards(
                     record.get(app_id, {kind: empty_card() for kind in CARD_KINDS})
                 )
             except ValueError:
@@ -366,9 +385,13 @@ def recover_cards(
             os.fsync(stream.fileno())
         if whole_file:
             record = {}
-        record[app_id] = validated
+        record[app_id] = _encode_cards(validated)
         _write_unlocked(CARD_PATH, record)
-    return {"revision": digest(validated), "cards": validated, "backup": backup.name}
+    return {
+        "revision": digest(_encode_cards(validated)),
+        "cards": validated,
+        "backup": backup.name,
+    }
 
 
 def build_card_message(card: dict, *, private: bool):

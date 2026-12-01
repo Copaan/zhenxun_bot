@@ -392,16 +392,35 @@ class StoreManager:
     @staticmethod
     async def render_store(
         title: str, sections: list[tuple[str, list[dict[str, Any]]]]
-    ) -> bytes:
-        """渲染插件商店图片
+    ) -> list[bytes]:
+        """按完整卡片分页渲染插件商店图片
 
         参数:
             title: 页面标题
             sections: (分组名, 卡片数据列表) 列表
 
         返回:
-            bytes: 插件商店图片
+            list[bytes]: 插件商店分页图片
         """
+        pages: list[bytes] = []
+        entries = [(name, card) for name, items in sections for card in items]
+        for start in range(0, max(1, len(entries)), 45):
+            groups: dict[str, list[dict[str, Any]]] = {}
+            for name, card in entries[start : start + 45]:
+                groups.setdefault(name, []).append(card)
+            heading = (
+                title
+                if len(entries) <= 45
+                else f"{title} · {start // 45 + 1}/{(len(entries) + 44) // 45}"
+            )
+            pages.append(await StoreManager._store_page(heading, list(groups.items())))
+        return pages
+
+    @staticmethod
+    async def _store_page(
+        title: str, sections: list[tuple[str, list[dict[str, Any]]]]
+    ) -> bytes:
+        """生成单页商店卡片图。"""
         cards = [card for _, items in sections for card in items]
         data = {
             "title": title,
@@ -418,12 +437,14 @@ class StoreManager:
             "pages/builtin/plugin_store",
             data=data,
             clip_selector=".page",
+            type="jpeg",
+            quality=80,
             clip_padding=0,
             disable_animations=True,
         )
 
     @classmethod
-    async def get_plugins_info(cls) -> bytes:
+    async def get_plugins_info(cls) -> list[bytes]:
         """插件列表
 
         返回:
@@ -1347,14 +1368,14 @@ class StoreManager:
         return operation
 
     @classmethod
-    async def search_plugin(cls, plugin_name_or_author: str) -> bytes | str:
+    async def search_plugin(cls, plugin_name_or_author: str) -> list[bytes] | str:
         """搜索插件
 
         参数:
             plugin_name_or_author: 插件名称或作者
 
         返回:
-            bytes | str: 搜索结果图片或提示
+            list[bytes] | str: 搜索结果分页图片或提示
         """
         plugin_list, extra_plugin_list = await cls.get_data()
         suc_plugin = await cls.get_installed_plugins()

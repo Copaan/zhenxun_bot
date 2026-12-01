@@ -418,6 +418,8 @@ async def call_route(
             payload = await send(route, call, api_key, token)
             response = parse(route, request, payload)
         except LLMException as e:
+            if request.extra.get("_single_attempt"):
+                raise
             adapted = (
                 adapt_route(route, request, call.json or {}, e)
                 if adaptations < 3
@@ -601,6 +603,8 @@ async def execute(
         try:
             return await attempt(index)
         except LLMException as e:
+            if request.extra.get("_single_attempt"):
+                raise
             if not grouped and isinstance(e, NetworkTimeoutException):
                 logger.warning(f"线路 {route.name} 超时，重试一次: {e}")
                 return await attempt(index)

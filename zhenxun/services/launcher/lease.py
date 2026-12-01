@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 import os
 from pathlib import Path
+import sys
 from typing_extensions import Self
 import uuid
 
@@ -14,6 +15,65 @@ import psutil
 from zhenxun.utils.atomic_json import read_json_locked, write_json_locked
 
 LEASE_DIR = Path("data/runtime/instance")
+
+
+def sdk_project() -> Path:
+    """取得当前实例所属的项目目录。"""
+    return Path(os.environ.get("ZHENXUN_PROJECT_ROOT") or Path.cwd()).resolve()
+
+
+def sdk_registration(project: Path, boot: str) -> Path:
+    """按宿主启动标识定位项目授权记录。"""
+    return project / LEASE_DIR / ("sdk-" + uuid.UUID(hex=boot).hex + ".json")
+
+
+def registered_sdk_host(process, *, boot=None, home=None) -> bool:
+    """校验真实解释器、宿主脚本、项目和启动前登记的代际。"""
+    import json
+
+    project = sdk_project()
+    script = Path(__file__).resolve().parents[1] / "ai/run/dsh_sdk_host.py"
+    try:
+        interpreters = (
+            Path(sys.executable),
+            Path(getattr(sys, "_base_executable", sys.executable)),
+        )
+        if os.name == "nt" and process.name().lower() not in {
+            p.name.lower() for p in interpreters
+        }:
+            return False
+        argv = process.cmdline()
+        if (
+            len(argv) != 8
+            or argv[2::2] != ["--home", "--owner", "--boot"]
+            or Path(argv[1]) != script
+            or Path(argv[5]) != project
+            or (boot is not None and argv[7] != boot)
+            or (home is not None and Path(argv[3]) != home)
+            or Path(process.exe()).resolve() not in {p.resolve() for p in interpreters}
+        ):
+            return False
+        receipt = json.loads(sdk_registration(project, argv[7]).read_text("utf8"))
+        if not isinstance(receipt, dict) or (
+            receipt.get("boot"),
+            receipt.get("home"),
+        ) != (argv[7], argv[3]):
+            return False
+        spawn = receipt.get("spawn")
+        if spawn is None:
+            # 创建进程和写入其出生时间之间只允许 launcher 暂缓回收。
+            if boot is not None:
+                return False
+            return any(
+                [p.pid, p.create_time()] == receipt.get("issuer")
+                for p in process.parents()
+            )
+        if [process.pid, process.create_time()] == spawn:
+            return True
+        parent = process.parent()
+        return parent is not None and [parent.pid, parent.create_time()] == spawn
+    except (FileNotFoundError, ValueError, psutil.NoSuchProcess):
+        return False
 
 
 class LeaseError(RuntimeError):

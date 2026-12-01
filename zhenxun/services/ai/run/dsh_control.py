@@ -158,7 +158,7 @@ class DshControl:
         return [stat.st_dev, stat.st_ino] if stat.st_ino else None
 
     @classmethod
-    async def recover(cls, context, binding, client, reason):
+    async def recover(cls, context, binding, client, reason, *, prepare_only=False):
         """仅在本轮提交之前轮换托管会话，旧运行的收据原样归档。"""
         from .dsh import DshSessions
 
@@ -168,6 +168,7 @@ class DshControl:
         info = context.run.operations.setdefault("dsh", {})
         if (
             not records.managed(binding)
+            or binding.get("quarantined") == "context_overflow_effect_unknown"
             or binding["owner"] != records.owner(context, binding["mode"])
             or flight.get("run_id") == context.run.run_id
             or info.get("submission") != "not_submitted"
@@ -193,7 +194,9 @@ class DshControl:
             raise DshUnavailable("本轮权限已变化，未切换。")
         context.run.cancellation_token.raise_if_cancelled()
         cls.check_local(binding, context)
-        records.rotate_remote(binding, reason)
+        if not prepare_only:
+            records.rotate_remote(binding, reason)
+            info["recovery_committed"] = reason
         info["recovered"] = reason
 
     @staticmethod
@@ -215,6 +218,7 @@ class DshControl:
             "cwd": row.get("cwd"),
             "preset": values.get("agentPreset"),
             "model": selection.get("next") or selection.get("lastUsed"),
+            "last_used_model": selection.get("lastUsed"),
             "plan": values.get("plan"),
             "permissions": values.get("permissions"),
             "running": bool(row.get("running")),
@@ -286,6 +290,21 @@ class DshControl:
             await client.close()
 
     @classmethod
+    async def sdk_detail(cls, client, selected):
+        """核对候选会话的冷读取修订，不激活会话。"""
+        remote_id = selected["remote_id"]
+        detail = await client.call(
+            "control", {"method": "describe", "args": {"sessionId": remote_id}}
+        )
+        if (
+            detail.get("revision") != selected.get("revision")
+            or detail.get("remote_id") != remote_id
+            or detail.get("detail_readable") is not True
+        ):
+            raise DshUnavailable("目标会话已变化或不可读，请刷新。")
+        return detail
+
+    @classmethod
     async def choose(
         cls,
         caller,
@@ -295,6 +314,7 @@ class DshControl:
         *,
         mode: str = "agent",
         previous: dict | None = None,
+        expected_remote_revision: str | None = None,
     ):
         """为指定超管显式新开或接入原会话；不复制历史、不更改原模型、模式或目录。"""
         from .dsh import DshSessions
@@ -328,11 +348,18 @@ class DshControl:
             if len(matches) != 1:
                 raise DshUnavailable("会话不存在、由其他用户使用或不能独立接入。")
             selected = matches[0]
+            if (
+                expected_remote_revision is not None
+                and str(selected.get("revision")) != expected_remote_revision
+            ):
+                raise DshUnavailable("所选会话在预览后已变化，请刷新后重新选择。")
             if selected["running"] or selected.get("quarantined"):
                 raise DshUnavailable("目标会话正在执行，未接管或中断桌面任务。")
             if mode == "agent" or selected.get("created"):
                 client = await cls.client(settings, mode)
                 try:
+                    if mode == "agent" and settings.transport == "sdk":
+                        selected = await cls.sdk_detail(client, selected)
                     state = await client.rpc("session/state", {"sessionId": remote_id})
                     if Foreground.read(settings.transport, state) is Foreground.BUSY:
                         raise DshUnavailable("目标聊天仍有执行，不能切换。")
@@ -347,6 +374,24 @@ class DshControl:
             if action not in allowed:
                 raise DshUnavailable(label)
         cls.check_local(before)
+        if selected and mode == "agent" and settings.transport == "sdk":
+            client = await cls.client(settings, mode)
+            try:
+                state = await client.call(
+                    "control",
+                    {
+                        "method": "targetCurrent",
+                        "args": {
+                            "sessionId": remote_id,
+                            "revision": selected["revision"],
+                        },
+                    },
+                )
+                if state.get("current") is not True:
+                    raise DshUnavailable("目标会话已变化或不再空闲，请刷新。")
+            finally:
+                await client.close()
+            cls.check_local(before)
         item = records.switch(caller, selected, revision, mode, previous=before)
         if before:
             session_manager.invalidate(before["local_id"])
@@ -478,6 +523,15 @@ class DshControl:
         selected = next((r for r in rows if r["remote_id"] == item["remote_id"]), None)
         if not selected:
             raise DshUnavailable("会话未找到，请刷新后选择。")
+        if settings.transport == "sdk" and not selected.get("loaded"):
+            client = await cls.client(settings)
+            try:
+                selected = await client.call(
+                    "control",
+                    {"method": "describe", "args": {"sessionId": item["remote_id"]}},
+                )
+            finally:
+                await client.close()
         if not value:
             return str(
                 selected.get("preset")

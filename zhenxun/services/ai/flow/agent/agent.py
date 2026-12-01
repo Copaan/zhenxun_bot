@@ -453,7 +453,12 @@ class Agent:
         return static, reminders
 
     async def resolve_run_tools(
-        self, context: RunContext, capability: CombinedCapability, *, include=None
+        self,
+        context: RunContext,
+        capability: CombinedCapability,
+        *,
+        include=None,
+        defer_tool_reminders: bool = False,
     ) -> tuple[ToolCollection, ResolvedToolPayload]:
         """解析工具来源，经能力组件筛选后生成本次可用的工具集合
 
@@ -461,6 +466,7 @@ class Agent:
             context: 运行上下文
             capability: 组合能力
             include: 工具筛选函数，返回 False 的工具不提供
+            defer_tool_reminders: 保留按工具绑定的数据，由执行端确认工具后注入
 
         返回:
             tuple[ToolCollection, ResolvedToolPayload]: 工具集合与解析载荷
@@ -510,7 +516,7 @@ class Agent:
                 tools.append(tool)
         context.run.available_tools = frozenset(tool.identity for tool in tools)
         context.run.bound_tools = {tool.identity: tool for tool in tools}
-        if context.prepare_chat_reminders:
+        if context.prepare_chat_reminders and not defer_tool_reminders:
             for identity, build_reminder in payload.tool_reminders.items():
                 if identity in context.run.bound_tools and (
                     reminder := await build_reminder()

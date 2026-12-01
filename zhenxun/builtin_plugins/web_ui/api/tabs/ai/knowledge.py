@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import Counter
 import io
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from tortoise.functions import Count
 
 from ....base_model import Result
 from ....utils import authentication
@@ -135,8 +135,11 @@ async def list_bases() -> Result:
     from zhenxun.models.ai_knowledge_doc import AIKnowledgeDoc
 
     bases = await AIKnowledgeBase.all().order_by("id")
-    kb_ids = await AIKnowledgeDoc.all().values_list("kb_id", flat=True)
-    counts: Counter[Any] = Counter(kb_ids)
+    counts = dict(
+        await AIKnowledgeDoc.annotate(n=Count("id"))
+        .group_by("kb_id")
+        .values_list("kb_id", "n")
+    )
     return Result.ok([_base_item(kb, counts.get(kb.id, 0)) for kb in bases])
 
 

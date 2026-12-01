@@ -134,7 +134,7 @@ async def create_help_img(
     image_bytes = await ui.render(
         menu_data,
         clip_selector=".wrapper",
-        clip_padding=20,
+        clip_padding=0,
         disable_animations=True,
     )
     await _HELP_MENU_IMAGE_CACHE.set(cache_key, image_bytes)

@@ -21,7 +21,7 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 10
+SDK_CONNECTION_REVISION = 18
 
 
 class RpcRejected(ValueError):
@@ -69,17 +69,35 @@ def atomic(path: Path, value: dict) -> None:
     os.replace(temp, path)
 
 
+class SessionFeed:
+    """暂存指定运行的 SDK 会话事件，游标仅在本订阅内有效。"""
+
+    def __init__(self, run_id):
+        self.run_id = run_id
+        self.events = deque(maxlen=4000)
+        self.sequence = 0
+        self.changed = asyncio.Event()
+        self.expiry = None
+
+    def publish(self, method, params):
+        self.sequence += 1
+        self.events.append(
+            {"sequence": self.sequence, "method": method, "params": params}
+        )
+        self.changed.set()
+
+
 class Worker:
     def __init__(self, home: Path, mode: str, permission: str = "sandbox"):
         self.home, self.mode = home, mode
+        self.generation = uuid.uuid4().hex
         self.permission = permission if mode == "agent" else "sandbox"
         self.process = None
         self.tasks = set()
         self.pending = {}
+        self.reservations = {}
         self.questions = {}
-        self.events = deque(maxlen=4000)
-        self.sequence = 0
-        self.changed = asyncio.Event()
+        self.feeds = {}
         self.lock = asyncio.Lock()
         receipt_path = home / "forwarding-receipts.json"
         previous = (
@@ -122,6 +140,54 @@ class Worker:
             not in {None, hashlib.sha256(params["api_key"].encode()).hexdigest()}
         )
 
+    def control_exited(self):
+        """核验启动进程和已绑定的控制进程都已退出。"""
+        if (
+            not self.process
+            or self.process.returncode is None
+            or not self.control_identity
+        ):
+            return False
+        pid, created = self.control_identity
+        try:
+            if psutil.Process(pid).create_time() == created:
+                return False
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error:
+            return False
+        return True
+
+    def exited_cleanly(self):
+        """判断退出的聊天执行端能否在不重放旧运行的情况下替换。"""
+        # 原生 Agent 可派生脱离控制通道的作业，异常退出无法证明它们已停止。
+        return (
+            self.mode == "chat"
+            and self.control_exited()
+            and not self.questions
+            and not any(row.get("attached") for row in self.runs.values())
+        )
+
+    async def idle(self):
+        """核验本地转发、审批、远端队列与全部后台作业。"""
+        now = time.monotonic()
+        self.reservations = {k: v for k, v in self.reservations.items() if v > now}
+        if self.process is not None and self.process.returncode is not None:
+            return self.exited_cleanly()
+        if (
+            self.reservations
+            or self.questions
+            or any(
+                r.get("attached") or r.get("bridge_pending") for r in self.runs.values()
+            )
+        ):
+            return False
+        if self.process is None:
+            return True
+        if self.transport_closed:
+            return False
+        return (await self.control("workerIdle")).get("idle") is True
+
     async def control(self, method, args=None):
         if self.process is None or self.process.returncode is not None:
             raise ValueError("SDK 进程已退出；不会重放原输入。")
@@ -159,7 +225,19 @@ class Worker:
         self.home.mkdir(parents=True, exist_ok=True)
         root = self.home / "zhenxun-control"
         root.mkdir(exist_ok=True)
-        (root / "control.json").unlink(missing_ok=True)
+        endpoint_file = root / "control.json"
+        if endpoint_file.exists():
+            previous = json.loads(endpoint_file.read_text("utf8"))
+            pid = previous.get("pid")
+            if type(pid) is not int or pid <= 0 or psutil.pid_exists(pid):
+                raise ValueError("原 SDK 控制进程仍在或身份待核验，未启动替代进程。")
+            endpoint_file.unlink()
+        if self.mode == "chat" and any(
+            r.get("bridge_pending") for r in self.runs.values()
+        ):
+            for row in self.runs.values():
+                row.pop("bridge_pending", None)
+            self.save_receipts()
         patch = [
             {
                 "insert": [
@@ -248,7 +326,7 @@ class Worker:
             await self.close()
             raise
 
-    async def initialize(self, params):
+    async def initialize(self, params, *, temporary=False):
         """更新新会话的默认路由，已有会话保留各自的持久化选择。"""
         info = await self.rpc(
             "initialize",
@@ -268,7 +346,44 @@ class Worker:
         if info.get("serverInfo", {}).get("name") != "deepseek-harness-sdk-runtime":
             raise ValueError("SDK 握手身份不匹配。")
         self.version = info["serverInfo"]["version"]
-        self.defaults = (params["model"], params.get("thinking") or "")
+        if not temporary:
+            self.defaults = (params["model"], params.get("thinking") or "")
+
+    async def resume_session(self, args):
+        """在本 Worker 的串行恢复窗口内，让 SDK 按原生投影恢复模型。"""
+        try:
+            detail = await self.control("describe", args)
+        except ValueError:
+            state = await self.control("historyState", args)
+            if state.get("history") in {"missing", "unreadable"}:
+                return state
+            raise
+        model = detail.get("model") or {}
+        route = (model.get("model"), model.get("reasoningEffort") or "")
+        defaults = self.defaults
+        if route[0] and model.get("provider") != "deepseek-official":
+            raise ValueError("该 SDK 不能保留原服务商选择，未恢复会话。")
+        if not route[0] or detail.get("loaded") or route == defaults:
+            await self.rpc("session/resume", args)
+        else:
+            if not defaults:
+                raise ValueError("无法在该 SDK 保留原模型选择，未恢复会话。")
+            await self.control("restoreBegin", args)
+            try:
+                await self.initialize(
+                    {"model": route[0], "thinking": route[1]}, temporary=True
+                )
+                await self.rpc("session/resume", args)
+            finally:
+                try:
+                    await self.initialize(
+                        {"model": defaults[0], "thinking": defaults[1]}
+                    )
+                    await self.control("restoreEnd", args)
+                except BaseException:
+                    self.transport_closed = True
+                    raise
+        return {"history": "ready"}
 
     async def drain_stderr(self):
         # 运行时可能输出用户提示或凭据，宿主不持久化原始诊断。
@@ -330,11 +445,10 @@ class Worker:
                             "requestId"
                         ):
                             request["answer"].cancel()
-                self.sequence += 1
-                self.events.append(
-                    {"sequence": self.sequence, "method": method, "params": params}
-                )
-                self.changed.set()
+                if method == "session.event" and (
+                    feed := self.feeds.get(params.get("sessionId"))
+                ):
+                    feed.publish(method, params)
         except (OSError, ValueError, asyncio.LimitOverrunError):
             pass
         finally:
@@ -342,7 +456,8 @@ class Worker:
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(ValueError("SDK 通信中断，执行结果待核验。"))
-            self.changed.set()
+            for feed in self.feeds.values():
+                feed.changed.set()
 
     async def question(self, value):
         ident = str(value["id"])
@@ -369,7 +484,8 @@ class Worker:
             "answer": answer,
             "run_id": run["run_id"] if run else None,
         }
-        self.changed.set()
+        if feed := self.feeds.get(session):
+            feed.changed.set()
         try:
             if not run or method not in {"approval/request", "user-question/ask"}:
                 raise ValueError("No active recipient")
@@ -441,17 +557,21 @@ class Worker:
                     {"sessionId": session_id, "path": str(workspace)},
                 )
                 self.loaded.add(session_id)
+            if session_id in self.feeds:
+                raise ValueError("SDK 会话仍有转发订阅。")
+            self.feeds[session_id] = SessionFeed(run_id)
             run = {
                 "signature": signature,
                 "run_id": run_id,
                 "session_id": session_id,
-                "cursor": self.sequence,
+                "cursor": 0,
                 "attached": True,
                 "expires": time.time() + 15,
                 "message_id": None,
                 "outcome": "unknown",
             }
             self.runs[run_id] = run
+            self.renew_feed(run, self.feeds[session_id], 60)
             self.save_receipts()
             if bridge:
                 await self.control(
@@ -487,21 +607,70 @@ class Worker:
             },
         )
 
+    async def detach(self, run, outcome):
+        """释放指定运行的订阅和桥接，不取消会话或推断远端执行结果。"""
+        feed = self.feeds.get(run["session_id"])
+        if feed and feed.run_id == run["run_id"]:
+            self.feeds.pop(run["session_id"])
+            if feed.expiry:
+                feed.expiry.cancel()
+            feed.changed.set()
+        run["attached"] = False
+        run["bridge_pending"] = True
+        run["outcome"] = outcome
+        self.save_receipts()
+        for question in self.questions.values():
+            if question["run_id"] == run["run_id"]:
+                question["answer"].cancel()
+        if self.mode != "chat" or not self.control_exited():
+            await self.control(
+                "bridgeClear",
+                {"sessionId": run["session_id"], "runId": run["run_id"]},
+            )
+        run.pop("bridge_pending", None)
+        self.save_receipts()
+
+    def renew_feed(self, run, feed, seconds):
+        """心跳断开后释放转发窗口，保留原输入收据。"""
+        if feed.expiry:
+            feed.expiry.cancel()
+        run["expires"] = time.time() + seconds
+
+        async def expire():
+            if self.feeds.get(run["session_id"]) is feed and feed.expiry is timer:
+                with contextlib.suppress(ValueError, OSError, httpx.HTTPError):
+                    await self.detach(run, "unknown")
+
+        def schedule():
+            task = asyncio.create_task(expire())
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+        feed.expiry = timer = asyncio.get_running_loop().call_later(seconds, schedule)
+
     async def poll(self, params):
         run = self.runs.get(params["run_id"])
         if not run or not run.get("attached"):
             raise ValueError("原转发已结束，不会重新投递旧消息。")
         cursor = int(params["cursor"])
-        run["expires"] = time.time() + 30
-        self.changed.clear()
-        if self.sequence <= cursor:
+        feed = self.feeds.get(run["session_id"])
+        if not feed or feed.run_id != run["run_id"]:
+            raise ValueError("转发订阅已结束。")
+        self.renew_feed(run, feed, 30)
+        feed.changed.clear()
+        if feed.sequence <= cursor and not any(
+            q["run_id"] == feed.run_id and not q["answer"].done()
+            for q in self.questions.values()
+        ):
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.changed.wait(), 15)
-        if self.events and cursor < self.events[0]["sequence"] - 1:
+                await asyncio.wait_for(feed.changed.wait(), 15)
+        if not run["attached"]:
+            raise ValueError("转发订阅已结束。")
+        if feed.events and cursor < feed.events[0]["sequence"] - 1:
             raise ValueError("事件缓冲已淘汰，送达结果待核验；不会补发。")
         if self.process.returncode is not None or self.transport_closed:
             raise ValueError("SDK 进程已退出，结果待核验。")
-        events = [e for e in self.events if e["sequence"] > cursor][:200]
+        events = [e for e in feed.events if e["sequence"] > cursor][:200]
         questions = [
             {"id": ident, "method": q["method"], "params": q["params"]}
             for ident, q in self.questions.items()
@@ -509,11 +678,16 @@ class Worker:
         ]
         return {
             "events": events,
-            "cursor": events[-1]["sequence"] if events else self.sequence,
+            "cursor": events[-1]["sequence"] if events else feed.sequence,
             "questions": questions,
         }
 
     async def close(self):
+        for feed in self.feeds.values():
+            if feed.expiry:
+                feed.expiry.cancel()
+            feed.changed.set()
+        self.feeds.clear()
         if self.process and self.process.returncode is None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.rpc("shutdown", {}), 7)
@@ -542,10 +716,63 @@ class Host:
         self.boot = uuid.uuid4().hex
         self.workers = {}
         self.closed = asyncio.Event()
+        self.admissions = 0
+        self.drain_until = 0.0
+        self.drain_lock = asyncio.Lock()
+        self.start_lock = asyncio.Lock()
 
     async def dispatch(self, method, params):
+        if method in {"start", "reserve", "prompt", "resume"} or (
+            method == "control" and params.get("method") == "prepare"
+        ):
+            worker = self.workers.get(params.get("mode"))
+            reserved = bool(
+                method == "prompt"
+                and worker
+                and worker.reservations.pop(
+                    (
+                        params.get("generation"),
+                        params.get("session_id"),
+                        params.get("run_id"),
+                    ),
+                    0,
+                )
+                > time.monotonic()
+            )
+            if method == "prompt" and not reserved:
+                return {
+                    "session_id": params.get("session_id"),
+                    "run_id": params.get("run_id"),
+                    "submission": "not_submitted",
+                }
+            if self.closed.is_set() or (
+                not reserved and time.monotonic() < self.drain_until
+            ):
+                raise ValueError("SDK 正在交接，未接纳新运行。")
+            self.admissions += 1
+            try:
+                if method in {"start", "reserve"}:
+                    async with self.start_lock:
+                        return await self._dispatch(method, params)
+                return await self._dispatch(method, params)
+            finally:
+                self.admissions -= 1
+        if method == "control" and params.get("method") not in {
+            "list",
+            "describe",
+            "targetCurrent",
+            "cancel",
+            "state",
+        }:
+            raise ValueError("不支持的控制操作。")
+        return await self._dispatch(method, params)
+
+    async def _dispatch(self, method, params):
         if method == "status":
             return {
+                "safe_drain": 1,
+                "safe_reuse": 1,
+                "draining": self.closed.is_set() or time.monotonic() < self.drain_until,
                 "boot": self.boot,
                 "pid": os.getpid(),
                 "contract": 1,
@@ -559,39 +786,60 @@ class Host:
                         "version": w.version,
                         "api_base": w.api_base,
                         "permission": w.permission,
+                        "generation": w.generation,
                     }
                     for mode, w in self.workers.items()
                 },
             }
-        if method == "shutdown":
-            for worker in self.workers.values():
-                if worker.process is None or worker.process.returncode is not None:
-                    continue
-                for row in (await worker.control("list"))["items"]:
-                    if row.get("running"):
-                        raise ValueError(
-                            "SDK 仍有活动任务，请在确认后台工作后显式处理。"
-                        )
-            self.closed.set()
-            return {"stopping": True}
+        if method in {"drain", "shutdown"}:
+            if method == "drain" and params.get("expected_boot") != self.boot:
+                raise ValueError("SDK 宿主代际已变化。")
+            async with self.drain_lock:
+                if self.closed.is_set():
+                    return {"stopping": True}
+                self.drain_until = float("inf")
+                try:
+                    if not self.admissions and all(
+                        [await w.idle() for w in self.workers.values()]
+                    ):
+                        self.closed.set()
+                        return {"stopping": True}
+                    if method == "shutdown":
+                        raise ValueError("SDK 仍有活动或结果待核验，未关闭。")
+                    return {"stopping": False}
+                finally:
+                    self.drain_until = time.monotonic() + (
+                        3 if method == "drain" else 0
+                    )
         mode = params.get("mode")
         if mode not in {"chat", "agent"}:
             raise ValueError("无效的 SDK 模式。")
         if method == "start":
             permission = params.get("permission") or "sandbox"
             worker = self.workers.get(mode)
+            if worker and worker.exited_cleanly():
+                worker = None
             if worker and worker.outdated(params, permission):
                 async with worker.lock:
                     if worker.process and worker.process.returncode is None:
-                        if any(r.get("attached") for r in worker.runs.values()) or any(
-                            row.get("running")
-                            for row in (await worker.control("list"))["items"]
-                        ):
+                        for row in worker.runs.copy().values():
+                            if row.get("bridge_pending"):
+                                await worker.control(
+                                    "bridgeClear",
+                                    {
+                                        "sessionId": row["session_id"],
+                                        "runId": row["run_id"],
+                                    },
+                                )
+                                row.pop("bridge_pending", None)
+                        if not await worker.idle():
                             raise ValueError(
                                 "SDK 权限、运行文件或凭据已修改，但仍有任务在运行；"
                                 "请等待任务结束后再试。"
                             )
                         await worker.close()
+                    elif not await worker.idle():
+                        raise ValueError("旧 SDK 执行端状态待核验，未替换。")
                 worker = None
             if worker is None:
                 worker = self.workers[mode] = Worker(self.home / mode, mode, permission)
@@ -601,8 +849,42 @@ class Host:
         worker = self.workers.get(mode)
         if worker is None:
             raise ValueError("此 SDK 工具组合尚未启动。")
+        if method == "reuse":
+            if (
+                self.closed.is_set()
+                or time.monotonic() < self.drain_until
+                or worker.process is None
+                or worker.process.returncode is not None
+                or worker.transport_closed
+                or not worker.version
+                or worker.runtime_identity != str(Path(params["bin"]).resolve())
+                or (mode == "agent" and worker.permission != params.get("permission"))
+                or not worker.credential_hash
+                or not hmac.compare_digest(
+                    hmac.digest(
+                        bytes.fromhex(worker.credential_hash),
+                        self.boot.encode(),
+                        "sha256",
+                    ).hex(),
+                    params.get("credential_proof", ""),
+                )
+                or worker.defaults != (params["model"], params.get("thinking") or "")
+            ):
+                raise ValueError("外部 SDK 执行端未就绪或配置不同，未修改。")
+            return await self.dispatch("status", {})
+        if (
+            params.get("generation") is not None
+            and params["generation"] != worker.generation
+        ):
+            raise ValueError("SDK 工作进程已切换；旧请求未转交新进程。")
+        if worker.transport_closed and method in {"prompt", "resume", "reserve"}:
+            raise ValueError("SDK 通道状态不可核验，不再接纳新输入。")
         if method == "prompt":
             return await worker.prompt(params)
+        if method == "reserve":
+            key = (worker.generation, params["session_id"], params["run_id"])
+            worker.reservations[key] = time.monotonic() + 45
+            return {"reserved": True}
         if method == "resume":
             async with worker.lock:
                 ident = params["session_id"]
@@ -614,7 +896,9 @@ class Host:
                             {**args, "enabled": params.get("search") is True},
                         )
                     try:
-                        await worker.rpc("session/resume", args)
+                        state = await worker.resume_session(args)
+                        if state["history"] != "ready":
+                            return {"session_id": ident, "history": state["history"]}
                     except RpcRejected:
                         state = await worker.control("historyState", args)
                         if state.get("history") not in {"missing", "unreadable"}:
@@ -667,17 +951,13 @@ class Host:
             question["answer"].set_result(params["answer"])
             return {"accepted": True}
         if method == "detach":
+            worker.reservations = {
+                key: expires
+                for key, expires in worker.reservations.items()
+                if key[2] != params["run_id"]
+            }
             if run := worker.runs.get(params["run_id"]):
-                await worker.control(
-                    "bridgeClear",
-                    {"sessionId": run["session_id"], "runId": run["run_id"]},
-                )
-                run["attached"] = False
-                run["outcome"] = params.get("outcome", "detached")
-                worker.save_receipts()
-                for question in worker.questions.values():
-                    if question["run_id"] == params["run_id"]:
-                        question["answer"].cancel()
+                await worker.detach(run, params.get("outcome", "detached"))
             return {"detached": True}
         if method == "control":
             return await worker.control(params["method"], params.get("args"))
@@ -749,5 +1029,28 @@ class Host:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", required=True)
+    parser.add_argument("--owner", type=Path)
+    parser.add_argument("--boot", type=uuid.UUID)
     args = parser.parse_args()
-    asyncio.run(Host(Path(args.home).resolve()).serve())
+    if bool(args.owner) != bool(args.boot):
+        parser.error("--owner and --boot must be supplied together")
+    host = Host(Path(args.home).resolve())
+    if args.owner and args.boot:
+        host.boot = args.boot.hex
+    try:
+        asyncio.run(host.serve())
+    finally:
+        if args.owner and args.boot:
+            path = args.owner / "data/runtime/instance" / f"sdk-{host.boot}.json"
+            with contextlib.suppress(OSError, ValueError, psutil.Error):
+                record = json.loads(path.read_text("utf8"))
+                this = psutil.Process()
+                if (
+                    isinstance(record, dict)
+                    and record.get("boot") == host.boot
+                    and any(
+                        p and [p.pid, p.create_time()] == record.get("spawn")
+                        for p in (this, this.parent())
+                    )
+                ):
+                    path.unlink(missing_ok=True)

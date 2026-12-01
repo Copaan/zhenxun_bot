@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import time
 
 """第三方执行器：选用非 local 执行器时由它代替本地 Agent 完成一轮对话，
@@ -32,6 +33,7 @@ from zhenxun.services.ai.utils.runtime import PermissionUtils
 from zhenxun.services.log import logger
 
 from ._agent import turn_timeout
+from ._buffer import history_text, media_summary
 from ._data_source import MODULE, AIChatManager, _time_prompt
 
 RUNNERS = {"local": "本地 Agent", "dsh": "DeepSeek Harness"}
@@ -112,19 +114,72 @@ async def _sandbox_hint() -> str:
     )
 
 
-def chat_search_hint(enabled: bool) -> str:
-    """说明普通 DSH 会话本轮实际可用的搜索和回复方式。"""
-    search = (
-        "遇到陌生的具体事物、时效性问题或需要核实的事实，先用 web_search "
-        "搜索，再依据查到的资料回答，普通闲聊不必搜索；工具列表里没有 "
-        "web_search 时，无法核实的内容要说明，不要假称已查询。"
-        if enabled
-        else "本轮没有联网工具；无法核实的内容要说明，不要假称已查询。"
-    )
-    return (
-        search + "只用实际提供的工具接口，不把调用写进正文。普通回复直接写文字；"
-        "已用工具发出的内容不用再说一遍。"
-    )
+async def recovery_history(backend, session_id, binding, new, current_id):
+    """只为新建的托管远端补入最近可见对话，丢弃旧背景和重复用户输入。"""
+    if not (new and backend and binding.get("origin") == "managed") or binding.get(
+        "inherited"
+    ):
+        return []
+    history = []
+    seen = {tuple(current_id)} if current_id else set()
+    for msg in reversed(await backend.get_messages(session_id, limit=40)):
+        if msg.role not in {"user", "assistant"}:
+            continue
+        meta = msg.metadata or {}
+        key = meta.get("dsh_input_id")
+        if (
+            msg.role == "user"
+            and isinstance(key, list)
+            and len(key) == 3
+            and all(isinstance(v, str) or v is None for v in key)
+        ):
+            if tuple(key) in seen:
+                continue
+            seen.add(tuple(key))
+        clean = (
+            history_text
+            if msg.role == "user" and meta.get("background_claim")
+            else media_summary
+        )
+        text = "".join(
+            clean(p.text) if isinstance(p, TextPart) else "[附件]"
+            for p in msg.content
+            if isinstance(p, TextPart)
+            or getattr(p, "type", "") in {"image", "audio", "video", "file"}
+        )
+        if text and len(text) <= 8192:
+            history.append({"type": "text", "text": f"此前对话：{msg.role}: {text}"})
+    return history[::-1]
+
+
+def fit_input(blocks, optional, definitions, binding):
+    """限制本轮新增输入，保留当前问题与附件；不估作远端历史的精确大小。"""
+    limits = binding.get("context_limits") or {}
+    if limits.get("model") != binding.get("model"):
+        limits = {}
+    window = limits.get("window") or 131072
+    output = limits.get("output") or window // 4
+    available = min(131072, window - output)
+    available -= min(2048, available // 8)
+    size = len(json.dumps(definitions, ensure_ascii=False).encode())
+
+    def cost(block):
+        if block.get("type") == "text":
+            return len(block["text"].encode())
+        return 8192
+
+    size += sum(cost(block) for block in blocks)
+    for candidate in optional:
+        if size <= available - 256:
+            break
+        for index, block in enumerate(blocks):
+            if block is candidate:
+                size -= cost(block)
+                blocks.pop(index)
+                break
+    if size > available:
+        raise LLMException("本轮必要输入超过 DSH 输入预算，未提交。")
+    return min(8192, available - size)
 
 
 async def dsh_mode(context: RunContext, persona: AIPersona | None) -> str:
@@ -317,7 +372,12 @@ async def _run_dsh(
                 await bridge.prepare()
                 if source == "api" and "web_search" not in bridge.identities:
                     source = context.state["_dsh_search_source"] = "off"
-                context.run.operations.setdefault("dsh", {})["search_source"] = source
+                context.run.operations.setdefault("dsh", {})["search_requested"] = (
+                    source
+                )
+                context.run.operations["dsh"]["bridge_offered"] = sorted(
+                    bridge.identities
+                )
                 media_usage = UsageInfo()
 
                 def record_media_usage(usage):
@@ -339,16 +399,14 @@ async def _run_dsh(
                 ):
                     raise LLMException("处理附件期间会话或权限已变化，请重新提问。")
                 backend = chat_backend(AIChatManager.get_agent(selected).memory_config)
-                history = await backend.get_messages(session_id) if backend else []
                 remote_id = binding["remote_id"]
-                new = (
-                    not binding["created"]
-                    or binding.get("quarantined")
-                    or binding.get("inflight")
-                )
+                new = not binding["created"]
                 remote = await DshRuntime.start(
                     context, binding, settings, approve, ask
                 )
+                diagnostics = context.run.operations.setdefault("dsh", {})
+                diagnostics["session_id"] = binding["remote_id"]
+                diagnostics.setdefault("mode", binding["mode"])
                 remote.usage += media_usage
                 new = new or remote_id != binding["remote_id"]
                 blocks = []
@@ -365,9 +423,7 @@ async def _run_dsh(
                     )
                 persona_text = AIChatManager.build_instruction(selected)
                 stamp = hashlib.sha256(
-                    "\0".join(
-                        (binding["remote_id"], persona_text, bridge.instructions)
-                    ).encode()
+                    "\0".join((binding["remote_id"], persona_text)).encode()
                 ).hexdigest()
                 refresh = new or binding.get("applied_persona") != stamp
                 if refresh and not (binding.get("native") and binding.get("inherited")):
@@ -377,66 +433,90 @@ async def _run_dsh(
                             "text": f"<本轮人设>\n{persona_text}\n</本轮人设>",
                         }
                     )
+                history_blocks = await recovery_history(
+                    backend,
+                    session_id,
+                    binding,
+                    new,
+                    context.state.get("_dsh_input_id"),
+                )
+                blocks.extend(history_blocks)
                 if not binding.get("native"):
-                    if new:
-                        transcript = []
-                        for message in history[-40:]:
-                            text = "".join(
-                                p.text
-                                for p in message.content
-                                if isinstance(p, TextPart)
-                            )
-                            if text:
-                                transcript.append(f"{message.role}: {text}")
-                        if transcript:
-                            blocks.append(
-                                {
-                                    "type": "text",
-                                    "text": "以下是此前已确认送达的对话历史：\n"
-                                    + "\n".join(transcript),
-                                }
-                            )
                     blocks.append({"type": "text", "text": _time_prompt(context)})
                     if hint := context.run.dynamic_prompts.get("proactive"):
                         blocks.append({"type": "text", "text": hint})
                     if binding["mode"] == "chat":
-                        guidance = chat_search_hint(source != "off")
-                        if source != "off" and "web_fetch" not in bridge.identities:
-                            guidance += "搜索摘要不等于网页正文，不要声称已读取原文。"
+                        guidance = (
+                            "只用实际提供的工具接口，已用工具发出的内容不用重复。"
+                        )
                         if context.run.source in {"qq", "webui"}:
                             guidance += "本轮是直接向你提问，不是邀请你判断是否插话。"
                         blocks.append({"type": "text", "text": guidance})
                 blocks += input_blocks
-                blocks.extend(
+                reminders = [
                     {"type": "text", "text": text} for text in bridge.reminders
-                )
-                if bridge.instructions and (refresh or not binding.get("native")):
-                    blocks.insert(
-                        0,
-                        {
-                            "type": "text",
-                            "text": "本轮工具说明（以实际工具列表为准）：\n"
-                            + bridge.instructions,
-                        },
+                ]
+                blocks.extend(reminders)
+                metadata = context.state.get("_dsh_input_metadata") or {}
+                has_background = bool(
+                    (
+                        snapshot := context.state.get("_background_snapshots", {}).get(
+                            metadata.get("background_claim")
+                        )
                     )
-                if backend:
-                    user_message = LLMMessage.user(prepared)
-                    user_message.metadata = {
-                        **context.run.history_metadata,
-                        **context.state.get("_dsh_input_metadata", {}),
-                    }
-                    await backend.add_messages(session_id, [user_message])
+                    and snapshot.text
+                    and prepared
+                    and isinstance(prepared[0], TextPart)
+                    and prepared[0].text == snapshot.text + "\n\n"
+                )
                 with export_slot(context, binding) as slot:
                     if slot:
                         blocks.append(
                             {"type": "text", "text": export_instruction(slot[1])}
                         )
+                    for block in blocks:
+                        if block.get("type") == "text":
+                            block["text"] = media_summary(block["text"])
+                    optional = [
+                        *history_blocks,
+                        input_blocks[0] if has_background and input_blocks else None,
+                    ]
+                    optional.extend(reminders)
+                    bridge.hint_budget = fit_input(
+                        blocks, optional, bridge.definitions, binding
+                    )
+                    if has_background and not any(b is input_blocks[0] for b in blocks):
+                        metadata = {
+                            k: v for k, v in metadata.items() if k != "background_claim"
+                        }
+                    token.raise_if_cancelled()
+                    if (
+                        agent_runner() != "dsh"
+                        or dsh_settings() != settings
+                        or await authorization_check() != binding["mode"]
+                    ):
+                        raise LLMException(
+                            "等待执行器期间路由或授权发生变化，本轮未提交。"
+                        )
+                    if backend:
+                        stored = [
+                            TextPart(text=media_summary(p.text))
+                            if isinstance(p, TextPart)
+                            else p
+                            for p in prepared[int(has_background) :]
+                        ]
+                        user_message = LLMMessage.user(stored)
+                        user_message.metadata = {
+                            **context.run.history_metadata,
+                            **metadata,
+                            "dsh_input_id": context.state.get("_dsh_input_id"),
+                        }
+                        await backend.add_messages(session_id, [user_message])
                     raw, usage, reason = await DshRuntime.prompt(remote, blocks)
                     remote.revoked = True
                     await DshRuntime.save_calls(remote)
                     await session_manager.phase(context, "delivering")
                     diagnostics = context.run.operations.setdefault("dsh", {})
-                    diagnostics["bridge_offered"] = sorted(bridge.identities)
                     diagnostics["bridge_calls"] = len(bridge.receipts)
                     diagnostics["end_reason"] = reason
                     text, blocked = Safety.filter_output(clean_output(raw))

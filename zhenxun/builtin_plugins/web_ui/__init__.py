@@ -41,7 +41,7 @@ from .api.tabs.system import router as system_router
 from .auth import router as auth_router
 from .config import install_cors_middleware
 from .console_access import console_access
-from .public import init_public
+from .public import include_router_once, init_public
 from .ready_banner import webui_ready_banner
 from .security import bind_lifecycle_context
 
@@ -129,14 +129,24 @@ WsApiRouter.include_router(chat_routes)
 async def _(context):
     from .api.tabs.dashboard.overview import start_probes
 
-    start_probes()
+    global _webui_owner, _webui_cleanup
+    if _webui_cleanup and not _webui_cleanup[1].done():
+        await asyncio.shield(_webui_cleanup[1])
+    _webui_cleanup = None
+    context.add_finalizer(_release_webui, context)
     bind_lifecycle_context(context)
+    _webui_owner = context
+    start_probes()
     try:
         await asyncio.to_thread(ensure_webui_secret)
+        if _webui_owner is not context:
+            return
         app: FastAPI = nonebot.get_app()
-        app.include_router(BaseApiRouter)
-        app.include_router(WsApiRouter)
-        public_ready = await init_public(app)
+        include_router_once(app, BaseApiRouter)
+        include_router_once(app, WsApiRouter)
+        public_ready = await init_public(app, lambda: _webui_owner is context)
+        if _webui_owner is not context:
+            return
         logger.info("<g>API启动成功</g>", "WebUi")
 
         async def emit_ready_banner() -> None:
@@ -210,11 +220,36 @@ async def _start_http_compat(context):
 
 @PriorityLifecycle.on_shutdown(priority=1000, component_id="management:webui")
 async def _cleanup_ready_banner():
+    await _release_webui(_webui_owner or (_webui_cleanup and _webui_cleanup[0]))
+
+
+_webui_owner = None
+_webui_cleanup = None
+
+
+async def _release_webui(owner):
+    """撤销本代管理绑定并独立收尾更新与探针。"""
+    global _webui_owner, _webui_cleanup
+    if _webui_cleanup and _webui_cleanup[0] is owner:
+        await asyncio.shield(_webui_cleanup[1])
+        return
+    if owner is None or owner is not _webui_owner:
+        return
+    _webui_owner = None
+    bind_lifecycle_context(None)
+    webui_ready_banner.reset()
+    _webui_cleanup = owner, asyncio.create_task(_stop_webui_services())
+    await asyncio.shield(_webui_cleanup[1])
+
+
+async def _stop_webui_services():
     from zhenxun.services.update.update_service import stop_webui_update
 
     from .api.tabs.dashboard.overview import invalidate_probes
 
-    await stop_webui_update()
-    await invalidate_probes(stopping=True)
-    bind_lifecycle_context(None)
-    webui_ready_banner.reset()
+    results = await asyncio.gather(
+        stop_webui_update(), invalidate_probes(stopping=True), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result

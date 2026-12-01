@@ -21,6 +21,7 @@ from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
 from zhenxun.services.ai.tools.models import ResolvedToolPayload, ToolResult
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 from zhenxun.services.log import logger
+from zhenxun.utils.platform import PlatformUtils
 
 from ._data_source import MODULE, PROACTIVE_SOURCES
 from ._reply import parse_silent
@@ -241,6 +242,15 @@ async def record_run(
                 "delivery": delivery,
                 "execution_status": status,
                 **(
+                    {
+                        "interjection_scope": PlatformUtils.get_platform_scope(
+                            context.get_bot()
+                        )
+                    }
+                    if source == "interject"
+                    else {}
+                ),
+                **(
                     {"schedule_id": schedule_id}
                     if (schedule_id := getattr(context.deps, "schedule_id", None))
                     else {}
@@ -458,7 +468,12 @@ def _transfer(persona_id: int):
             shared_state=context.shared_state,
         )
         child.run.caller = context.run.caller
-        for key in ("_personal_scene", "_personal_owner", "_entry_scene"):
+        for key in (
+            "_personal_scene",
+            "_personal_owner",
+            "_entry_scene",
+            "_chat_address",
+        ):
             if key in context.state:
                 child.state[key] = context.state[key]
         child.run.management_check = context.run.management_check

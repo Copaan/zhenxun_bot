@@ -45,6 +45,44 @@ def digest_identifier(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+async def official_superusers(bot) -> set[str]:
+    """按当前应用的身份映射核验配置中的超管。"""
+    from zhenxun.utils.platform import PlatformUtils
+
+    direct, digests = set(), set()
+    for value in PlatformUtils.get_superusers(bot):
+        if value.startswith("principal:"):
+            try:
+                direct.add(UUID(value.removeprefix("principal:")))
+            except ValueError:
+                continue
+        elif value and not value.isdecimal() and ":" not in value:
+            digests.add(digest_identifier(value))
+    owners = set()
+    if direct:
+        owners.update(
+            await QQOfficialIdentity.filter(
+                app_id=str(bot.self_id), principal_id__in=direct
+            )
+            .distinct()
+            .values_list("principal_id", flat=True)
+        )
+    if digests:
+        matches = {}
+        for digest, owner in (
+            await QQOfficialIdentity.filter(
+                app_id=str(bot.self_id), openid_digest__in=digests
+            )
+            .distinct()
+            .values_list("openid_digest", "principal_id")
+        ):
+            matches.setdefault(digest, set()).add(owner)
+        for unique in matches.values():
+            if len(unique) == 1:
+                owners.update(unique)
+    return {f"principal:{owner}" for owner in owners}
+
+
 @dataclass(frozen=True, slots=True)
 class OfficialQQEventContext:
     app_id: str

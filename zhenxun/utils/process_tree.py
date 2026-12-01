@@ -28,7 +28,7 @@ def _children_by_parent() -> dict[int, list[int]]:
     return result
 
 
-def verified_descendants(root: psutil.Process) -> list[psutil.Process]:
+def verified_descendants(root: psutil.Process, *, exclude=None) -> list[psutil.Process]:
     """按代校验出生时间，查找进程的全部后代
 
     参数:
@@ -61,6 +61,8 @@ def verified_descendants(root: psutil.Process) -> list[psutil.Process]:
                 if identity in seen:
                     continue
                 seen.add(identity)
+                if exclude is not None and exclude(child):
+                    continue
                 found.append(child)
                 pending.append((child, created))
             except (psutil.NoSuchProcess, psutil.ZombieProcess):

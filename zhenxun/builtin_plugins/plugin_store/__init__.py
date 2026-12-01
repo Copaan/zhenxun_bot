@@ -116,7 +116,8 @@ async def _(session: EventSession):
     try:
         result = await StoreManager.get_plugins_info()
         logger.info("查看插件列表", "插件商店", session=session)
-        await MessageUtils.build_message(result).send()
+        for page in result:
+            await MessageUtils.build_message(page).send()
     except Exception as e:
         logger.error(f"查看插件列表失败 e: {e}", "插件商店", session=session, e=e)
         await MessageUtils.build_message("获取插件列表失败...").send()
@@ -177,7 +178,8 @@ async def _(session: EventSession, plugin_name_or_author: str):
             f"搜索插件 name: {plugin_name_or_author} 失败 e: {e}"
         ).finish()
     logger.info(f"搜索插件 name: {plugin_name_or_author}", "插件商店", session=session)
-    await MessageUtils.build_message(result).send()
+    for page in result if isinstance(result, list) else [result]:
+        await MessageUtils.build_message(page).send()
 
 
 @_matcher.assign("update")

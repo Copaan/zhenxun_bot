@@ -1,7 +1,6 @@
 from nonebot import on_notice
 from nonebot.adapters import Bot, Event
 from nonebot.adapters.qq.event import FriendAddEvent, GroupAddRobotEvent
-from nonebot.matcher import Matcher
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import to_me
 from nonebot_plugin_alconna import (
@@ -101,14 +100,9 @@ async def _(
     event: Event,
     name: Match[str],
     session: Uninfo,
-    matcher: Matcher,
     is_detail: Query[bool] = AlconnaQuery("detail.value", False),
 ):
-    if (
-        isinstance(matcher, _menu_matcher)
-        and not name.available
-        and not is_detail.result
-    ):
+    if not name.available and not is_detail.result:
         if await send_configured_card(bot, event, "help"):
             return
     _is_superuser = PlatformUtils.is_superuser(bot, session.user.id)

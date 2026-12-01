@@ -24,9 +24,12 @@ from .model import (
 )
 
 
-def _loaded_metadata(runtime_module: str, module: str) -> tuple[str, str | None]:
+def _loaded_metadata(
+    runtime_module: str, module: str, loaded
+) -> tuple[str, str | None]:
     candidates = []
-    for plugin in nonebot.get_loaded_plugins():
+    exact = loaded.get(runtime_module)
+    for plugin in (exact,) if exact is not None else loaded.values():
         plugin_module = str(getattr(plugin, "module_name", "") or "")
         score = 0
         if plugin_module == runtime_module:
@@ -46,7 +49,7 @@ def _loaded_metadata(runtime_module: str, module: str) -> tuple[str, str | None]
     )
 
 
-def _loaded_commands(runtime_module: str, module: str) -> list[str]:
+def _loaded_commands(runtime_module: str, module: str, loaded=None) -> list[str]:
     """读取插件已注册的字面量指令，主指令在前，别名与快捷指令在后
 
     正则指令与带正则的快捷指令不列出；同一指令只保留一种指令前缀，
@@ -72,7 +75,14 @@ def _loaded_commands(runtime_module: str, module: str) -> list[str]:
     names = {runtime_module} if "." in runtime_module else {runtime_module, module}
     primary: list[str] = []
     extra: list[str] = []
-    for plugin in nonebot.get_loaded_plugins():
+    if loaded is None:
+        plugins = nonebot.get_loaded_plugins()
+    elif "." in runtime_module:
+        plugin = loaded.get(runtime_module)
+        plugins = (plugin,) if plugin is not None else ()
+    else:
+        plugins = loaded.values()
+    for plugin in plugins:
         name = str(getattr(plugin, "module_name", ""))
         if name not in names and not (
             "." not in runtime_module and name.endswith(f".{module}")
@@ -86,8 +96,8 @@ def _loaded_commands(runtime_module: str, module: str) -> list[str]:
             ),
         )
         for matcher in matchers:
-            if issubclass(matcher, AlconnaMatcher):
-                command = matcher.command()
+            command = matcher.command() if issubclass(matcher, AlconnaMatcher) else None
+            if command is not None:
                 head = command.command
                 if isinstance(head, str) and not head.startswith("re:"):
                     primary.append(prefix(command.prefixes) + head)
@@ -163,6 +173,7 @@ class ApiDataSource:
         from zhenxun.services.plugin_policy import plugin_policy_service
 
         policy_revision = (await plugin_policy_service.global_state())["revision"]
+        loaded = {p.module_name: p for p in nonebot.get_loaded_plugins()}
         for plugin in plugins:
             runtime_module = str(plugin.module_path or plugin.module)
             store_key = next(
@@ -194,7 +205,7 @@ class ApiDataSource:
                 ),
                 None,
             )
-            usage, homepage = _loaded_metadata(runtime_module, plugin.module)
+            usage, homepage = _loaded_metadata(runtime_module, plugin.module, loaded)
             if store_key:
                 management_source = "zhenxun_store"
                 management_route = "/store?source=zhenxun"
@@ -230,7 +241,7 @@ class ApiDataSource:
                     else "该插件不由插件商店管理，请手动维护插件文件"
                 ),
                 usage=usage,
-                commands=_loaded_commands(runtime_module, plugin.module),
+                commands=_loaded_commands(runtime_module, plugin.module, loaded),
                 homepage=homepage,
                 management_source=management_source,
                 management_route=management_route,

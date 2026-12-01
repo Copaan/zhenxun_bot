@@ -28,12 +28,12 @@ def _bucket(hour: datetime, unit: str) -> datetime:
 
 
 def _summary(values: list[int]) -> dict[str, Any]:
-    calls, failures, latency, prompt, completion = values
+    calls, failures, latency, prompt, completion, timed = values
     return {
         "calls": calls,
         "failures": failures,
         "success_rate": round((calls - failures) / calls, 4) if calls else None,
-        "avg_latency": round(latency / calls) if calls else None,
+        "avg_latency": round(latency / timed) if timed else None,
         "prompt_tokens": prompt,
         "completion_tokens": completion,
     }
@@ -60,21 +60,24 @@ async def model_stats(
             current[index] += value
     models: dict[tuple[str, str], list[int]] = {}
     series: dict[datetime, list[int]] = {}
-    total = [0] * len(COUNTERS)
+    total = [0] * (len(COUNTERS) + 1)
     step = timedelta(hours=1) if unit == "hour" else timedelta(hours=26)
     cursor = _bucket(since, unit)
     while cursor <= _bucket(now, unit):
-        series[cursor] = [0] * len(COUNTERS)
+        series[cursor] = [0] * len(total)
         cursor = _bucket(cursor + step, unit)
     for (hour, name, task), values in rows.items():
         if hour < since:
             continue
-        current = models.setdefault((name, task), [0] * len(COUNTERS))
+        values = [*values, 0 if task == "dsh_unmeasured" else values[0]]
+        current = models.setdefault(
+            (name, "dsh" if task == "dsh_unmeasured" else task), [0] * len(total)
+        )
         for index, value in enumerate(values):
             current[index] += value
         if model and name != model:
             continue
-        bucket = series.setdefault(_bucket(hour, unit), [0] * len(COUNTERS))
+        bucket = series.setdefault(_bucket(hour, unit), [0] * len(total))
         for index, value in enumerate(values):
             bucket[index] += value
             total[index] += value

@@ -121,7 +121,10 @@ def _copy_backup(source: Path, target: Path, stop: threading.Event) -> None:
         target.mkdir()
         with os.scandir(source) as entries:
             for entry in entries:
-                _copy_backup(Path(entry.path), target / entry.name, stop)
+                child = Path(entry.path)
+                if child == Path.cwd() / "data/ai/dsh/sdk-install/environments":
+                    continue
+                _copy_backup(child, target / entry.name, stop)
         shutil.copystat(source, target, follow_symlinks=False)
     elif stat.S_ISREG(info.st_mode):
         descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))

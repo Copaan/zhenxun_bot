@@ -43,6 +43,7 @@ DSH_PATH = DATA_PATH / "ai" / "dsh"
 BOOT_ID = uuid.uuid4().hex
 INTEGRATION = Path(__file__).with_name("dsh_guard.mjs")
 PRESETS = {"chat": "zhenxun-chat", "agent": "zhenxun-agent"}
+DESKTOP_VERSION = "0.2.2-rc.3"
 TOOLS = {"chat": [], "agent": ["zx_list", "zx_read", "zx_write", "ask_user_question"]}
 Approver = Callable[[str, str], Awaitable[bool]]
 Asker = Callable[[str], Awaitable[str]]
@@ -156,6 +157,11 @@ class DshSessions:
             return context.state.get("_personal_owner", caller)
         if mode == "chat" and caller and caller.source == "task":
             return context.state.get("_dsh_chat_target", caller)
+        address = context.state.get("_chat_address")
+        if mode == "chat" and address and address.scene == "guild_dm" and caller:
+            from dataclasses import replace
+
+            return replace(caller, user_id=f"guild_dm:{caller.user_id}")
         return caller
 
     @staticmethod
@@ -192,10 +198,47 @@ class DshSessions:
 
         def edit(data):
             item = data["owners"].get(owner)
+            address = context.state.get("_chat_address")
+            if address and address.platform == "qq_api":
+                from dataclasses import replace
+
+                event = context.get_event()
+                legacy_group = getattr(event, "group_id", None) or address.native_group
+                legacy = replace(
+                    caller,
+                    user_id=address.native_user,
+                    group_id=str(legacy_group) if caller.group_id else None,
+                )
+                old_key = cls.owner_key(legacy, mode)
+                old = data["owners"].get(old_key)
+                legacy_id = [legacy.group_id, legacy.user_id, address.message_id]
+                if address.message_id and any(
+                    (row.get("unresolved_run") or row.get("inflight") or {}).get(
+                        "input_id"
+                    )
+                    == legacy_id
+                    or row.get("overflow_input") == legacy_id
+                    for row in [*data["archives"], old or {}]
+                    if row.get("owner") == old_key
+                ):
+                    raise DshUnavailable("这条输入已有运行收据，未重复提交。")
+                if (
+                    item is None
+                    and old
+                    and (
+                        not cls.managed(old)
+                        or old.get("quarantined")
+                        or old.get("inflight")
+                    )
+                ):
+                    raise DshUnavailable(
+                        "旧会话的归属或运行结果待核验，请在会话管理中确认。"
+                    )
             input_id = context.state.get("_dsh_input_id")
             if input_id and any(
                 (row.get("unresolved_run") or row.get("inflight") or {}).get("input_id")
                 == input_id
+                or row.get("overflow_input") == input_id
                 for row in [*data["archives"], item or {}]
                 if row.get("owner") == owner
             ):
@@ -392,6 +435,7 @@ class DshSessions:
         if input_id and any(
             (row.get("inflight") or row.get("unresolved_run") or {}).get("input_id")
             == input_id
+            or row.get("overflow_input") == input_id
             for row in [current, *data["archives"]]
             if row.get("owner") == item["owner"]
         ):
@@ -425,8 +469,27 @@ class DshSessions:
             return item["origin"] == "managed"
         return not item.get("inherited")
 
+    @staticmethod
+    def candidate(item: dict) -> dict:
+        """准备独立的托管候选会话，不改变现有映射。"""
+        candidate = dict(item)
+        candidate.update(
+            remote_id="zx-" + uuid.uuid4().hex,
+            revision=item["revision"] + 1,
+            created=False,
+            inflight=None,
+            overflow_input=None,
+            quarantined=None,
+            delivery_note=None,
+            applied_persona=None,
+            model=None,
+            cwd=None,
+            plan=None,
+        )
+        return candidate
+
     @classmethod
-    def rotate_remote(cls, item: dict, reason: str) -> None:
+    def rotate_remote(cls, item: dict, reason: str, candidate=None) -> None:
         def edit(data):
             current = data["owners"].get(item["owner"])
             if current != item or not cls.managed(current):
@@ -439,18 +502,7 @@ class DshSessions:
                     "inflight": None,
                 }
             )
-            current.update(
-                remote_id="zx-" + uuid.uuid4().hex,
-                revision=current["revision"] + 1,
-                created=False,
-                inflight=None,
-                quarantined=None,
-                delivery_note=None,
-                applied_persona=None,
-                model=None,
-                cwd=None,
-                plan=None,
-            )
+            current.update(candidate if candidate is not None else cls.candidate(item))
             return dict(current)
 
         item.update(cls._mutate(edit))
@@ -491,9 +543,16 @@ class _Turn:
     proof: dict = field(default_factory=dict)
     usage: UsageInfo = field(default_factory=UsageInfo)
     seen: set[int] = field(default_factory=set)
+    settlements: dict[tuple, tuple[str, str]] = field(default_factory=dict)
+    metered: set[tuple] = field(default_factory=set)
+    request_time: int | None = None
     responses: dict[str, str] = field(default_factory=dict)
     remote_turn: int | None = None
+    compactions: dict[str, str] = field(default_factory=dict)
+    summary_seq: tuple[str, int, dict] | None = None
+    prune_seq: tuple[int, int] | None = None
     admitted: bool = False
+    retries_used: int = 0
     terminal_received: bool = False
     stop_confirmation: str = "not_requested"
     revoked: bool = False
@@ -504,7 +563,120 @@ class _Turn:
     calls_saved: bool = False
     checked_at: float = 0.0
 
-    def mark_submission(self, phase: Literal["unknown", "accepted"]):
+    previous: dict | None = None
+
+    def note_pressure(self, pressure):
+        """记录会话起始时官方计量投影的快照，不用于签发额度或授权。"""
+        if isinstance(pressure, dict):
+            values = {
+                key: pressure[key]
+                for key in ("pressureTokens", "projectedTokens", "contextWindow")
+                if type(pressure.get(key)) is int and 0 <= pressure[key] < 2**32
+            }
+            if values:
+                self.context.run.operations.setdefault("dsh", {})["pressure"] = values
+
+    def note_compaction(self, event, kind, data, seq):
+        """按轮次暂存原生压缩的无正文证据，认领后才发布。"""
+        pending = self.summary_seq
+        self.summary_seq = None
+        prune = self.prune_seq
+        self.prune_seq = None
+        op = event.get("surfaceOp")
+        replacement = isinstance(op, dict) and all(
+            type(op.get(k)) is int for k in ("startSeq", "endSeq")
+        )
+        if self.admitted and kind == "compaction/prune":
+            span = data.get("shadowedRange")
+            if (
+                isinstance(span, dict)
+                and type(span.get("start")) is int
+                and type(span.get("end")) is int
+                and (0 <= span["start"] < seq and span.get("end") == span["start"])
+            ):
+                self.prune_seq = seq, span["start"]
+        if (
+            prune
+            and kind == "tool/result"
+            and seq == prune[0] + 1
+            and replacement
+            and (
+                event.get("surfaceOp")
+                == {"op": "replace", "startSeq": prune[1], "endSeq": prune[1]}
+            )
+        ):
+            info = self.context.run.operations.setdefault("dsh", {})
+            info["pruned_results"] = info.get("pruned_results", 0) + 1
+        if pending and pending[1] + 1 == seq and kind == "user/message":
+            if replacement and op == pending[2]:
+                self.compactions[pending[0]] = "replaced"
+        ident = data.get("compactionId")
+        if (
+            type(self.remote_turn) is int
+            and (
+                (type(data.get("turn")) is int and data["turn"] == self.remote_turn)
+                or (kind == "compaction/summary" and "turn" not in data)
+            )
+            and isinstance(ident, str)
+            and 0 < len(ident) <= 128
+        ):
+            if kind == "compaction/start" and len(self.compactions) < 16:
+                self.compactions.setdefault(ident, "started")
+            elif ident in self.compactions:
+                if (
+                    kind == "compaction/summary"
+                    and self.compactions[ident] == "started"
+                ):
+                    span = data.get("shadowedRange")
+                    if (
+                        isinstance(span, dict)
+                        and all(type(span.get(k)) is int for k in ("start", "end"))
+                        and 0 <= span["start"] <= span["end"] < seq
+                    ):
+                        self.summary_seq = (
+                            ident,
+                            seq,
+                            {
+                                "op": "replace",
+                                "startSeq": span["start"],
+                                "endSeq": span["end"],
+                            },
+                        )
+                elif kind == "compaction/end" and self.compactions[ident] in {
+                    "started",
+                    "replaced",
+                }:
+                    if "error" in data:
+                        self.compactions[ident] = (
+                            "not_smaller"
+                            if str(data["error"]).startswith("summary is not smaller")
+                            else "failed"
+                        )
+                    else:
+                        self.compactions[ident] = (
+                            "reduced"
+                            if self.compactions[ident] == "replaced"
+                            else "unconfirmed"
+                        )
+        if (
+            self.admitted
+            and self.compactions
+            and kind in {"user/message", "compaction/start", "compaction/end"}
+        ):
+            states = list(self.compactions.values())
+            self.context.run.operations.setdefault("dsh", {})["compaction"] = {
+                "attempts": len(states),
+                "last": states[-1],
+                "reduced": states.count("reduced"),
+            }
+
+    def update_binding(self, **changes):
+        if self.previous is not None:
+            self.binding.update(changes)
+        else:
+            DshSessions.for_binding(self.binding).update(self.binding, **changes)
+
+    def mark_submission(self, phase: Literal["not_submitted", "unknown", "accepted"]):
         """在发送边界持久化本轮提交状态，通信中断时不覆盖旧收据。"""
         flight = self.binding.get("inflight") or {}
         if flight.get("run_id") != self.context.run.run_id:
@@ -568,6 +740,14 @@ class _Turn:
         返回:
             tuple[str, UsageInfo, str]: 最终文本、用量与结束原因
         """
+        if (
+            outcome == "error"
+            and self.context.run.operations.get("dsh", {})
+            .get("model_error", {})
+            .get("code")
+            == "CONTEXT_WINDOW_EXCEEDED"
+        ):
+            raise DshUnavailable("DSH 模型上下文已满，可新建会话；本轮未重发。")
         if outcome != "completed":
             reason = "模型请求失败" if outcome == "error" else f"未完成（{outcome}）"
             raise DshUnavailable(f"DSH 本轮{reason}，没有生成回复。")
@@ -634,10 +814,65 @@ class DshRuntime:
     _turns: ClassVar[dict[str, _Turn]] = {}
 
     @staticmethod
+    def _compaction_group() -> dict:
+        """生成仅作用于真寻聊天预设的原生压缩组件。"""
+        return {
+            "id": "compaction",
+            "name": "cordis:group",
+            "group": True,
+            "isolate": {"compaction": True, "toolResultPruner": True},
+            "config": [
+                {
+                    "id": "compaction-basic",
+                    "name": "@deepseek-ai/dsh-compaction-basic",
+                    "config": {"compactionRetries": 0, "maxOverflowRetries": 0},
+                },
+                {
+                    "id": "tool-result-pruner",
+                    "name": "@deepseek-ai/dsh-compaction-tool-result-pruner",
+                    "config": {
+                        "thresholdChars": 8192,
+                        "headChars": 4096,
+                        "tailChars": 1024,
+                    },
+                },
+            ],
+        }
+
+    @staticmethod
+    def chat_preset_patch() -> str:
+        """生成供管理员合并到当前桌面 profile 的普通聊天预设。"""
+        guard = INTEGRATION.resolve()
+        revision = hashlib.sha256(guard.read_bytes()).hexdigest()
+        plugins = [
+            DshRuntime._compaction_group(),
+            {"id": "native-executor", "name": "@deepseek-ai/dsh-tool-executor-native"},
+            {
+                "id": "zhenxun-guard",
+                "name": f"{guard.as_uri()}?revision={revision}",
+                "config": {"root": str(DSH_PATH.resolve()), "mode": "chat"},
+            },
+        ]
+        preset = {
+            "id": "preset-zhenxun-chat",
+            "name": "@deepseek-ai/dsh-agent-preset",
+            "config": {
+                "id": PRESETS["chat"],
+                "name": "Zhenxun chat",
+                "plugins": plugins,
+            },
+        }
+        return yaml.safe_dump([{"insert": [preset]}], sort_keys=False)
+
+    @staticmethod
     def verify_preset(document: dict, mode: str) -> str:
         """核对专用预设的完整组成与守卫文件修订，不接受同名替代能力。"""
         try:
             rows = yaml.safe_load(document["content"])
+            if mode == "chat" and isinstance(rows, list):
+                group = DshRuntime._compaction_group()
+                if group in rows:
+                    rows.remove(group)
             wanted = {"native-executor", "zhenxun-guard"}
             if mode == "agent":
                 wanted.add("ask-user")
@@ -686,6 +921,15 @@ class DshRuntime:
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise DshUnavailable("DSH 专用预设或守卫组成不符，未提交问题。") from exc
 
+    @staticmethod
+    async def desktop_login(client):
+        """读取桌面账号状态，不将未知响应当成已登录。"""
+        account = await client.rpc("account/getState", args={})
+        state = account.get("status") if isinstance(account, dict) else None
+        if state not in ("signed-out", "credential-stored"):
+            raise DshUnavailable("桌面登录状态无法确认。")
+        return state
+
     @classmethod
     async def status(cls, settings: DshSettings) -> dict:
         if settings.transport == "sdk":
@@ -715,7 +959,12 @@ class DshRuntime:
                 "media_to_text": media,
                 "native_agent": True,
             },
-            "retry_policy": {"max_attempts": 5, "delays_seconds": [2, 5, 10, 20]},
+            "retry_policy": {
+                "scope": "run",
+                "max_retries": 4,
+                "max_attempts": 5,
+                "delays_seconds": [2, 5, 10, 20],
+            },
             "migration_required": settings.migration_required,
         }
         if settings.migration_required:
@@ -727,12 +976,25 @@ class DshRuntime:
         client = None
         try:
             client = await DesktopClient.open(settings.desktop_url, settings.home)
+            if client.version != DESKTOP_VERSION:
+                result.update(
+                    connected=True,
+                    version=client.version,
+                    reason="当前桌面版本不在已核验协议范围内。",
+                )
+                return result
+            result.update(
+                connected=True, endpoint=client.endpoint, version=client.version
+            )
+            login = await cls.desktop_login(client)
+            result.update(login_state=login, logged_in=login == "credential-stored")
+            if not result["logged_in"]:
+                result["reason"] = "桌面已连接，请先登录。"
+                return result
             presets = await client.rpc("agentPresets/list", args={})
             entries = (
                 presets if isinstance(presets, list) else presets.get("presets", [])
             )
-            result.update(connected=True, endpoint=client.endpoint)
-            result["version"] = client.version
             marker = read_json_locked(
                 DSH_PATH / "forwarding-ready.json", {}, strict=True
             )
@@ -743,13 +1005,33 @@ class DshRuntime:
                 == hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
             )
             result["standard_ready"] = any(p.get("id") == "standard" for p in entries)
-            login = await client.rpc("account/getState", args={})
-            result["login_state"] = login.get("status")
-            result["logged_in"] = False if login.get("status") == "signed-out" else None
             result["presets"] = {
                 mode: any(p.get("id") == name for p in entries)
                 for mode, name in PRESETS.items()
             }
+            if result["presets"]["chat"]:
+                result["presets"]["chat"] = False
+                document = await client.rpc(
+                    "agentPresets/read", args={"agentPreset": PRESETS["chat"]}
+                )
+                try:
+                    cls.verify_preset(document, "chat")
+                    result["presets"]["chat"] = True
+                    result["chat_compaction_declared"] = (
+                        cls._compaction_group() in yaml.safe_load(document["content"])
+                    )
+                    if not result["chat_compaction_declared"]:
+                        result["chat_preset_issue"] = (
+                            "普通聊天可用，当前预设未声明原生压缩。"
+                        )
+                        result["chat_preset_patch"] = cls.chat_preset_patch()
+                except DshUnavailable:
+                    result["presets"]["chat"] = False
+                    result["chat_preset_issue"] = "真寻普通聊天预设与当前守卫不一致。"
+            else:
+                result["chat_preset_issue"] = "桌面未加载真寻普通聊天预设。"
+            if not result["presets"]["chat"]:
+                result["chat_preset_patch"] = cls.chat_preset_patch()
             result["reason"] = "桌面已连接，每轮执行前会再次校验授权。"
         except (Exception, RunInterrupted) as exc:
             result["reason"] = (
@@ -773,11 +1055,21 @@ class DshRuntime:
             raise DshUnavailable("运行授权已失效")
         context, binding = turn.context, turn.binding
         PermissionUtils.ensure_current(context)
-        current = DshSessions._read()["owners"].get(binding["owner"])
+        current = (
+            DshSessions.for_binding(binding)._read()["owners"].get(binding["owner"])
+        )
         if (
             not current
             or current["local_id"] != binding["local_id"]
-            or current["remote_id"] != binding["remote_id"]
+            or (
+                current != turn.previous
+                if turn.previous is not None
+                else current["remote_id"] != binding["remote_id"]
+            )
+            or (
+                turn.previous is not None
+                and (payload.get("tool") or payload.get("scope"))
+            )
         ):
             raise DshUnavailable("会话映射已失效")
         if (
@@ -787,16 +1079,50 @@ class DshRuntime:
             != hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
         ):
             raise DshUnavailable("桌面执行归属或守卫修订不匹配")
-        if binding.get("native"):
+        if payload.get("scope") in {"retry-check", "retry-commit"}:
             check = context.state.get("_dsh_authorization_check")
             if (
-                payload.get("scope") != "retry"
-                or payload.get("mode") != "agent"
+                payload.get("requestId") != turn.request_id
                 or check is None
-                or await check() != "agent"
+                or await check() != binding["mode"]
+                or turn.revoked
+                or turn.terminal_received
+                or any(
+                    row.get("uncertain")
+                    for row in context.run.operations.get("deliveries", {}).values()
+                )
+                or any(
+                    row.get("status") in {"running", "unknown"}
+                    for row in context.run.operations.get("dsh_tools", {}).values()
+                )
             ):
-                raise DshUnavailable("本次转发已结束，不能继续自动重试。")
-            return {"allowed": True}
+                raise DshUnavailable("本轮不能继续重试。")
+            if context.run.cancellation_token is None:
+                raise DshUnavailable("本轮取消凭据不可用。")
+            context.run.cancellation_token.raise_if_cancelled()
+            deadline = context.run.budget.get("deadline")
+            if (
+                deadline is None
+                or deadline <= time.monotonic()
+                or turn.retries_used >= 4
+            ):
+                raise DshUnavailable("本轮重试预算已结束。")
+            if payload["scope"] == "retry-commit":
+                if payload.get("retry") != turn.retries_used + 1:
+                    raise DshUnavailable("重试序号已失效。")
+                turn.retries_used += 1
+                context.run.operations.setdefault("dsh", {}).update(
+                    retry_scope="run", retries_used=turn.retries_used
+                )
+            return {
+                "allowed": True,
+                "used": turn.retries_used,
+                "remainingMs": int((deadline - time.monotonic()) * 1000),
+            }
+        if binding.get("transport") == "sdk":
+            raise DshUnavailable("SDK 不使用桌面工具授权。")
+        if binding.get("native"):
+            raise DshUnavailable("原生转发仅提供本轮重试授权。")
         execution_mode = "chat" if binding["preset"] == PRESETS["chat"] else "agent"
         if payload.get("mode") != execution_mode or sorted(
             payload.get("tools") or []
@@ -859,8 +1185,10 @@ class DshRuntime:
         turn = _Turn(context, binding, client, approve, ask)
         cls._turns[context.run.run_id] = turn
         try:
-            if client.version != "0.2.2-rc.3":
+            if client.version != DESKTOP_VERSION:
                 raise DshUnavailable("当前桌面版本不在已核验协议范围内，已阻止执行。")
+            if await cls.desktop_login(client) != "credential-stored":
+                raise DshUnavailable("桌面未登录，未提交问题。")
             guard_revision = hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
             context.run.operations.setdefault("dsh", {})["submission"] = "not_submitted"
             DshControl.verify_home(binding, client)
@@ -868,10 +1196,67 @@ class DshRuntime:
                 raise DshUnavailable("桌面数据目录已变化，未切换。")
 
             async def recover(reason):
+                nonlocal binding
                 if binding.get("desktop_home") != str(client.home):
                     raise DshUnavailable("无法确认原桌面数据目录，未自动更换。")
-                await DshControl.recover(context, binding, client, reason)
+                await DshControl.recover(
+                    context, binding, client, reason, prepare_only=True
+                )
+                turn.previous = binding
+                binding = turn.binding = DshSessions.candidate(binding)
 
+            async def commit():
+                if turn.previous is not None:
+                    old = turn.previous
+                    reason = context.run.operations["dsh"]["recovered"]
+                    activity = await Foreground.observe(
+                        client, "desktop", old["remote_id"]
+                    )
+                    if activity is Foreground.BUSY or (
+                        reason == "missing" and activity is not Foreground.MISSING
+                    ):
+                        raise DshUnavailable("原会话已开始执行，未切换。")
+                    if (
+                        await context.state["_dsh_authorization_check"]()
+                        != binding["mode"]
+                    ):
+                        raise DshUnavailable("授权已变化，未切换。")
+                    context.run.cancellation_token.raise_if_cancelled()
+                    DshControl.check_local(old, context)
+                    DshSessions.rotate_remote(old, reason, binding)
+                    context.run.operations["dsh"]["recovery_committed"] = reason
+                    turn.binding, turn.previous = old, None
+
+            if binding.get("native"):
+                if (
+                    not binding["created"]
+                    or binding.get("quarantined")
+                    or binding.get("inflight")
+                ):
+                    presets = await client.rpc("agentPresets/list", args={})
+                    entries = (
+                        presets
+                        if isinstance(presets, list)
+                        else presets.get("presets", [])
+                    )
+                    if not any(
+                        p.get("id") == "standard" for p in entries
+                    ) and not binding.get("inherited"):
+                        raise DshUnavailable("桌面缺少 standard 预设，未切换。")
+            else:
+                presets = await client.rpc("agentPresets/list", args={})
+                entries = (
+                    presets if isinstance(presets, list) else presets.get("presets", [])
+                )
+                if not any(p.get("id") == binding["preset"] for p in entries):
+                    raise DshUnavailable("缺少真寻专用 DSH 安全预设，已阻止执行。")
+                document = await client.rpc(
+                    "agentPresets/read", args={"agentPreset": binding["preset"]}
+                )
+                execution_mode = (
+                    "chat" if binding["preset"] == PRESETS["chat"] else "agent"
+                )
+                preset_revision = cls.verify_preset(document, execution_mode)
             if binding.get("inflight") or binding.get("quarantined"):
                 await recover(binding.get("quarantined") or "previous_run_unknown")
             elif binding.get("created"):
@@ -884,33 +1269,24 @@ class DshRuntime:
                     raise DshUnavailable("当前会话正在执行或等待输入。")
             if binding.get("native"):
                 await cls._start_native(turn, settings, guard_revision)
+                await commit()
                 return turn
-            if (
-                binding["created"]
-                and not binding.get("inherited")
-                and (
-                    binding.get("desktop_identity") != list(client.identity)
-                    or binding.get("guard_revision") != guard_revision
-                )
-            ):
-                await recover("guard_changed")
-            presets = await client.rpc("agentPresets/list", args={})
-            entries = (
-                presets if isinstance(presets, list) else presets.get("presets", [])
-            )
-            if not any(p.get("id") == binding["preset"] for p in entries):
-                raise DshUnavailable("缺少真寻专用 DSH 安全预设，已阻止执行。")
-            document = await client.rpc(
-                "agentPresets/read", args={"agentPreset": binding["preset"]}
-            )
-            execution_mode = "chat" if binding["preset"] == PRESETS["chat"] else "agent"
-            preset_revision = cls.verify_preset(document, execution_mode)
-            if (
-                binding["created"]
-                and not binding.get("inherited")
-                and binding.get("preset_revision") != preset_revision
-            ):
-                await recover("preset_changed")
+            if binding["created"] and not binding.get("inherited"):
+                if binding.get("guard_revision") != guard_revision:
+                    await recover("guard_changed")
+                elif binding.get("preset_revision") != preset_revision:
+                    await recover("preset_changed")
+                elif binding.get("desktop_identity") != list(client.identity):
+                    state = await client.rpc(
+                        "session/state", {"sessionId": binding["remote_id"]}
+                    )
+                    if (
+                        Foreground.read("desktop", state) is not Foreground.IDLE
+                        or type(state.get("active")) is not bool
+                    ):
+                        raise DshUnavailable("新桌面进程未确认原会话状态，未切换。")
+                    if not state["active"]:
+                        await recover("desktop_restarted")
             workspace = (
                 Path(binding["cwd"])
                 if binding.get("inherited")
@@ -931,7 +1307,7 @@ class DshRuntime:
                 cwd=str(workspace.resolve()),
             )
             if not binding["created"]:
-                await client.rpc(
+                created = await client.rpc(
                     "session/create",
                     {
                         "sessionId": binding["remote_id"],
@@ -943,10 +1319,13 @@ class DshRuntime:
                         "agentPreset": binding["preset"],
                     },
                 )
-                if not turn.proof:
+                if (
+                    not isinstance(created, dict)
+                    or created.get("sessionId") != binding["remote_id"]
+                    or not turn.proof
+                ):
                     raise DshUnavailable("专用守卫没有完成执行前握手，未提交问题。")
-                DshSessions.update(
-                    binding,
+                turn.update_binding(
                     created=True,
                     desktop_identity=list(client.identity),
                     desktop_home=str(client.home),
@@ -962,7 +1341,10 @@ class DshRuntime:
                 state.get("active") is not True and not binding.get("inherited")
             ) or Foreground.read("desktop", state) is not Foreground.IDLE:
                 raise DshUnavailable("该 DSH 会话仍有未结束的执行，未提交新输入。")
-            DshSessions.update(binding, inflight=turn.inflight())
+            turn.update_binding(
+                inflight=turn.inflight(), desktop_identity=list(client.identity)
+            )
+            await commit()
             return turn
         except BaseException:
             await cls.release(turn)
@@ -994,8 +1376,7 @@ class DshRuntime:
             )
             if created.get("sessionId") != binding["remote_id"]:
                 raise DshUnavailable("桌面返回了不同会话，未提交问题。")
-            DshSessions.update(
-                binding,
+            turn.update_binding(
                 created=True,
                 desktop_home=str(client.home),
                 home_identity=DshControl.home_identity(client),
@@ -1022,8 +1403,7 @@ class DshRuntime:
             "workspace/unarchiveSession", {"sessionId": binding["remote_id"]}
         )
         turn.write_lease(native=True)
-        DshSessions.update(
-            binding,
+        turn.update_binding(
             model=info["model"],
             plan=info["plan"],
             preset=info["preset"],
@@ -1117,6 +1497,14 @@ class DshRuntime:
                         if value.get("type") == "snapshot":
                             if submitted:
                                 raise RunInterrupted("DSH 意外历史快照")
+                            projection = value.get("projections")
+                            if (
+                                isinstance(projection, dict)
+                                and projection.get("kind") == "sequenced"
+                            ):
+                                values = projection.get("values")
+                                if isinstance(values, dict):
+                                    turn.note_pressure(values.get("contextPressure"))
                             ready = True
                         elif value.get("type") == "event":
                             outcome = cls.consume(turn, value.get("event") or {})
@@ -1182,20 +1570,35 @@ class DshRuntime:
         configuration.update(model=turn.context.run.current_model, native=selected)
         turn.context.run.operations.setdefault("dsh", {})["model"] = selected
         if turn.binding.get("model") != selected:
-            DshSessions.for_binding(turn.binding).update(turn.binding, model=selected)
+            turn.update_binding(model=selected)
 
     @staticmethod
     def consume(
         turn: _Turn, event: dict, *, message_id: str | None = None
     ) -> str | None:
         seq = event.get("seq")
-        if turn.terminal_received or not isinstance(seq, int) or seq in turn.seen:
+        if turn.terminal_received or type(seq) is not int or seq in turn.seen:
+            return None
+        data, kind = event.get("data") or {}, event.get("type")
+        if not isinstance(data, dict):
             return None
         turn.seen.add(seq)
-        data, kind = event.get("data") or {}, event.get("type")
         if kind == "turn/start":
             if not turn.admitted:
-                turn.remote_turn = data.get("turn")
+                turn.compactions.clear()
+                turn.summary_seq = None
+                turn.remote_turn = (
+                    data["turn"] if type(data.get("turn")) is int else None
+                )
+            return None
+        if (
+            not turn.admitted
+            and kind == "turn/end"
+            and data.get("turn") == turn.remote_turn
+        ):
+            turn.compactions.clear()
+            turn.summary_seq = None
+            turn.remote_turn = None
             return None
         if kind == "user/message" and turn.remote_turn is not None:
             message = data.get("message") or data
@@ -1204,6 +1607,7 @@ class DshRuntime:
                     turn.admitted = True
             elif (message.get("source") or {}).get("rpcId") == turn.request_id:
                 turn.admitted = True
+        turn.note_compaction(event, kind, data, seq)
         if not turn.admitted or data.get("turn") not in {None, turn.remote_turn}:
             return None
         if kind == "request/header":
@@ -1212,8 +1616,45 @@ class DshRuntime:
             if (header.get("adapterDefaults") or {}).get("reasoningEffort") is True:
                 selection.pop("reasoningEffort", None)
             DshRuntime.record_selection(turn, selection)
-        elif kind == "model/selection":
-            DshRuntime.record_selection(turn, data)
+            info = turn.context.run.operations.setdefault("dsh", {})
+            output = selection.get("maxTokens")
+            info["output_limit"] = (
+                output if type(output) is int and 0 < output < 2**32 else None
+            )
+            manifest = header.get("tools")
+            if isinstance(manifest, list):
+                info["model_tools"] = sorted(
+                    {
+                        t["name"][:128]
+                        for t in manifest
+                        if isinstance(t, dict) and isinstance(t.get("name"), str)
+                    }
+                )[:512]
+        elif kind == "request/context":
+            info = turn.context.run.operations.setdefault("dsh", {})
+            model = turn.binding.get("model") or {}
+            window, output = data.get("contextWindow"), info.get("output_limit")
+            if (
+                model
+                and model.get("model") == data.get("model")
+                and model.get("provider") == data.get("provider")
+                and type(window) is int
+                and type(output) is int
+                and 0 < output < window < 2**32
+            ):
+                limits = {"model": model, "window": window, "output": output}
+                if limits != turn.binding.get("context_limits"):
+                    DshSessions.for_binding(turn.binding).update(
+                        turn.binding, context_limits=limits
+                    )
+        elif kind == "model/selection" and data.get("model") and data.get("provider"):
+            turn.context.run.operations.setdefault("dsh", {})[
+                "next_selection_event"
+            ] = {
+                k: data[k]
+                for k in ("model", "provider", "reasoningEffort")
+                if k in data
+            }
         tools = turn.context.run.operations.setdefault("dsh_tools", {})
         callback = turn.context.state.get("_dsh_event")
         if kind in {"llm/retry", "llm/retry-started"}:
@@ -1225,6 +1666,10 @@ class DshRuntime:
                 "code": (data.get("failure") or {}).get("code"),
             }
             turn.context.run.operations.setdefault("dsh", {})["retry"] = progress
+            if data.get("policyKey") == "zhenxun-run-budget" or (
+                kind == "llm/retry-started" and turn.retries_used
+            ):
+                progress.update(scope="run", retry=data.get("retry"), max_retries=4)
             if callback:
                 callback(
                     {"type": "retry", "run_id": turn.context.run.run_id, **progress}
@@ -1276,6 +1721,10 @@ class DshRuntime:
                             "result": output,
                         }
                     )
+        if kind in {"request/header", "step/start", "llm/retry-started"}:
+            turn.request_time = event.get("time")
+        if kind in {"assistant/message", "assistant/attempt"}:
+            DshRuntime.record_settlement(turn, event)
         if kind == "assistant/message":
             message = data.get("message") or {}
             message_id = message.get("id")
@@ -1291,30 +1740,118 @@ class DshRuntime:
                     turn.responses[message_id] = text
                 return None
             turn.responses[message_id] = text
-            counts = data.get("usage") or {}
-            cached = int(counts.get("cacheReadTokens") or 0)
-            prompt = int(counts.get("inputTokens") or 0) + cached
-            output = int(counts.get("outputTokens") or 0)
-            turn.usage.prompt_tokens += prompt
-            turn.usage.prompt_cache_hit_tokens += cached
-            if "cacheReadTokens" in counts:
-                turn.context.run.budget["reported_cache_read"] = (
-                    turn.usage.prompt_cache_hit_tokens
-                )
-            turn.usage.completion_tokens += output
-            turn.usage.total_tokens += int(counts.get("totalTokens") or prompt + output)
-            turn.context.run.budget["tokens"] = turn.usage.total_tokens
         if kind == "turn/end":
             if data.get("turn") is None or data["turn"] != turn.remote_turn:
                 return None
             turn.terminal_received = True
             reason = data.get("reason") or {}
-            if (reason.get("error") or {}).get(
-                "message"
-            ) == "Zhenxun tool manifest mismatch":
+            error = reason.get("error")
+            if not isinstance(error, dict):
+                error = {}
+            if reason.get("kind") == "error":
+                diagnostics = {}
+                code = error.get("code")
+                if isinstance(code, str) and re.fullmatch(
+                    r"[A-Z][A-Z0-9_]{0,63}", code
+                ):
+                    diagnostics["code"] = code
+                status = error.get("status") or error.get("statusCode")
+                if type(status) is int and 100 <= status <= 599:
+                    diagnostics["status"] = status
+                if code == "CONTEXT_WINDOW_EXCEEDED":
+                    for key, pattern in (
+                        (
+                            "window",
+                            r"context (?:window|length)(?: is| of|:)?\s*([0-9,]+)",
+                        ),
+                        (
+                            "input",
+                            r"([0-9,]+)\s*(?:input tokens|"
+                            r"(?:tokens )?in (?:the|your) messages)",
+                        ),
+                        (
+                            "output",
+                            r"([0-9,]+)\s*(?:output tokens|"
+                            r"(?:tokens )?(?:for|in) the completion)",
+                        ),
+                    ):
+                        value = error.get(key)
+                        if type(value) is not int:
+                            match = re.search(
+                                pattern, str(error.get("message") or "")[:1024], re.I
+                            )
+                            value = (
+                                int(match[1].replace(",", ""))
+                                if match and match[1].replace(",", "").isdigit()
+                                else None
+                            )
+                        if type(value) is int and 0 <= value < 2**32:
+                            diagnostics[key] = value
+                turn.context.run.operations.setdefault("dsh", {})["model_error"] = (
+                    diagnostics
+                )
+            if error.get("message") == "Zhenxun tool manifest mismatch":
                 raise DshUnavailable("本轮工具配置不一致，未生成回复。")
             return reason.get("kind", "unknown")
         return None
+
+    @staticmethod
+    def record_settlement(turn: _Turn, event: dict) -> None:
+        """按当前轮的持久模型事件分别归集调用、耗时和用量。"""
+        from zhenxun.services.ai.llm.stats import ModelStats
+
+        data = event["data"]
+        message = data.get("message") or {}
+        ok = event["type"] == "assistant/message"
+        receipt = message.get("id") if ok else event["seq"]
+        key = (
+            (event["type"], receipt) if receipt is not None else ("usage", event["seq"])
+        )
+        counts = data.get("usage")
+        if not isinstance(counts, dict):
+            for frame in reversed(data.get("stream") or []):
+                chunk = frame.get("chunk", frame)
+                if isinstance(chunk.get("usage"), dict):
+                    counts = chunk["usage"]
+                    break
+        if key not in turn.settlements:
+            source_model = (message.get("source") or {}).get("model")
+            route = (
+                ("dsh:" + source_model)
+                if source_model
+                else (turn.context.run.current_model or "dsh:unknown")
+            )
+            start, end = turn.request_time, event.get("time")
+            timed = isinstance(start, int) and isinstance(end, int) and end >= start
+            task = "dsh" if timed else "dsh_unmeasured"
+            turn.settlements[key] = (route, task)
+            if receipt is not None:
+                ModelStats.add_counts(
+                    route, task, 1, int(not ok), end - start if timed else 0, 0, 0
+                )
+            turn.request_time = None
+        if key in turn.metered or not isinstance(counts, dict) or not counts:
+            return
+
+        def amount(name: str) -> int:
+            value = counts.get(name)
+            return value if type(value) is int and value >= 0 else 0
+
+        cached = amount("cacheReadTokens")
+        prompt = amount("inputTokens") + cached + amount("cacheWriteTokens")
+        output = amount("outputTokens")
+        turn.metered.add(key)
+        turn.usage.prompt_tokens += prompt
+        turn.usage.prompt_cache_miss_tokens += prompt - cached
+        turn.usage.prompt_cache_hit_tokens += cached
+        turn.usage.completion_tokens += output
+        turn.usage.total_tokens += amount("totalTokens") or prompt + output
+        turn.context.run.budget["tokens"] = turn.usage.total_tokens
+        if "cacheReadTokens" in counts:
+            turn.context.run.budget["reported_cache_read"] = (
+                turn.usage.prompt_cache_hit_tokens
+            )
+        ModelStats.add_counts(*turn.settlements[key], 0, 0, 0, prompt, output)
 
     @staticmethod
     async def save_calls(turn: _Turn) -> None:
@@ -1330,7 +1867,7 @@ class DshRuntime:
 
         context = turn.context
         bridge = context.state.get("_dsh_chat_tools")
-        bridged = bridge.identities if bridge else {}
+        bridged = bridge.receipts if bridge else {}
         records = [
             AIAgentCall(
                 run_id=context.run.run_id,
@@ -1344,8 +1881,8 @@ class DshRuntime:
                 is_error=call.get("is_error", True),
                 duration=call.get("duration", 0),
             )
-            for call in turn.calls.values()
-            if call["name"] not in bridged
+            for call_id, call in turn.calls.items()
+            if call_id not in bridged
         ]
         if not records:
             return
@@ -1401,6 +1938,16 @@ class DshRuntime:
             and turn.context.run.cancellation_token.reason == "cancelled"
         )
         try:
+            flight = turn.binding.get("inflight") or {}
+            if (
+                flight.get("run_id") == turn.context.run.run_id
+                and flight.get("submission") == "not_submitted"
+            ):
+                DshSessions.for_binding(turn.binding).update(
+                    turn.binding, inflight=None
+                )
+                turn.stop_confirmation = "not_submitted"
+                return
             if turn.terminal_received:
                 turn.stop_confirmation = (
                     "foreground_confirmed" if native else "confirmed"
@@ -1435,13 +1982,33 @@ class DshRuntime:
             turn.stop_confirmation
         )
         info = turn.context.run.operations["dsh"]
-        info["result_uncertain"] = info.get("submission") == "unknown" or (
-            info.get("submission") == "accepted" and not turn.terminal_received
+        effects_unknown = any(
+            entry.get("status") == "unknown"
+            for entry in turn.context.run.operations.get("dsh_tools", {}).values()
+        ) or any(
+            record.get("uncertain")
+            for record in turn.context.run.operations.get("deliveries", {}).values()
+        )
+        info["result_uncertain"] = (
+            effects_unknown
+            or info.get("submission") == "unknown"
+            or (info.get("submission") == "accepted" and not turn.terminal_received)
+        )
+        overflow = (
+            turn.terminal_received
+            and (info.get("model_error") or {}).get("code") == "CONTEXT_WINDOW_EXCEEDED"
         )
         try:
             DshSessions.for_binding(turn.binding).update(
                 turn.binding,
-                quarantined="interrupted",
+                quarantined="context_overflow_effect_unknown"
+                if overflow and effects_unknown
+                else "context_overflow"
+                if overflow
+                else "interrupted",
+                overflow_input=(turn.binding.get("inflight") or {}).get("input_id")
+                if overflow
+                else turn.binding.get("overflow_input"),
                 inflight=None
                 if not info["result_uncertain"]
                 and turn.stop_confirmation in STOP_CONFIRMED

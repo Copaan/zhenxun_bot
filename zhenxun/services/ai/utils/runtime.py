@@ -1,6 +1,114 @@
 import asyncio
+from dataclasses import dataclass
 import inspect
 from typing import Any
+
+
+@dataclass(frozen=True)
+class ChatAddress:
+    """聊天事件的存储主体、场景键与原生回复地址。"""
+
+    platform: str
+    bot_id: str
+    user: str | None
+    group: str | None
+    native_user: str | None
+    native_group: str | None
+    message_id: str | None
+    scene: str
+
+    @classmethod
+    def resolve(cls, bot, event):
+        from zhenxun.utils.platform import PlatformUtils
+
+        if bot is None or event is None:
+            return None
+        platform = PlatformUtils.get_platform_scope(bot)
+        app = str(bot.self_id)
+        cached = getattr(event, "_zx_ai_address", None)
+        reusable = isinstance(cached, cls) and (cached.platform, cached.bot_id) == (
+            platform,
+            app,
+        )
+        if reusable and platform != "qq_api":
+            return cached
+        if platform == "qq_api":
+            from zhenxun.adapters.qq_official.context import event_official_context
+
+            official = event_official_context(event)
+            if (
+                not official
+                or official.app_id != app
+                or official.reply_event is not event
+                or official.interaction_id
+                or official.source_kind != "msg_id"
+            ):
+                return None
+            scene = "guild_dm" if official.guild_direct else official.scene
+            group = (
+                official.storage_group_id
+                if scene == "group"
+                else (
+                    f"qq_api:{app}:channel:{official.channel_id}"
+                    if scene == "guild"
+                    else None
+                )
+            )
+            if (
+                not official.actor_openid
+                or not official.source_id
+                or (scene in {"group", "guild"} and not group)
+                or (scene == "guild" and not official.channel_id)
+            ):
+                return None
+            if (
+                reusable
+                and cached.user == official.storage_user_id
+                and cached.group == group
+                and cached.message_id == official.source_id
+                and cached.scene == scene
+                and cached.native_group
+                == (official.group_openid or official.channel_id or None)
+                and cached.native_user == official.actor_openid
+            ):
+                return cached
+            address = cls(
+                platform,
+                app,
+                official.storage_user_id,
+                group,
+                official.actor_openid,
+                official.group_openid or official.channel_id or None,
+                official.source_id,
+                scene,
+            )
+        else:
+            try:
+                user = event.get_user_id()
+            except (AttributeError, ValueError, NotImplementedError):
+                user = getattr(event, "user_id", None) or getattr(
+                    event, "sender_id", None
+                )
+            group = getattr(event, "group_id", None) or getattr(
+                event, "channel_id", None
+            )
+            mid = getattr(event, "message_id", None)
+            if mid is None:
+                mid = getattr(event, "id", None)
+            user = str(user) if user is not None else None
+            group = str(group) if group is not None else None
+            address = cls(
+                platform,
+                app,
+                user,
+                group,
+                user,
+                group,
+                str(mid) if mid is not None else None,
+                "group" if group else "private",
+            )
+        object.__setattr__(event, "_zx_ai_address", address)
+        return address
 
 
 class ContextUtils:
@@ -16,6 +124,9 @@ class ContextUtils:
         if hasattr(deps, "user_id") and getattr(deps, "user_id") is not None:
             return str(getattr(deps, "user_id"))
         event = getattr(deps, "event", None)
+        if event is not None and (bot := getattr(deps, "bot", None)) is not None:
+            address = ChatAddress.resolve(bot, event)
+            return address.user if address else None
         if event:
             try:
                 return str(event.get_user_id())
@@ -47,7 +158,10 @@ class ContextUtils:
         event = getattr(deps, "event", None)
         if event is None:
             return None
-        for key in ("group_id", "group_openid"):
+        if (bot := getattr(deps, "bot", None)) is not None:
+            address = ChatAddress.resolve(bot, event)
+            return address.group if address else None
+        for key in ("group_openid", "group_id"):
             if value := getattr(event, key, None):
                 return str(value)
         if channel_id := getattr(event, "channel_id", None):
@@ -106,6 +220,12 @@ class PermissionUtils:
                 raise ValueError("不能改变运行来源")
             return
         bot = context.get_bot()
+        event = context.get_event()
+        if event is not None and bot and source in {"qq", "interject"}:
+            address = ChatAddress.resolve(bot, event)
+            if address is None or not address.user:
+                raise ValueError("无法确认本次消息身份")
+            context.state["_chat_address"] = address
         context.run.caller = CallerIdentity(
             source=source,
             platform=PlatformUtils.get_platform_scope(bot) if bot else "webui",
@@ -118,6 +238,13 @@ class PermissionUtils:
     @staticmethod
     def ensure_current(context: Any) -> None:
         """在执行与投递安全点检查取消、截止时间和根会话修订。"""
+        address = context.state.get("_chat_address")
+        if (
+            address
+            and address.platform == "qq_api"
+            and ChatAddress.resolve(context.get_bot(), context.get_event()) != address
+        ):
+            raise asyncio.CancelledError("本轮官方事件身份已失效")
         if token := context.run.cancellation_token:
             token.raise_if_cancelled()
         if context.run.connection_id and (bot := context.get_bot()):
@@ -186,9 +313,14 @@ class PermissionUtils:
                 bot
                 and str(bot.self_id) == caller.bot_id
                 and PlatformUtils.get_platform_scope(bot) == caller.platform
-                and PlatformUtils.is_superuser(bot, caller.user_id)
             ):
-                return True
+                if caller.platform == "qq_api":
+                    from zhenxun.adapters.qq_official.context import official_superusers
+
+                    if caller.user_id in await official_superusers(bot):
+                        return True
+                elif PlatformUtils.is_superuser(bot, caller.user_id):
+                    return True
         except Exception:
             return PermissionUtils._deny(context, "权限读取失败")
         return PermissionUtils._deny(context, "当前调用者不是超级用户")
@@ -226,16 +358,22 @@ class PermissionUtils:
         ):
             return PermissionUtils._deny(context, "调用者与当前连接不匹配")
         try:
-            scene_type, scene_id = SceneType.GROUP, caller.group_id
+            address = context.state.get("_chat_address")
+            group = address.native_group if address else caller.group_id
+            actor = address.native_user if address else caller.user_id
+            scene_type, scene_id = SceneType.GROUP, group
             if event := context.get_event():
                 session = await get_session(bot, event)
                 scene = (session.group or session.guild) if session else None
-                if scene is None or str(scene.id) != caller.group_id:
+                if scene is None or str(scene.id) not in {group, caller.group_id}:
                     return PermissionUtils._deny(context, "群身份无法确认")
-                scene_type, scene_id = scene.type, scene.id
+                scene_type, scene_id = (
+                    scene.type,
+                    group if address and address.platform == "qq_api" else scene.id,
+                )
             interface = get_interface(bot)
             member = (
-                await interface.get_member(scene_type, scene_id, caller.user_id)
+                await interface.get_member(scene_type, scene_id, actor)
                 if interface
                 else None
             )

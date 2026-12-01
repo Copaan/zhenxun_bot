@@ -86,6 +86,7 @@ class ZhenxunQQBot(QQBot):
         **kwargs: Any,
     ) -> Any:
         passive_only = bool(kwargs.pop("passive_only", False))
+        exact_reference = kwargs.pop("exact_reference", False)
         context = event_official_context(event)
         if (
             context is not None
@@ -119,7 +120,7 @@ class ZhenxunQQBot(QQBot):
                 message,
                 msg_id=context.source_id,
                 msg_seq=sequence,
-                msg_ref_id=_message_reference_index(event),
+                msg_ref_id=None if exact_reference else _message_reference_index(event),
             )
             successful = True
             return result
@@ -250,6 +251,8 @@ async def send_official_message(
     group_id: str | None,
     official_context: object | None = None,
     user_id: str | None = None,
+    *,
+    use_current: bool = True,
 ) -> Any:
     """通过 QQ 官方 Bot 发送消息
 
@@ -278,7 +281,9 @@ async def send_official_message(
         if group_openid is None:
             raise OfficialReplyUnavailable("群 id 不属于当前 QQ 官方 Bot")
     user_openid = native_id(user_id, "qq_api", bot_id=app_id) if user_id else None
-    context = official_context or get_current_official_context()
+    context = official_context or (
+        get_current_official_context() if use_current else None
+    )
     if isinstance(context, OfficialQQEventContext):
         if group_openid or not user_openid:
             same = group_openid in (None, context.group_openid)

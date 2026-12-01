@@ -30,6 +30,7 @@ from .model import (
     HotPlugin,
     QueryCount,
     TemplateBaseInfo,
+    TodayCount,
 )
 
 driver: Driver = nonebot.get_driver()
@@ -54,7 +55,7 @@ def window_starts(now: datetime) -> dict[str, datetime]:
 
 
 async def get_record_counts(
-    model: Any, bot_id: str | None, operation: str
+    model: Any, bot_id: str | None, operation: str, *, now: datetime | None = None
 ) -> QueryCount:
     """一次聚合查询获取总数与各时间窗口数量
 
@@ -67,7 +68,7 @@ async def get_record_counts(
         QueryCount: 总数与今日、近7天、近30天、近一年数量
     """
     query = model.filter(bot_id=bot_id) if bot_id else model
-    starts = window_starts(TimeUtils.now())
+    starts = window_starts(now or TimeUtils.now())
     result = await webui_db_call(
         query.annotate(
             total_count=Count("id"),
@@ -291,13 +292,32 @@ class ApiDataSource:
         返回:
             ChatCallCount: 聊天与调用的总数及各时间窗口数量
         """
+        now = TimeUtils.now()
         chat, call = await asyncio.gather(
             get_record_counts(
-                ChatHistory.filter(is_bot=False), bot_id, "Main.chat_counts"
+                ChatHistory.filter(is_bot=False), bot_id, "Main.chat_counts", now=now
             ),
-            get_record_counts(Statistics, bot_id, "Main.call_counts"),
+            get_record_counts(Statistics, bot_id, "Main.call_counts", now=now),
         )
-        return ChatCallCount(chat=chat, call=call)
+        return ChatCallCount(chat=chat, call=call, stats_day=now.date().isoformat())
+
+    @classmethod
+    async def today_counts(cls, bot_id: str | None) -> TodayCount:
+        """按 Bot 时区统计今日用户消息与插件调用。"""
+        now = TimeUtils.now()
+        filters = {
+            "create_time__gte": TimeUtils.get_day_start(now),
+            "create_time__lt": TimeUtils.get_day_start(now.date() + timedelta(days=1)),
+        }
+        if bot_id:
+            filters["bot_id"] = bot_id
+        chat, call = await asyncio.gather(
+            webui_db_call(
+                ChatHistory.filter(is_bot=False, **filters).count(), "Main.chat_today"
+            ),
+            webui_db_call(Statistics.filter(**filters).count(), "Main.call_today"),
+        )
+        return TodayCount(day=now.date().isoformat(), chat=chat, call=call)
 
     @classmethod
     def __get_query(

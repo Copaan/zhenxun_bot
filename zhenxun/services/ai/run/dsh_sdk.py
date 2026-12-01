@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -9,12 +11,19 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import ClassVar
 from urllib.parse import urlsplit
+import uuid
 
 import psutil
 
 from zhenxun.services.ai.core.exceptions import RunInterrupted
 from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+from zhenxun.services.launcher.lease import (
+    registered_sdk_host,
+    sdk_project,
+    sdk_registration,
+)
 from zhenxun.services.log import logger
 
 SANDBOX_HINT = (
@@ -59,12 +68,18 @@ def eligible_providers():
 
 
 class SdkClient:
+    closing = False
+    _epoch = 0
+    _drains: ClassVar[dict[tuple, asyncio.Task]] = {}
+    _launches: ClassVar[dict[Path, asyncio.Task]] = {}
+    _owned: ClassVar[dict[Path, tuple[str, int, float]]] = {}
     _starting = asyncio.Lock()
     _sandbox: tuple[float, dict] | None = None
 
     def __init__(self, home: Path, endpoint: dict, mode: str):
         self.home, self.endpoint, self.mode = home, endpoint, mode
         self.run_id = None
+        self.generation = None
         self.message_id = None
         self.context = None
         self.closed = False
@@ -78,6 +93,10 @@ class SdkClient:
     @classmethod
     async def open(cls, settings, mode="agent"):
         home = cls.home_for(settings)
+        return await cls._open_home(home, mode)
+
+    @classmethod
+    async def _open_home(cls, home, mode):
         try:
             endpoint = json.loads(
                 (home / "zhenxun-control" / "host.json").read_text(encoding="utf8")
@@ -96,7 +115,13 @@ class SdkClient:
             if Path(argv[index + 1]).resolve() != home:
                 raise ValueError
             client = cls(home, endpoint, mode)
-            await client.call("status")
+            status = await client.call("status")
+            if status.get("pid") != process.pid or not process.is_running():
+                raise ValueError
+            client.identity = (endpoint["boot"], process.pid, process.create_time())
+            client.project_owned = registered_sdk_host(
+                process, boot=endpoint["boot"], home=home
+            )
             return client
         except (
             OSError,
@@ -124,7 +149,11 @@ class SdkClient:
                         {
                             "token": self.endpoint["token"],
                             "method": method,
-                            "params": {"mode": self.mode, **(params or {})},
+                            "params": {
+                                "mode": self.mode,
+                                "generation": self.generation,
+                                **(params or {}),
+                            },
                         },
                         ensure_ascii=False,
                     )
@@ -184,69 +213,251 @@ class SdkClient:
         }
 
     @classmethod
-    async def ensure(cls, settings, mode):
+    def start_lifecycle(cls):
+        """开启新一轮宿主管理，丢弃已结束的关闭收据。"""
+        cls._drains = {k: v for k, v in cls._drains.items() if not v.done()}
+        cls.closing = False
+
+    @classmethod
+    async def _launch_host(cls, settings, mode):
+        from zhenxun.services.lifecycle import lifecycle_kernel
+
+        if cls.closing or lifecycle_kernel.shutdown_requested:
+            raise DshUnavailable("Bot 正在关闭，未创建 SDK 宿主。")
+        home = cls.home_for(settings)
+        if existing := cls._launches.get(home):
+            await asyncio.shield(existing)
+            return await cls.open(settings, mode)
+        task = asyncio.create_task(cls._spawn_host(settings, mode, cls._epoch))
+        cls._launches[home] = task
+
+        def finished(done):
+            if cls._launches.get(home) is done:
+                cls._launches.pop(home)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    @classmethod
+    async def _spawn_host(cls, settings, mode, epoch):
+        from .dsh_sdk_host import atomic
+
+        home = cls.home_for(settings)
+        home.mkdir(parents=True, exist_ok=True)
+        options = (
+            {"start_new_session": True}
+            if os.name != "nt"
+            else {
+                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
+                | subprocess.DETACHED_PROCESS
+            }
+        )
+        project = sdk_project()
+        boot = uuid.uuid4().hex
+        receipt = sdk_registration(project, boot)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "boot": boot,
+            "home": str(home),
+            "issuer": [os.getpid(), psutil.Process().create_time()],
+        }
+        atomic(receipt, record)
+        try:
+            child = await asyncio.to_thread(
+                subprocess.Popen,
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("dsh_sdk_host.py")),
+                    "--home",
+                    str(home),
+                    "--owner",
+                    str(project),
+                    "--boot",
+                    boot,
+                ],
+                cwd=home,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **options,
+            )
+            process = psutil.Process(child.pid)
+            atomic(receipt, {**record, "spawn": [child.pid, process.create_time()]})
+        except OSError:
+            receipt.unlink(missing_ok=True)
+            raise
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                client = await cls.open(settings, mode)
+                if client.endpoint["boot"] != boot or not client.project_owned:
+                    raise DshUnavailable("SDK 宿主启动归属未确认，未提交工作。")
+                cls._owned[home] = client.identity
+                break
+            except DshUnavailable:
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.15)
+        if cls.closing or epoch != cls._epoch:
+            await asyncio.shield(cls._settle_host(home, client.identity))
+            raise DshUnavailable("SDK 启动所属的运行周期已结束。")
+        return client
+
+    @classmethod
+    async def ensure(cls, settings, mode, *, deadline=None):
+        from zhenxun.services.lifecycle import lifecycle_kernel
+
+        epoch = cls._epoch
+
+        def closed():
+            return (
+                cls.closing
+                or epoch != cls._epoch
+                or lifecycle_kernel.shutdown_requested
+            )
+
         async with cls._starting:
+            if closed():
+                raise DshUnavailable("Bot 正在关闭，未接纳新运行。")
             parameters = cls.credentials(settings)
             try:
                 client = await cls.open(settings, mode)
             except DshUnavailable:
-                home = cls.home_for(settings)
-                home.mkdir(parents=True, exist_ok=True)
-                options = (
-                    {"start_new_session": True}
-                    if os.name != "nt"
-                    else {
-                        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
-                        | subprocess.DETACHED_PROCESS
-                    }
-                )
-                await asyncio.to_thread(
-                    subprocess.Popen,
-                    [
-                        sys.executable,
-                        str(Path(__file__).with_name("dsh_sdk_host.py")),
-                        "--home",
-                        str(home),
-                    ],
-                    cwd=home,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    **options,
-                )
-                deadline = time.monotonic() + 10
-                while True:
+                endpoint = cls.home_for(settings) / "zhenxun-control" / "host.json"
+                if endpoint.exists():
                     try:
-                        client = await cls.open(settings, mode)
+                        pid = json.loads(endpoint.read_text("utf8"))["pid"]
+                        if type(pid) is not int or psutil.pid_exists(pid):
+                            raise DshUnavailable(
+                                "SDK 原宿主身份或连接待核验，未并行启动。"
+                            )
+                    except (OSError, KeyError, ValueError) as exc:
+                        raise DshUnavailable(
+                            "SDK 宿主记录不可读，未并行启动。"
+                        ) from exc
+                if closed():
+                    raise DshUnavailable("Bot 正在关闭，未创建 SDK 宿主。")
+                client = await cls._launch_host(settings, mode)
+            status = await client.call("status")
+            if cls.needs_restart(status):
+                if not client.project_owned:
+                    raise DshUnavailable(
+                        "宿主不属于当前项目或缺少归属登记，不能自动替换。"
+                    )
+                if not cls.supports_drain(status):
+                    raise DshUnavailable(
+                        "旧 SDK 不支持安全交接；请确认任务结束后手动退出旧宿主一次。"
+                    )
+                process = psutil.Process(client.endpoint["pid"])
+                if deadline is None:
+                    deadline = time.monotonic() + 60
+                while True:
+                    if closed():
+                        raise DshUnavailable("Bot 正在关闭，已停止 SDK 交接。")
+                    result = await client.call(
+                        "drain", {"expected_boot": client.endpoint["boot"]}
+                    )
+                    if result.get("stopping") is True:
                         break
-                    except DshUnavailable:
-                        if time.monotonic() >= deadline:
-                            raise
-                        await asyncio.sleep(0.15)
-            if cls.needs_restart(await client.call("status")):
-                raise DshUnavailable(
-                    "SDK 宿主连接契约不匹配或无法确认。请确认后台任务后，"
-                    "在更多操作中停止 SDK 宿主，再重新连接；不会自动停止任务。"
-                )
-            await client.call("start", parameters, timeout=65)
+                    if time.monotonic() >= deadline:
+                        raise DshUnavailable("SDK 仍有活动任务，暂未交接；本轮未提交。")
+                    await asyncio.sleep(0.5)
+                try:
+                    await asyncio.to_thread(process.wait, timeout=15)
+                except psutil.TimeoutExpired as exc:
+                    raise DshUnavailable("SDK 原宿主退出未确认，未并行启动。") from exc
+                if closed():
+                    raise DshUnavailable("Bot 正在关闭，未创建 SDK 宿主。")
+                client = await cls._launch_host(settings, mode)
+                if cls.needs_restart(await client.call("status")):
+                    raise DshUnavailable("新宿主能力仍不兼容，已停止交接。")
+            if client.project_owned:
+                cls._owned[client.home] = client.identity
+            if closed():
+                raise DshUnavailable("Bot 正在关闭，未启动执行端。")
+            if not client.project_owned:
+                if (
+                    type(status.get("safe_reuse")) is not int
+                    or status["safe_reuse"] != 1
+                ):
+                    raise DshUnavailable(
+                        "旧 SDK 无法核验执行配置；请确认空闲后手动退出一次。"
+                    )
+                digest = hashlib.sha256(parameters.pop("api_key").encode()).digest()
+                parameters["credential_proof"] = hmac.digest(
+                    digest, client.endpoint["boot"].encode(), "sha256"
+                ).hex()
+            started = await client.call(
+                "start" if client.project_owned else "reuse", parameters, timeout=65
+            )
+            if closed():
+                raise DshUnavailable("SDK 请求所属的运行周期已结束。")
+            client.generation = started["workers"][mode]["generation"]
             return client
 
     @classmethod
-    async def shutdown(cls, settings):
-        """随 Bot 关闭请求宿主退出，宿主仍有后台任务时会拒绝
+    def _settle_host(cls, home, identity):
+        """同一代宿主共享一次有界的退出核验。"""
+        key = (home, identity)
+        if task := cls._drains.get(key):
+            return task
+        from zhenxun.services.lifecycle.deadline import remaining_timeout
 
-        参数:
-            settings: dsh 执行器设置
-        """
-        if settings.transport != "sdk":
-            return
-        with contextlib.suppress(DshUnavailable, RunInterrupted):
-            client = await cls.open(settings)
-            await client.call("shutdown", timeout=5)
+        async def drain(home, identity):
+            client = await cls._open_home(home, "agent")
+            if not client.project_owned or client.identity != identity:
+                return "归属或代际已变，未操作"
+            if not cls.supports_drain(await client.call("status")):
+                return "旧协议，保留"
+            process = psutil.Process(identity[1])
+            result = await client.call("drain", {"expected_boot": identity[0]})
+            if result.get("stopping") is not True:
+                return "因忙保留"
+            await asyncio.to_thread(process.wait, timeout=remaining_timeout(4))
+            return "已退出"
+
+        async def settle(home, identity):
+            try:
+                outcome = await asyncio.wait_for(
+                    drain(home, identity), remaining_timeout(5)
+                )
+            except (Exception, RunInterrupted):
+                outcome = "退出待核验"
+            logger.info(f"SDK 宿主 {identity[0][:8]}：{outcome}", "ai_chat")
+
+        task = cls._drains[key] = asyncio.create_task(settle(home, identity))
+        return task
+
+    @classmethod
+    async def shutdown(cls):
+        """封闭准入并排空本次使用过的项目宿主。"""
+        from zhenxun.services.lifecycle.deadline import remaining_timeout
+
+        if not cls.closing:
+            cls._epoch += 1
+        cls.closing = True
+        if cls._launches:
+            await asyncio.wait(
+                tuple(cls._launches.values()), timeout=remaining_timeout(2)
+            )
+        await asyncio.gather(
+            *(
+                asyncio.shield(cls._settle_host(h, i))
+                for h, i in list(cls._owned.items())
+            )
+        )
+
+    @staticmethod
+    def supports_drain(status):
+        """核对宿主的安全交接协议版本。"""
+        version = status.get("safe_drain")
+        return type(version) is int and version == 1
 
     @staticmethod
     def needs_restart(status):
-        """核对当前宿主及已启动 Worker 的连接契约，不自动重启。"""
+        """核对当前宿主及已启动 Worker 的连接契约。"""
         from .dsh_sdk_host import SDK_API_BASE, SDK_CONNECTION_REVISION
 
         return status.get("connection_revision") != SDK_CONNECTION_REVISION or any(
@@ -277,7 +488,12 @@ class SdkClient:
                 "image_input": "native",
                 "media_to_text": media,
             },
-            "retry_policy": {"max_attempts": 5, "delays": [2, 5, 10, 20]},
+            "retry_policy": {
+                "scope": "run",
+                "max_retries": 4,
+                "max_attempts": 5,
+                "delays": [2, 5, 10, 20],
+            },
             "restart_required": False,
             "permission": settings.permission,
             "sandbox": await cls.sandbox(),
@@ -290,9 +506,18 @@ class SdkClient:
             result["capabilities"]["chat_tool_bridge"] = (
                 "restart_required" if restart_required else "per_turn"
             )
+            automatic = client.project_owned and cls.supports_drain(data)
             result.update(
+                handoff_phase="waiting"
+                if data.get("draining")
+                else "automatic"
+                if restart_required and automatic
+                else "manual"
+                if restart_required
+                else "ready",
                 connected=True,
                 host_boot=data["boot"],
+                project_owned=client.project_owned,
                 native_ready=workers.get("agent", {}).get("ready", False),
                 standard_ready=workers.get("agent", {}).get("ready", False),
                 presets={"chat": workers.get("chat", {}).get("ready", False)},
@@ -301,15 +526,21 @@ class SdkClient:
                     workers.get("agent", workers.get("chat", {})).get("version")
                     or "待启动"
                 ),
-                reason="独立宿主保活；Bot 退出只结束原生 Agent 转发，不自动补发。",
+                reason="本项目宿主：退出时空闲则关闭，仍忙则保留。"
+                if client.project_owned
+                else "外部或旧版宿主：不随本项目关闭。",
                 restart_required=restart_required,
+                worker_permission=workers.get("agent", {}).get("permission"),
                 permission_pending=bool(
                     workers.get("agent", {}).get("ready")
                     and workers["agent"].get("permission") != settings.permission
                 ),
                 restart_reason=(
-                    "SDK 宿主连接契约不匹配或无法确认。请确认没有需要保留的后台任务，"
-                    "再通过更多操作停止 SDK 宿主并重新连接；不会自动重启。"
+                    (
+                        "下次运行将在空闲时自动更新 SDK 宿主。"
+                        if automatic
+                        else "旧 SDK 需在任务结束后手动退出一次。"
+                    )
                     if restart_required
                     else ""
                 ),
@@ -326,7 +557,11 @@ class SdkClient:
             dict: available 是否可用，runner 选中的执行器，detail 不可用原因
         """
         if sys.platform != "linux":
-            return {"available": True, "runner": None, "detail": ""}
+            return {
+                "available": None,
+                "runner": None,
+                "detail": "当前平台未验证 SDK 命令沙箱",
+            }
         if (
             cls._sandbox
             and cls._sandbox[1]["available"]
@@ -384,7 +619,9 @@ class SdkClient:
         home = str(cls.home_for(settings))
         if binding.get("sdk_home") not in {None, home}:
             raise DshUnavailable("SDK home 已变化，请显式选择此后端的会话。")
-        client = await cls.ensure(settings, binding["mode"])
+        client = await cls.ensure(
+            settings, binding["mode"], deadline=context.run.budget.get("deadline")
+        )
         DshControl.verify_home(binding, client)
         turn = _Turn(context, binding, client, approve, ask)
         turn.proof = {"transport": "sdk", "contract": 1}
@@ -419,6 +656,8 @@ class SdkClient:
             if binding.get("sdk_home") != home:
                 raise DshUnavailable("无法确认原 SDK 数据目录，未更换会话。")
             await DshControl.recover(context, binding, client, reason)
+        elif activity is Foreground.IDLE:
+            turn.note_pressure(state.get("pressure"))
         records.update(
             binding,
             sdk_home=home,
@@ -436,6 +675,10 @@ class SdkClient:
 
         if any(block.get("type") not in {"text", "image"} for block in content):
             raise DshUnavailable("SDK 不支持本次输入的附件类型。")
+        ids = {"run_id": self.run_id, "session_id": turn.binding["remote_id"]}
+        reservation = await self.call("reserve", ids)
+        if not isinstance(reservation, dict) or reservation.get("reserved") is not True:
+            raise DshUnavailable("SDK 未接纳本轮输入。")
         turn.mark_submission("unknown")
         receipt = await self.call(
             "prompt",
@@ -450,6 +693,12 @@ class SdkClient:
                 else None,
             },
         )
+        if isinstance(receipt, dict) and receipt == {
+            **ids,
+            "submission": "not_submitted",
+        }:
+            turn.mark_submission("not_submitted")
+            raise DshUnavailable("SDK 本轮提交窗口已关闭，未发送输入。")
         if (
             not isinstance(receipt, dict)
             or receipt.get("session_id") != turn.binding["remote_id"]

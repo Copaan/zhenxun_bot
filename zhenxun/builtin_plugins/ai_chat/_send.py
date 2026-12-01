@@ -17,7 +17,6 @@ from zhenxun.services.ai.tools.models import (
     ToolResult,
 )
 from zhenxun.services.log import logger
-from zhenxun.utils.platform import PlatformUtils
 
 from ._buffer import ChatBuffer, ChatLine
 from ._data_source import MODULE
@@ -284,7 +283,7 @@ def reply_completion(context: RunContext) -> ReplyCompletion:
 
 async def deliver_tool_message(context: RunContext, message: UniMessage, label: str):
     """媒体工具使用同一投递队列和收据账本，不发送说明文字。"""
-    from ._reply import DeliveryResult, _deliver, delivery_target
+    from ._reply import DeliveryResult, _deliver, delivery_target, send_to_turn
 
     control = reply_completion(context)
     scene = Scene.of(context)
@@ -292,8 +291,8 @@ async def deliver_tool_message(context: RunContext, message: UniMessage, label: 
         return DeliveryResult(status="failed", error="当前不在会话中。")
 
     async def send(payload, first):
-        return await PlatformUtils.send_message(
-            scene.bot, scene.user_id, scene.group_id, payload
+        return await send_to_turn(
+            scene.bot, scene.user_id, scene.group_id, payload, context
         )
 
     return await _deliver(
@@ -389,9 +388,20 @@ class QQSendToolkit(BaseToolkit):
             or await GroupHistory.message(scene.bot, scene.group_id, reply_to) is None
         ):
             return ToolResult(output="只能引用当前群里的消息。").as_error()
+        if (
+            reply_to
+            and scene.group_id
+            and scene.group_id.startswith(f"qq_api:{scene.bot.self_id}:group:")
+        ):
+            index = ChatBuffer.quote_index(scene.bot.self_id, scene.group_id, reply_to)
+            if not index:
+                return ToolResult(output="无法确认该消息的引用索引，未发送。").as_error(
+                    False
+                )
+            reply_to = index
         if reason := SendQuota.take(scene.key, len(texts)):
             return ToolResult(output=reason).as_error(False)
-        from ._reply import DeliveryResult, _deliver, delivery_target
+        from ._reply import DeliveryResult, _deliver, delivery_target, send_to_turn
 
         async def send(message, first):
             segments: list[Segment] = []
@@ -399,8 +409,12 @@ class QQSendToolkit(BaseToolkit):
                 segments.append(Reply(reply_to))
             if first and at:
                 segments += [At("user", at), Text(" ")]
-            return await PlatformUtils.send_message(
-                scene.bot, scene.user_id, scene.group_id, UniMessage(segments) + message
+            return await send_to_turn(
+                scene.bot,
+                scene.user_id,
+                scene.group_id,
+                UniMessage(segments) + message,
+                context,
             )
 
         result = DeliveryResult()

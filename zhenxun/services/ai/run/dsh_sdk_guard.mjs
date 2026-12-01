@@ -2,35 +2,32 @@ import http from 'node:http'
 import { renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chatTools, retryModelRequest } from './dsh_guard.mjs'
 
 export const name = 'zhenxun-sdk-control'
-export const inject = ['agents', 'tools', 'sessionPersistence', 'workingDirectory', 'llm']
-
-function selection(events) {
-  let result
-  for (const event of events) {
-    if (event.type === 'model/selection') result = { ...event.data }
-    if (event.type === 'request/header') {
-      const header = event.data.header
-      const config = header?.config
-      if (config?.provider && config?.model) {
-        result = { provider: config.provider, model: config.model }
-        if (header.adapterDefaults?.reasoningEffort !== true && config.reasoningEffort) result.reasoningEffort = config.reasoningEffort
-      }
-    }
-  }
-  return result
-}
+export const inject = ['agents', 'tools', 'sessionPersistence', 'sessionProjections', 'workingDirectory', 'llm']
 
 /** 为独立 SDK 提供仅本机控制，普通聊天在执行端禁止宿主工具。 */
 export async function apply(ctx, config) {
   if (!['chat', 'agent'].includes(config.mode) || !path.isAbsolute(config.root)) throw new Error('Invalid SDK integration configuration')
   const secret = process.env.ZHENXUN_SDK_CONTROL_TOKEN
   if (!secret || secret.length < 32) throw new Error('Missing SDK control credential')
-  const restored = new WeakMap()
   const retries = new WeakMap()
+  let restoreGate, resolving = 0
+  ctx.on('schedule/resolve-agent', async (_, next) => {
+    if (restoreGate) {
+      let timer
+      try {
+        await Promise.race([restoreGate.ready, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('SDK restore window unavailable')), 30000)
+        })])
+      } finally { clearTimeout(timer) }
+    }
+    resolving++
+    try { return await next() } finally { resolving-- }
+  }, {prepend:true})
+  const revision = createHash('sha256').update(await fs.readFile(new URL('./dsh_guard.mjs',import.meta.url))).digest('hex')
   const expected = new Map()
   const pendingSearch = new Set()
   const searchAgents = new WeakMap()
@@ -57,10 +54,6 @@ export async function apply(ctx, config) {
   })
   const armed = new Map()
   const endpoint = path.join(config.root, 'control.json')
-  ctx.on('session/created', session => {
-    const previous = selection(session.snapshotEvents())
-    if (previous) restored.set(session, previous)
-  })
   ctx.on('agent/created', async ({ agent }) => {
     if (agent.session.header.agentPreset && !['zhenxun-chat', 'sdk-native'].includes(agent.session.header.agentPreset)) throw new Error('Cannot preserve this SDK session preset')
     if (typeof agent.cancel !== 'function' || typeof agent.whenIdle !== 'function' || !agent.inbox?.remove || !agent.model?.select) throw new Error('Unsupported SDK Agent contract')
@@ -70,11 +63,8 @@ export async function apply(ctx, config) {
     }
     const arm = armed.get(agent.id)
     if (arm) bridge.bind(agent,null,arm.lease)
-    const previous = restored.get(agent.session)
-    if (previous) agent.model.select(previous)
     const target = expected.get(agent.id)
     if (target) { agent.model.select(target); expected.delete(agent.id) }
-    if (!previous && !target && agent.model.current()) agent.model.select(agent.model.current())
   })
   if (config.mode === 'chat') {
     const allowed = exec => bridge.has(exec.agent,exec.name) || (exec.name === 'web_search' && searchAgents.has(exec.agent) && ctx.tools.get(exec.name,exec.agent) === searchAgents.get(exec.agent))
@@ -86,13 +76,15 @@ export async function apply(ctx, config) {
   }
   ctx.on('agent/pre-step', async (payload, next) => {
     const arm = armed.get(payload.agent.id)
-    let lease
+    let lease, messageId
     if (arm && payload.messages.length) {
       let timer
       try {
         const id=await Promise.race([arm.ready,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),5000)})])
         if (!id || !payload.messages.some(m=>m.id===id)) { bridge.clear(payload.agent); throw new Error('SDK 本轮消息收据不匹配') }
+        messageId=id
         lease=arm.lease
+        retries.set(payload.agent,{turn:payload.turn,lease})
       } finally { clearTimeout(timer); if (armed.get(payload.agent.id)===arm) armed.delete(payload.agent.id) }
     }
     bridge.bind(payload.agent,payload.turn,lease)
@@ -103,49 +95,76 @@ export async function apply(ctx, config) {
     }
     const active = payload.agent.model.current()
     if (active) Object.assign(payload.modelSelection, active)
-    return next()
+    return bridge.admit(payload,next,messageId,searchAgents.get(payload.agent))
   }, { prepend: true })
   ctx.on('agent/request-error', async payload => {
-    let run = retries.get(payload.agent)
-    if (!run || run.turn !== payload.turn) {
-      run = { turn: payload.turn, retries: new Map(), uncertain: false }
-      retries.set(payload.agent, run)
-    }
-    return retryModelRequest(payload, run, Date.now() / 1000 + 1800, async () => { payload.signal.throwIfAborted() })
+    const run = retries.get(payload.agent)
+    if (!run || run.turn !== payload.turn) return undefined
+    return retryModelRequest(payload, run, run.lease, revision)
   }, { prepend: true })
 
+  function metadata(stored) {
+    const id = stored.header.id, agent = ctx.agents.get(id)
+    const values = agent ? (ctx.sessionProjections.cachedSnapshot(agent.session)?.values ?? {}) : {}
+    return { remote_id:id, title:values.title || id, cwd:agent ? ctx.workingDirectory.get(agent.session) : null,
+      model:agent?.model.current() ?? null, last_used_model:values.modelSelection?.lastUsed ?? null,
+      preset:config.mode === 'chat' ? 'zhenxun-chat' : 'sdk-native', native:config.mode === 'agent',
+      running:agent?.status === 'running', loaded:Boolean(agent), subagent:stored.header.origin === 'subagent',
+      format:stored.formatStatus || 'current', revision:String(stored.revision), plan:values.plan ?? null,
+      detail_readable:agent ? true : null, toolCount:agent ? ctx.tools.definitions(agent).length : null }
+  }
   async function describe(id) {
-    const agent = ctx.agents.get(id)
     const stored = await ctx.sessionPersistence.stat(id)
     if (!stored) throw new Error('Session not found')
-    let model = agent?.model.current()
-    if (!model) {
-      const handle = await ctx.sessionPersistence.open(id, 'read')
-      try { model = selection((await handle.read()).events) } finally { await handle.close() }
-    }
-    let cwd = agent && ctx.workingDirectory ? ctx.workingDirectory.get(agent.session) : stored.header.cwd
-    if (!agent) {
-      const handle = await ctx.sessionPersistence.open(id, 'read')
-      try { for (const event of (await handle.read()).events) if (event.type === 'working-directory/change') cwd = event.data.cwd } finally { await handle.close() }
-    }
-    return { remote_id: id, title: id, cwd, model,
-      preset: config.mode === 'chat' ? 'zhenxun-chat' : 'sdk-native', native: config.mode === 'agent',
-      running: agent?.status === 'running', loaded: Boolean(agent), subagent: stored.header.origin === 'subagent',
-      format: stored.formatStatus || 'current', revision: String(stored.revision), plan: null,
-      toolCount: agent ? ctx.tools.definitions(agent).length : null }
+    const row = metadata(stored)
+    if (row.loaded) return row
+    const handle = await ctx.sessionPersistence.open(id, 'read')
+    try {
+      const {events} = await handle.read()
+      const {values} = ctx.sessionProjections.restore({}, events, 0, handle.header, handle.inheritedEventCount).snapshot
+      if (String((await ctx.sessionPersistence.stat(id))?.revision) !== row.revision) throw new Error('Session changed')
+      return {...row, title:values.title || id, cwd:values.workingDirectory ?? null, model:values.modelSelection?.next ?? null,
+        last_used_model:values.modelSelection?.lastUsed ?? null, plan:values.plan ?? null, detail_readable:true}
+    } finally { await handle.close() }
   }
 
   async function dispatch(method, args) {
     if (method === 'capabilities') return { contract: 1, mode: config.mode, pid: process.pid, cancel: true, preserveSelection: true, toolsRestricted: config.mode === 'chat' }
+    if (method === 'workerIdle') {
+      const agents = ctx.agents.list()
+      const jobs = ctx.get('jobs')
+      const busy = agents.some(a => a.status !== 'idle' || a.inbox.nextTurn.length || a.inbox.nextStep.length)
+      const activeJobs = jobs ? [undefined, ...agents].some(a =>
+        jobs.list(a?.id).some(j => !['completed', 'failed', 'killed'].includes(j.status))) : config.mode === 'agent'
+      return { idle: !busy && !activeJobs }
+    }
     if (method === 'list') {
       const rows = await ctx.sessionPersistence.list()
       const items = []
       for (const row of rows) {
-        if (row.header.origin !== 'subagent' && row.formatStatus !== 'migration-required' && (!row.header.agentPreset || ['zhenxun-chat', 'sdk-native'].includes(row.header.agentPreset))) items.push(await describe(row.header.id))
+        if (row.header.origin !== 'subagent' && row.formatStatus !== 'migration-required' && (!row.header.agentPreset || ['zhenxun-chat', 'sdk-native'].includes(row.header.agentPreset))) items.push(metadata(row))
       }
       return { items }
     }
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(args.sessionId || '')) throw new Error('Invalid session identity')
+    if (method === 'restoreBegin') {
+      if (resolving || restoreGate) throw new Error('Another session is being restored')
+      let release
+      const ready = new Promise(resolve => { release = resolve })
+      restoreGate = {id:args.sessionId, ready, release}
+      return {ready:true}
+    }
+    if (method === 'restoreEnd') {
+      if (restoreGate?.id !== args.sessionId) throw new Error('Restore scope changed')
+      restoreGate.release(); restoreGate = undefined
+      return {released:true}
+    }
+    if (method === 'targetCurrent') {
+      const stored = await ctx.sessionPersistence.stat(args.sessionId)
+      const agent = ctx.agents.get(args.sessionId)
+      return {current:!!stored && String(stored.revision) === args.revision && (!agent ||
+        (agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length))}
+    }
     if (method === 'describe') return describe(args.sessionId)
     if (method === 'historyState') {
       let handle
@@ -190,7 +209,11 @@ export async function apply(ctx, config) {
       return { prepared: true }
     }
     if (!agent) return { running: false, loaded: false, confirmed: false }
-    if (method === 'state') return { running: agent.status === 'running', loaded: true, queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(m => ({ id: m.id })), model: agent.model.current() }
+    if (method === 'state') {
+      let pressure
+      try { pressure = ctx.get('tokenMeter')?.contextPressure(agent.session) } catch { /* optional projection */ }
+      return { running: agent.status === 'running', loaded: true, queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(m => ({ id: m.id })), model: agent.model.current(), pressure }
+    }
     if (method === 'inspect') {
       const events = agent.session.snapshotEvents()
       const queued = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(m => m.id === args.messageId)

@@ -72,6 +72,14 @@ def to_blob(vector: np.ndarray) -> bytes:
     return (vector / norm if norm else vector).tobytes()
 
 
+def _read_vector(blob: bytes | None) -> np.ndarray | None:
+    """读取有效的有限浮点向量；损坏的向量不参与相似度计算。"""
+    if not blob or len(blob) % np.dtype(np.float32).itemsize:
+        return None
+    vector = np.frombuffer(blob, dtype=np.float32)
+    return vector if np.isfinite(vector).all() else None
+
+
 @dataclass
 class Hit:
     chunk_id: int
@@ -97,21 +105,22 @@ class _Index:
         self.doc_ids = [r[1] for r in rows]
         self.contents = [r[2] for r in rows]
         self.images = [r[6] for r in rows]
-        vectors = [
-            np.frombuffer(r[4], dtype=np.float32) if r[4] else None for r in rows
-        ]
+        vectors = [_read_vector(r[4]) for r in rows]
         self.dim = next((len(v) for v in vectors if v is not None), 0)
         self.vectors = np.zeros((len(rows), self.dim), dtype=np.float32)
         for i, v in enumerate(vectors):
             if v is not None and len(v) == self.dim:
                 self.vectors[i] = v
         self.image_vectors = None
-        self.has_image = np.array([bool(r[5]) for r in rows], dtype=bool)
+        images = [_read_vector(r[5]) for r in rows]
+        self.has_image = np.array(
+            [v is not None and len(v) == self.dim for v in images], dtype=bool
+        )
         if self.has_image.any():
             self.image_vectors = np.zeros_like(self.vectors)
-            for i, r in enumerate(rows):
-                if r[5] and len(blob := np.frombuffer(r[5], np.float32)) == self.dim:
-                    self.image_vectors[i] = blob
+            for i, vector in enumerate(images):
+                if self.has_image[i]:
+                    self.image_vectors[i] = vector
         self._build_bm25([str(r[3] or "").split() for r in rows])
 
     def _build_bm25(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75):

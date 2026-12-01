@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass
+import re
 import time
 from typing import Any, ClassVar
 import uuid
@@ -42,6 +43,10 @@ class ChatLine:
     is_ai: bool = False
     sequence: int = 0
     cancelled_input: bool = False
+    reply_to: str | None = None
+    withdrawn: bool = False
+    message_index: str | None = None
+    native_user: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +64,19 @@ class BackgroundSnapshot:
     truncated: bool = False
 
 
+def source_message_id(event: Event) -> str | None:
+    """取得 OneBot 或 QQ 官方适配器的原始消息号。"""
+    if address := getattr(event, "_zx_ai_address", None):
+        from zhenxun.services.ai.utils.runtime import ChatAddress
+
+        if isinstance(address, ChatAddress):
+            return address.message_id
+    value = getattr(event, "message_id", None)
+    if value is None:
+        value = getattr(event, "id", None)
+    return str(value) if value is not None else None
+
+
 def sender_name(event: Event, user_id: str) -> str:
     """消息发送者的群名片或昵称，取不到时用用户id；去掉换行、半角括号与 #，
     最长 32 字，避免伪造发送者头
@@ -71,7 +89,13 @@ def sender_name(event: Event, user_id: str) -> str:
         str: 名称
     """
     sender = getattr(event, "sender", None)
-    name = getattr(sender, "card", None) or getattr(sender, "nickname", None) or ""
+    name = (
+        getattr(sender, "card", None)
+        or getattr(sender, "nickname", None)
+        or getattr(getattr(event, "member", None), "nick", None)
+        or getattr(getattr(event, "author", None), "username", None)
+        or ""
+    )
     name = " ".join(str(name).split()).translate(_NAME_TABLE)[:32].strip()
     return name or user_id
 
@@ -97,13 +121,57 @@ def mentioned_users(event: Event | None) -> list[str]:
             target = str(seg.data.get("qq") or seg.data.get("user_id") or "")
             if target.isdigit():
                 users.append(target)
+    users.extend(
+        str(m.member_openid)
+        for m in getattr(event, "mentions", ()) or ()
+        if getattr(m, "member_openid", None) and not getattr(m, "bot", False)
+    )
     reply = getattr(event, "reply", None)
     if sender := getattr(getattr(reply, "sender", None), "user_id", None):
         users.append(str(sender))
+    author = getattr(reply, "author", None)
+    if author and not getattr(author, "bot", False):
+        target = getattr(author, "member_openid", None) or getattr(author, "id", None)
+        if target:
+            users.append(str(target))
     return list(dict.fromkeys(users))
 
 
 _NAME_TABLE = str.maketrans({"(": "（", ")": "）", "#": "＃", ":": "："})
+
+
+_INLINE_CQ = re.compile(r"(?:\[|&#91;)CQ:(image|record|video|file)(?:,|&#44;)", re.I)
+_CQ_BOUNDARY = re.compile(r"[\[\]]|&#9[13];")
+_INLINE_MEDIA = re.compile(r"(?:base64://|data:[\w.+/-]+;base64,)", re.I)
+_BACKGROUND = re.compile(
+    r"^你上次发言之后群里的新消息：\s*<(group_chat-[0-9a-f]{8})>.*?</\1>\s*",
+    re.S,
+)
+
+
+def media_summary(text: str) -> str:
+    """把文本化 CQ 媒体的内联数据换为占位，不处理普通链接和独立编码文本。"""
+    if "cq:" not in text.lower() or "base64" not in text.lower():
+        return text
+
+    parts = []
+    cursor = 0
+    for match in _INLINE_CQ.finditer(text):
+        if match.start() < cursor:
+            continue
+        boundary = _CQ_BOUNDARY.search(text, match.end())
+        end = boundary.start() if boundary else len(text)
+        if not _INLINE_MEDIA.search(text, match.end(), end):
+            continue
+        parts.append(text[cursor : match.start()])
+        parts.append("[" + _PLACEHOLDERS.get(match[1].lower(), "语音") + "]")
+        cursor = boundary.end() if boundary and boundary[0] in {"]", "&#93;"} else end
+    return "".join([*parts, text[cursor:]]) if parts else text
+
+
+def history_text(text: str) -> str:
+    """去掉旧 DSH 历史中已渲染的群背景，保留原始输入。"""
+    return media_summary(_BACKGROUND.sub("", text, count=1))
 
 
 def summarize(message: UniMessage) -> str:
@@ -118,7 +186,7 @@ def summarize(message: UniMessage) -> str:
     parts = []
     for seg in message:
         if isinstance(seg, Text):
-            parts.append(seg.text)
+            parts.append(media_summary(seg.text))
         elif isinstance(seg, At):
             parts.append(f"@{seg.target}")
         elif isinstance(seg, Reply):
@@ -156,11 +224,69 @@ class ChatBuffer:
         key = (bot_id, group_id)
         if key not in cls._lines:
             cls._lines[key] = deque(maxlen=cls.MAX_LINES)
+        if line.message_id:
+            for row in reversed(cls._lines[key]):
+                if row.message_id == line.message_id:
+                    line.sequence = row.sequence
+                    return
+        line.text = media_summary(line.text)[:4096]
         cls._sequence += 1
         line.sequence = cls._sequence
         if len(cls._lines[key]) == cls.MAX_LINES:
             cls._evicted[key] = cls._lines[key][0].sequence
         cls._lines[key].append(line)
+
+    @staticmethod
+    def message_index(event) -> str | None:
+        """读取消息自身的引用索引，忽略冲突的地址。"""
+        indices = {
+            ext.partition("=")[2]
+            for ext in (getattr(getattr(event, "message_scene", None), "ext", ()) or ())
+            if ext.startswith("msg_idx=") and ext.partition("=")[2]
+        }
+        if index := getattr(event, "msg_idx", None):
+            indices.add(index)
+        return indices.pop() if len(indices) == 1 else None
+
+    @classmethod
+    def quote_index(cls, bot_id, group, message_id) -> str | None:
+        """返回同群未撤回消息的唯一引用索引。"""
+        rows = cls._lines.get((bot_id, group), ())
+        matches = [row for row in rows if row.message_id == message_id]
+        if len(matches) != 1 or matches[0].withdrawn:
+            return None
+        index = matches[0].message_index
+        return (
+            index
+            if index and sum(r.message_index == index for r in rows) == 1
+            else None
+        )
+
+    @classmethod
+    def reply_id(
+        cls, bot_id: str, group: str, event: Event, message: UniMessage
+    ) -> str | None:
+        """官方群引用索引只在同一群的有界记录中解析，不与消息 ID 混用。"""
+        from nonebot.adapters.qq.event import GroupMessageCreateEvent
+
+        if isinstance(event, GroupMessageCreateEvent):
+            index = getattr(getattr(event, "reply", None), "msg_idx", None)
+            if not index:
+                return None
+            matches = [
+                r
+                for r in cls._lines.get((bot_id, group), ())
+                if r.message_index == index
+            ]
+            return (
+                matches[0].message_id
+                if len(matches) == 1 and not matches[0].withdrawn
+                else None
+            )
+        return next(
+            (str(s.id) for s in message if isinstance(s, Reply)),
+            getattr(getattr(event, "message_reference", None), "message_id", None),
+        )
 
     @classmethod
     def record_bot_send(cls, bot_id: str, data: dict[str, Any], result: Any) -> None:
@@ -190,7 +316,11 @@ class ChatBuffer:
             )
         else:
             text = str(message)
-        message_id = result.get("message_id") if isinstance(result, dict) else None
+        message_id = (
+            (result.get("message_id") or result.get("id"))
+            if isinstance(result, dict)
+            else getattr(result, "id", None)
+        )
         nickname = BotConfig.self_nickname or "Bot"
         cls.record(
             bot_id,
@@ -251,6 +381,23 @@ class ChatBuffer:
         )
 
     @classmethod
+    def recent(cls, bot: str, group: str, size: int) -> list[ChatLine]:
+        """取得监听模型可见的群记录，保留结构化引用和稳定序号。"""
+        return [
+            line
+            for line in cls._lines.get((bot, group), ())
+            if not line.cancelled_input and not line.withdrawn
+        ][-size:]
+
+    @classmethod
+    def withdraw(cls, bot: str, group: str, message_id: str) -> None:
+        """根据平台撤回通知移除对应消息的背景资格。"""
+        for line in reversed(cls._lines.get((bot, group), ())):
+            if line.message_id == message_id:
+                line.withdrawn = True
+                return
+
+    @classmethod
     def background(
         cls,
         bot_id: str,
@@ -276,6 +423,7 @@ class ChatBuffer:
             for line in cls._lines.get((bot_id, group_id), ())
             if (not exclude_id or line.message_id != exclude_id)
             and not line.cancelled_input
+            and not line.withdrawn
             and (anchor is None or line.sequence < anchor)
         ][-size:]
         if size <= 0 or not lines:
@@ -335,6 +483,7 @@ class ChatBuffer:
             for line in buffered
             if not line.is_ai
             and not line.cancelled_input
+            and not line.withdrawn
             and since < line.sequence < anchor
             and line.sequence not in confirmed
             and line.sequence not in excluded
@@ -378,6 +527,7 @@ class ChatBuffer:
             if (
                 not line.is_ai
                 and not line.cancelled_input
+                and not line.withdrawn
                 and line.sequence not in confirmed
             ):
                 break

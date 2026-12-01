@@ -22,7 +22,9 @@ class BaseChatContext(ABC):
     """短期对话历史记忆接口"""
 
     @abstractmethod
-    async def get_messages(self, session_id: str) -> list[LLMMessage]:
+    async def get_messages(
+        self, session_id: str, *, limit: int | None = None
+    ) -> list[LLMMessage]:
         """获取会话的历史消息"""
         ...
 

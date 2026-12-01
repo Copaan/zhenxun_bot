@@ -21,6 +21,8 @@ from zhenxun.services.lifecycle.deadline import (
 )
 from zhenxun.utils.process_tree import verified_descendants
 
+from .lease import registered_sdk_host
+
 
 def launcher_log(message: str) -> None:
     sys.stderr.write(f"[zx launcher] {message}\n")
@@ -55,6 +57,7 @@ class ProcessHandle:
     completion_expected: bool = False
     _next_tree_discovery: float = 0.0
     _tree_scan_count: int = 0
+    _independent: set[tuple[int, float]] = field(default_factory=set)
     _identity_unverified: bool = False
     _close_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _force_task: asyncio.Task | None = field(default=None, init=False, repr=False)
@@ -80,6 +83,19 @@ class ProcessHandle:
         if self._identity_unverified or (not self.identities and returncode is None):
             raise RuntimeError("process_identity_unverified")
         live = []
+
+        def independent(process):
+            identity = (process.pid, process.create_time())
+            if identity in self._independent:
+                return True
+            if not registered_sdk_host(process):
+                return False
+            self._independent.add(identity)
+            if self.identities.get(process.pid) == identity[1]:
+                for child in verified_descendants(process):
+                    self._independent.add((child.pid, child.create_time()))
+            return True
+
         for pid, created in list(self.identities.items()):
             try:
                 process = psutil.Process(pid)
@@ -98,6 +114,14 @@ class ProcessHandle:
                     if pid == self.spawn_pid and self.process.poll() is None:
                         live.append(process)
                         continue
+                    self.identities.pop(pid, None)
+                    continue
+                if (pid, created) in self._independent or (
+                    self.role == "worker"
+                    and pid not in {self.spawn_pid, self.runtime_pid}
+                    and (discover or not self.accepting)
+                    and independent(process)
+                ):
                     self.identities.pop(pid, None)
                     continue
                 live.append(process)
@@ -121,7 +145,9 @@ class ProcessHandle:
                     continue
                 try:
                     self._tree_scan_count += 1
-                    children = verified_descendants(process)
+                    children = verified_descendants(
+                        process, exclude=independent if self.role == "worker" else None
+                    )
                     covered.update(child.pid for child in children)
                     for child in children:
                         try:
@@ -141,6 +167,10 @@ class ProcessHandle:
                     continue
                 except psutil.AccessDenied as error:
                     raise RuntimeError("process_identity_unverified") from error
+            for pid, created in self._independent:
+                if self.identities.get(pid) == created:
+                    self.identities.pop(pid)
+            live = [p for p in live if p.pid in self.identities]
         return live
 
     @property

@@ -58,6 +58,7 @@ class TaskParams(BaseModel):
 
     prompt: str
     creator: str
+    target_subject: str | None = None
     group_id: str | None = None
     user_id: str | None = None
     source: str | None = None
@@ -184,7 +185,9 @@ def describe_trigger(job: ScheduledJob) -> str:
     if job.trigger_type == "date":
         return f"{str(config.get('run_date', ''))[:16].replace('T', ' ')} 执行一次"
     keys = ("minute", "hour", "day", "month", "day_of_week")
-    return "cron " + " ".join(str(config.get(key) or "*") for key in keys)
+    return "cron " + " ".join(
+        str(config[key]) if config.get(key) is not None else "*" for key in keys
+    )
 
 
 def _options() -> dict[str, Any]:
@@ -538,10 +541,11 @@ class AITasks:
                 )
         quota_scope = "webui" if management_check else platform
         quota_id = scoped_user_id(params.creator, quota_scope)
+        chat_user = scoped_user_id(params.target_subject or user_id, platform)
         scene = (
             f"{MODULE}:{bot.self_id}:{scoped_group_id(group_id, platform)}"
             if group_id
-            else f"{MODULE}:{bot.self_id}:private:{scoped_user_id(user_id, platform)}"
+            else f"{MODULE}:{bot.self_id}:private:{chat_user}"
         )
         snapshot = await Conversations.snapshot(scene, create=False)
         resolved = await Conversations.resolve(scene, snapshot)
@@ -551,7 +555,9 @@ class AITasks:
             return TaskOutcome(status="SKIPPED")
         snapshot = await Conversations.snapshot(scene)
         resolved = await Conversations.resolve(scene, snapshot)
-        persona = await Conversations.persona(snapshot, group_id, user_id)
+        persona = await Conversations.persona(
+            snapshot, group_id, params.target_subject or user_id
+        )
         agent = AIChatManager.get_agent(persona)
         prompt = (
             f"定时任务 #{task_id}「{name}」到了执行时间，任务内容：\n"
@@ -573,7 +579,11 @@ class AITasks:
         context.state["_conversation"] = snapshot
         context.state["_scene_configuration"] = resolved
         context.state["_dsh_chat_target"] = CallerIdentity(
-            "task", platform, str(bot.self_id), user_id or params.creator, group_id
+            "task",
+            platform,
+            str(bot.self_id),
+            params.target_subject or user_id or params.creator,
+            group_id,
         )
         accepted_runner = resolved["effective"]["runner"]
         if accepted_runner == "dsh":
@@ -603,7 +613,9 @@ class AITasks:
                 raise asyncio.CancelledError("目标会话已停用")
             if state["effective"]["runner"] != accepted_runner:
                 raise asyncio.CancelledError("目标场景执行器已变化")
-            persona = await Conversations.persona(snapshot, group_id, user_id)
+            persona = await Conversations.persona(
+                snapshot, group_id, params.target_subject or user_id
+            )
             agent = AIChatManager.get_agent(persona)
             turn.select_agent(agent, persona)
             AIChatManager.configuration(context, setting, persona, accepted_runner)
@@ -761,13 +773,28 @@ class TaskToolkit(BaseToolkit):
         if bot is None or not creator:
             return ToolResult(output="只能在 QQ 对话中创建主动任务。").as_error(False)
         limit = int(Config.get_config(MODULE, "TASK_USER_LIMIT") or 0)
-        if PlatformUtils.is_superuser(bot, creator):
+        if await PermissionUtils.check_superuser(context):
             limit = 0
+        address = context.state.get("_chat_address")
+        if (
+            address
+            and address.platform == "qq_api"
+            and address.scene in {"guild", "guild_dm"}
+        ):
+            return ToolResult(output="当前频道不支持脱离事件的计划投递。").as_error(
+                False
+            )
+        private = (
+            address
+            if address and address.platform == "qq_api" and not group_id
+            else None
+        )
         params = TaskParams(
             prompt=prompt,
             creator=creator,
             group_id=group_id,
-            user_id=None if group_id else creator,
+            user_id=None if group_id else private.native_user if private else creator,
+            target_subject=private.user if private else None,
         )
         try:
             job = await AITasks.create(

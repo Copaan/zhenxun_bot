@@ -29,6 +29,7 @@ from .model import (
     BotStatusParam,
     ChatCallCount,
     HotPlugin,
+    TodayCount,
 )
 
 driver = nonebot.get_driver()
@@ -88,6 +89,16 @@ async def _(bot_id: str | None = None) -> Result[list[BaseInfo]]:
     except Exception as e:
         logger.error(f"{router.prefix}/get_base_info 调用错误", "WebUi", e=e)
         return Result.fail(f"发生了一点错误捏 {type(e)}: {e}")
+
+
+@router.get(
+    "/today_counts", dependencies=[authentication()], response_model=Result[TodayCount]
+)
+async def today_counts(bot_id: str | None = None) -> Result[TodayCount]:
+    try:
+        return Result.ok(await ApiDataSource.today_counts(bot_id))
+    except TimeoutError:
+        return Result.fail(DB_BUSY_MESSAGE)
 
 
 @router.get(

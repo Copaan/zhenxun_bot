@@ -225,6 +225,10 @@ async def stop(context: RunContext, run_id: str = "") -> str:
             and (other.platform, other.bot_id, other.group_id)
             == (caller.platform, caller.bot_id, caller.group_id)
             and other.user_id == caller.user_id
+            and (
+                caller.platform != "qq_api"
+                or active.state.get("_entry_scene") == context.state.get("_entry_scene")
+            )
         )
 
     captured = [
@@ -265,6 +269,11 @@ async def stop(context: RunContext, run_id: str = "") -> str:
         if (
             not row
             or row.source != "qq"
+            or (
+                caller.platform == "qq_api"
+                and (row.details or {}).get("entry_scene")
+                != context.state.get("_entry_scene")
+            )
             or row.group_id != caller.group_id
             or str(row.user_id) != caller.user_id
         ):
@@ -301,6 +310,7 @@ async def execute(bot, event, text: str) -> str:
     context = RunContext(deps=NoneBotDeps(bot=bot, event=event))
     bind_source(context, "qq")
     scene = AIChatManager.session_id(bot, event)
+    context.state["_entry_scene"] = scene
     pieces = text.strip().split(maxsplit=1)
     command = pieces[0] if pieces else "help"
     argument = pieces[1].strip() if len(pieces) > 1 else ""

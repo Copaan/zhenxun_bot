@@ -86,20 +86,31 @@ def management_subject(request: Request) -> str:
     return str(principal["sub"])
 
 
-def personal_targets():
+async def verified_personal_targets():
     """列出在线 Bot 当前配置的超管，映射历史不能作为身份依据。"""
     import nonebot
 
+    from zhenxun.adapters.qq_official.context import official_superusers
     from zhenxun.services.ai.run.context import CallerIdentity
     from zhenxun.services.ai.run.dsh import DshSessions
     from zhenxun.utils.platform import PlatformUtils
 
     result = {}
     for bot in nonebot.get_bots().values():
-        for user in PlatformUtils.get_superusers(bot):
+        platform = PlatformUtils.get_platform_scope(bot)
+        users = (
+            await official_superusers(bot)
+            if platform == "qq_api"
+            else PlatformUtils.get_superusers(bot)
+        )
+        for user in sorted(users):
+            if platform in {"qq_api", "qq_client"} and (
+                (platform == "qq_api") != user.startswith("principal:")
+            ):
+                continue
             owner = CallerIdentity(
                 "qq",
-                PlatformUtils.get_platform_scope(bot),
+                platform,
                 str(bot.self_id),
                 user,
                 None,
@@ -116,7 +127,7 @@ def console_entry(subject):
 async def set_console_entry(payload: ConsoleEntry, request: Request) -> Result:
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
-    owner = personal_targets().get(payload.owner)
+    owner = (await verified_personal_targets()).get(payload.owner)
     if owner is None:
         raise HTTPException(409, detail={"message": "请选择当前 Bot 的有效超管。"})
     await Conversations.owner_entry(
@@ -141,7 +152,7 @@ async def resolve_console_session(
     from ....security import validate_access_token
 
     subject = management_subject(request)
-    targets = personal_targets()
+    targets = await verified_personal_targets()
     if owner is None and len(targets) == 1:
         owner = next(iter(targets))
     if owner and owner not in targets:
@@ -321,7 +332,11 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
     async def verify_entry():
-        owner = personal_targets().get(payload.owner) if payload.owner else None
+        owner = (
+            (await verified_personal_targets()).get(payload.owner)
+            if payload.owner
+            else None
+        )
         personal = (
             await Conversations.owner_entry(owner, console_entry(subject))
             if owner
@@ -376,11 +391,15 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             if payload.persona_id is None:
                 persona = await Conversations.persona(snapshot, None, owner.user_id)
             context.session_id = context.session.session_id = snapshot["session_id"]
-            context.run.management_check = lambda: bool(
-                management_check
-                and management_check()
-                and personal_targets().get(payload.owner) == owner
-            )
+
+            async def authorized_owner():
+                return bool(
+                    management_check
+                    and management_check()
+                    and (await verified_personal_targets()).get(payload.owner) == owner
+                )
+
+            context.run.management_check = authorized_owner
         if runner == "dsh":
             await select_dsh_session(context, persona)
         if payload.session_id and payload.session_id != context.session_id:

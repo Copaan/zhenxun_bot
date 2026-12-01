@@ -46,8 +46,21 @@ class HITLController:
                 "当前处于自动化后台调度环境，无法发起人工交互。任务已强行中止。"
             )
 
+        address = self.context.state.get("_chat_address")
         if prompt_msg:
-            await bot.send(event, prompt_msg)
+            if address and address.platform == "qq_api":
+                from datetime import datetime, timezone
+
+                from zhenxun.adapters.qq_official.context import event_official_context
+                from zhenxun.services.ai.utils.runtime import PermissionUtils
+
+                PermissionUtils.ensure_current(self.context)
+                bound = event_official_context(event)
+                if not bound or datetime.now(timezone.utc) >= bound.reply_deadline:
+                    raise ToolFatalError("本轮官方事件回复窗口已失效")
+                await bot.send(event, prompt_msg, passive_only=True)
+            else:
+                await bot.send(event, prompt_msg)
 
         orig_user_id = self.context.get_user_id()
         orig_group_id = self.context.get_group_id()
@@ -61,6 +74,15 @@ class HITLController:
                 or event_bot.adapter.get_name() != bot.adapter.get_name()
             ):
                 return None
+            if address and address.platform == "qq_api":
+                from zhenxun.services.ai.utils.runtime import ChatAddress
+
+                received = ChatAddress.resolve(event_bot, e)
+                if not received or (received.scene, received.native_group) != (
+                    address.scene,
+                    address.native_group,
+                ):
+                    return None
             current = RunContext(deps=NoneBotDeps(bot=event_bot, event=e))
             if current.get_group_id() != orig_group_id:
                 return None
@@ -150,6 +172,11 @@ class HITLController:
                 caller
                 and other
                 and not future.done()
+                and (
+                    caller.platform != "qq_api"
+                    or context.state.get("_entry_scene")
+                    == owner.state.get("_entry_scene")
+                )
                 and (
                     caller.source,
                     caller.platform,

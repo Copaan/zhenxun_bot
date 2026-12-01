@@ -493,10 +493,21 @@ async def locate_images(
         candidates.append((message, context.get_user_id()))
         reply = getattr(event, "reply", None)
         if reply is not None:
+            from nonebot.adapters.qq.message import Message as QQMessage
+            from nonebot.adapters.qq.models.guild import Message as GuildMessage
+            from nonebot.adapters.qq.models.qq import QQReplyMessage
+
             sender = getattr(getattr(reply, "sender", None), "user_id", None)
-            candidates.append(
-                (UniMessage.of(reply.message, bot), str(sender) if sender else None)
-            )
+            if isinstance(reply, QQReplyMessage):
+                quoted = QQMessage.from_qq_message(reply)
+            elif isinstance(reply, GuildMessage):
+                quoted = QQMessage.from_guild_message(reply)
+            else:
+                quoted = getattr(reply, "message", None)
+            if quoted is not None:
+                candidates.append(
+                    (UniMessage.of(quoted, bot), str(sender) if sender else None)
+                )
         else:
             replied = next((s for s in candidates[0][0] if isinstance(s, Reply)), None)
             if replied and group_id:
@@ -708,7 +719,9 @@ class QQToolkit(BaseToolkit):
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
-        st = Proactive.state(bot.self_id, group_id)
+        st = Proactive.state(
+            bot.self_id, group_id, PlatformUtils.get_platform_scope(bot)
+        )
         since = time.time()
         deadline = since + max(1, min(seconds, 60))
         count = max(1, min(count, 20))

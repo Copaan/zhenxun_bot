@@ -437,7 +437,11 @@ def delivery_record(context, target=None) -> dict:
 
 def _receipt_ids(receipt) -> list[str]:
     """提取适配器确认的消息标识，无法解析时保留空列表。"""
-    values = [receipt] if isinstance(receipt, dict) else getattr(receipt, "msg_ids", ())
+    values = (
+        [receipt]
+        if isinstance(receipt, dict)
+        else getattr(receipt, "msg_ids", (getattr(receipt, "id", None),))
+    )
     if not isinstance(values, list | tuple):
         return []
     ids = []
@@ -518,6 +522,12 @@ async def _deliver(
 ):
     """同一投递目标的分段回复依次发送，等待结束后释放队列。"""
     key = target or (getattr(bot, "self_id", ""), "current")
+    claim = context.state.get("_interjection") if context else None
+    if claim:
+        from ._proactive import Proactive
+
+        await Proactive.review(context.get_bot(), claim, text)
+    draft = text
     lock, users = _delivery_queues.get(key, (asyncio.Lock(), 0))
     _delivery_queues[key] = (lock, users + 1)
     try:
@@ -540,18 +550,9 @@ async def _deliver(
                     result.error = "本轮该目标的投递结果未确认，不自动补发"
                     return result
                 if failure := record.get("tool_delivery_failure"):
-                    if (
-                        context.run.source == "interject"
-                        or chunks is not None
-                        or origin != "final"
-                        or record.get("failure_notice_attempted")
-                    ):
-                        result.status = "skipped"
-                        result.error = failure
-                        return result
-                    record["failure_notice_attempted"] = True
-                    text = failure
-                    chunks = [(UniMessage(Text(failure)), failure)]
+                    result.status = "skipped"
+                    result.error = failure
+                    return result
                 if request_key is not None and request_key in record["requests"]:
                     previous = record["requests"][request_key]
                     record["deduplicated"] += len(previous.parts)
@@ -582,6 +583,8 @@ async def _deliver(
                     result,
                     context=context,
                     chunks=chunks,
+                    claim=claim,
+                    draft=draft,
                 )
             finally:
                 if record is not None:
@@ -624,6 +627,8 @@ async def _deliver_unlocked(
     *,
     context=None,
     chunks=None,
+    claim=None,
+    draft="",
 ) -> DeliveryResult:
     """按相同规则发送语音、长消息或文字，逐段保存平台确认结果。"""
     result = result if result is not None else DeliveryResult()
@@ -667,6 +672,12 @@ async def _deliver_unlocked(
                 PermissionUtils.ensure_current(context)
                 if check := context.state.get("_chat_delivery_check"):
                     await check()
+            if claim:
+                from ._proactive import Proactive
+
+                if not Proactive.sendable(claim, draft):
+                    result.status = "partial" if result.parts else "skipped"
+                    return result
             sending = True
             result.attempted += 1
             send_token = AI_SEND.set(True)
@@ -685,6 +696,8 @@ async def _deliver_unlocked(
                 interrupt_run("delivery_unknown")
                 return result
             sending = False
+            if claim:
+                claim.first_sent = True
             result.parts.append(visible)
             result.receipts.append(
                 {
@@ -717,6 +730,67 @@ async def _deliver_unlocked(
     return result
 
 
+async def reply_to_event(bot, event, message, *, quote=False, expected=None):
+    """使用触发事件的回复能力，不把过期的官方回复转为主动消息。"""
+    if PlatformUtils.get_platform_scope(bot) != "qq_api":
+        return await message.send(reply_to=quote)
+    from datetime import datetime, timezone
+
+    from zhenxun.adapters.qq_official.context import (
+        OfficialReplyUnavailable,
+        event_official_context,
+    )
+    from zhenxun.services.ai.utils.runtime import ChatAddress
+
+    address = ChatAddress.resolve(bot, event)
+    bound = event_official_context(event)
+    if (
+        not address
+        or not bound
+        or (expected and expected != address)
+        or datetime.now(timezone.utc) >= bound.reply_deadline
+    ):
+        raise OfficialReplyUnavailable("本轮回复地址或回复窗口已失效")
+    if quote and address.group and not message.has(Reply):
+        index = (
+            ChatBuffer.message_index(event)
+            if address.scene == "group"
+            else address.message_id
+        )
+        if index:
+            message = UniMessage(Reply(index)) + message
+    options = {"exact_reference": True} if message.has(Reply) else {}
+    receipt = await bot.send(
+        event, await message.export(bot), passive_only=True, **options
+    )
+    return receipt if _receipt_ids(receipt) else None
+
+
+async def send_to_turn(bot, user_id, group_id, message, context, *, quote=False):
+    """QQ 聊天只消费本轮事件的被动回复资格；后台任务只使用显式目标。"""
+    if PlatformUtils.get_platform_scope(bot) != "qq_api":
+        return await PlatformUtils.send_message(bot, user_id, group_id, message)
+    from zhenxun.adapters.qq_official.bot import send_official_message
+    from zhenxun.adapters.qq_official.context import OfficialReplyUnavailable
+
+    caller = context.run.caller if context else None
+    if caller and caller.source in {"qq", "interject"}:
+        address = context.state.get("_chat_address")
+        if (
+            not address
+            or address.user != caller.user_id
+            or address.group != group_id
+            or (not group_id and user_id != address.user)
+        ):
+            raise OfficialReplyUnavailable("本轮回复目标不匹配")
+        return await reply_to_event(
+            bot, context.get_event(), message, quote=quote, expected=address
+        )
+    return await send_official_message(
+        bot, message, group_id, user_id=user_id, use_current=False
+    )
+
+
 async def deliver(
     bot: Bot,
     group_id: str | None,
@@ -733,7 +807,7 @@ async def deliver(
     async def send(message: UniMessage, first: bool) -> bool:
         if first and reply_to and quote_reply(group_id):
             message = UniMessage(Reply(reply_to)) + message
-        return await PlatformUtils.send_message(bot, user_id, group_id, message)
+        return await send_to_turn(bot, user_id, group_id, message, context)
 
     return await _deliver(
         text,
@@ -915,15 +989,27 @@ async def send_reply(
     """向当前事件发送回复并返回逐段投递结果。"""
 
     async def send(message: UniMessage, first: bool) -> bool:
+        if context and bot and PlatformUtils.get_platform_scope(bot) == "qq_api":
+            return await send_to_turn(
+                bot,
+                context.get_user_id(),
+                group_id,
+                message,
+                context,
+                quote=first and quote_reply(group_id),
+            )
         receipt = await message.send(reply_to=first and quote_reply(group_id))
-        bot = current_bot.get(None)
         if bot and message.has(Reference):
             note_forward(bot.self_id, group_id, text)
         return receipt
 
-    bot = current_bot.get(None)
-    event = current_event.get(None)
-    target = delivery_target(bot, group_id, event.get_user_id() if event else "")
+    bot = context.get_bot() if context else current_bot.get(None)
+    event = context.get_event() if context else current_event.get(None)
+    target = delivery_target(
+        bot,
+        group_id,
+        context.get_user_id() if context else event.get_user_id() if event else "",
+    )
     return await _deliver(
         text, bot, send, voice_input, voice_mode, result, target=target, context=context
     )

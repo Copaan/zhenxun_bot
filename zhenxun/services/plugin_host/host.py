@@ -495,6 +495,8 @@ class PluginHost:
         root: Path | None,
         related: list[str],
         notes: list[str],
+        *,
+        rejected_hooks: bool = False,
     ):
         """清理加载失败时已产生的部分登记
 
@@ -522,6 +524,9 @@ class PluginHost:
             [root, *files] if root else files,
         )
         try:
+            if rejected_hooks:
+                hooks = registry.collect(own).get("priority_lifecycle", [])
+                registry.remove({"priority_lifecycle": hooks}, notes)
             await self._teardown(own, plugins, notes)
         except Exception as error:
             notes.append(f"purge_failed:{type(error).__name__}")
@@ -556,7 +561,9 @@ class PluginHost:
         from zhenxun.services.lifecycle import lifecycle_kernel
         from zhenxun.services.plugin_init import PluginInitManager
         from zhenxun.utils.manager.priority_manager import (
+            HookDeclarationError,
             _sync_kernel_declarations,
+            _validate_hook_pairs,
             lifecycle_component_ids,
         )
 
@@ -591,6 +598,7 @@ class PluginHost:
                 _restore_kept_plugin(name)
             plugins = [plugin, *(p for p in new_plugins() if p is not plugin)]
             own = registry.Ownership.of(*plugins)
+            _validate_hook_pairs()
             for key in list(PluginInitManager.plugins):
                 if own.module_owned(key):
                     await PluginInitManager.install(key, raise_on_error=True)
@@ -610,11 +618,17 @@ class PluginHost:
                     if func not in before[kind] and own.owned(func)
                 ]:
                     await driver._lifespan._run_lifespan_func(funcs)
-        except BaseException:
+        except BaseException as error:
             unloaded.extend(
                 p.module_name for p in new_plugins() if p.module_name != module_name
             )
-            await self._purge(module_name, root, unloaded, notes)
+            await self._purge(
+                module_name,
+                root,
+                unloaded,
+                notes,
+                rejected_hooks=isinstance(error, HookDeclarationError),
+            )
             raise
         if hooks := [
             hook

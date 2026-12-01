@@ -123,11 +123,18 @@ class ActiveGroup(BaseModel):
     """群组头像"""
 
 
+class TodayCount(BaseModel):
+    day: str
+    chat: int
+    call: int
+
+
 class ChatCallCount(BaseModel):
     """
     聊天与调用次数
     """
 
+    stats_day: str | None = None
     chat: QueryCount
     """聊天记录数量"""
     call: QueryCount

@@ -501,6 +501,9 @@ class Stickers:
             if not result.attempted:
                 SendQuota.refund(scene.key, 1)
             return result.error or "表情未确认发送，不能重发。"
+        if result.reused:
+            SendQuota.refund(scene.key, 1)
+            return None
         await cls.mark_used(sticker)
         scene.note(f"[发了表情 #{sticker.id} {sticker.remark}]")
         return None
@@ -660,6 +663,13 @@ async def send_marked(context: RunContext, sticker_id: int) -> str | None:
         not Config.get_config(MODULE, "SEND_TOOLS", True)
         or not identity
         or identity not in context.run.bound_tools
+        or (
+            "_dsh_binding" in context.state
+            and (
+                not (bridge := context.state.get("_dsh_chat_tools"))
+                or not bridge.permits("send_sticker", identity)
+            )
+        )
     ):
         return "本轮不能发送表情。"
     PermissionUtils.ensure_current(context)

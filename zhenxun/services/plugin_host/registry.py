@@ -18,6 +18,7 @@ import contextlib
 import contextvars
 from dataclasses import dataclass
 import functools
+from importlib.util import cache_from_source
 import inspect
 import os
 from pathlib import Path
@@ -664,7 +665,13 @@ def drop_modules(own: Ownership, keep: set[str]) -> int:
     """
     names = [name for name in own.modules() if name not in keep]
     for name in sorted(names, key=len, reverse=True):
-        sys.modules.pop(name, None)
+        removed = sys.modules.pop(name, None)
+        source = getattr(removed, "__file__", None)
+        if source and source.endswith(".py") and Path(source).is_file():
+            cached = cache_from_source(source)
+            if cached == getattr(removed, "__cached__", None):
+                with contextlib.suppress(OSError):
+                    Path(cached).unlink(missing_ok=True)
         parent, _, child = name.rpartition(".")
         if (
             parent

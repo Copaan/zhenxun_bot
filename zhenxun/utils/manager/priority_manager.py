@@ -210,6 +210,32 @@ def _stage_hooks() -> dict[str, tuple[int, Callable, HookSpec]]:
     return _keyed(_hooks(PriorityLifecycleType.STARTUP))
 
 
+class HookDeclarationError(LifecycleError):
+    """组件钩子声明无法唯一配对。"""
+
+
+def _validate_hook_pairs() -> None:
+    """在完整登记集上校验显式组件名及其关闭归属。"""
+    named = {}
+    for kind in (PriorityLifecycleType.STARTUP, PriorityLifecycleType.SHUTDOWN):
+        group = named[kind] = {}
+        for _, func, spec in _hooks(kind):
+            key = spec.component_id
+            if not key:
+                continue
+            location = _hook_name(func)
+            if code := getattr(func, "__code__", None):
+                location += f":{code.co_firstlineno}"
+            if key in group:
+                raise HookDeclarationError(
+                    f"duplicate_{kind}:{key} ({group[key]}, {location})"
+                )
+            group[key] = location
+    for key, location in named[PriorityLifecycleType.SHUTDOWN].items():
+        if key not in named[PriorityLifecycleType.STARTUP]:
+            raise HookDeclarationError(f"shutdown_without_start:{key} ({location})")
+
+
 def _shutdown_hooks() -> dict[str, tuple[int, Callable, HookSpec]]:
     """关闭钩子：声明了组件 ID 的与同 ID 的启动钩子配对，其余单独作为组件
 
@@ -309,6 +335,7 @@ def _sync_kernel_declarations() -> None:
     关闭钩子与同 ID 的启动钩子配对；单独注册的关闭钩子作为空启动的组件，
     随 runtime 阶段启动、在关闭时执行。
     """
+    _validate_hook_pairs()
     shutdowns = _shutdown_hooks()
     declarations = [
         (component_id, item, shutdowns.get(component_id))
@@ -494,6 +521,10 @@ async def _shutdown_application_lifecycle():
             for completed in done:
                 if not completed.cancelled():
                     completed.exception()
-        _sync_kernel_declarations()
-        await lifecycle_kernel.stop_all()
+        try:
+            _sync_kernel_declarations()
+        except HookDeclarationError as error:
+            logger.error(f"关闭时忽略无效钩子声明：{error}")
+        finally:
+            await lifecycle_kernel.stop_all()
     runtime_mutation_coordinator.close()

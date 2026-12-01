@@ -54,10 +54,26 @@ class ModelStats:
                 prompt, completion = info.prompt_tokens, info.completion_tokens
             except Exception:
                 pass
+        cls.add_counts(
+            route, task, 1, int(not ok), int(latency * 1000), prompt, completion
+        )
+
+    @classmethod
+    def add_counts(
+        cls,
+        route: str,
+        task: str,
+        calls: int,
+        failures: int,
+        latency_ms: int,
+        prompt: int,
+        completion: int,
+    ) -> None:
+        """按模型归集已确认的调用和用量增量。"""
         hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         values = cls._pending.setdefault((hour, route, task), [0, 0, 0, 0, 0])
         for index, value in enumerate(
-            (1, 0 if ok else 1, int(latency * 1000), prompt, completion)
+            (calls, failures, latency_ms, prompt, completion)
         ):
             values[index] += value
 

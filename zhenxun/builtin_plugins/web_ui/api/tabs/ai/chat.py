@@ -386,19 +386,11 @@ async def update_agent_settings(payload: AgentSettingsPayload) -> Result:
 
 
 @router.get("/chat/groups", dependencies=[authentication()], response_model=Result)
-async def list_chat_groups() -> Result:
+async def list_chat_groups(proactive_only: bool = False) -> Result:
     from zhenxun.models.ai_chat_group import AIChatGroup
     from zhenxun.models.ai_persona import AIPersona
     from zhenxun.models.group_console import GroupConsole
 
-    settings = {row.group_id: row for row in await AIChatGroup.all()}
-    personas = {
-        group_id: persona
-        for persona in await AIPersona.filter(enabled=True)
-        .only("id", "name", "group_ids")
-        .order_by("-id")
-        for group_id in persona.group_ids or []
-    }
     groups = dict(
         await GroupConsole.filter(channel_id__isnull=True).values_list(
             "group_id", "group_name"
@@ -411,6 +403,34 @@ async def list_chat_groups() -> Result:
     from zhenxun.services.platform_identity import native_id, scope_owns
     from zhenxun.utils.platform import PlatformUtils
 
+    if proactive_only:
+        rows = await AIChatGroup.all().values("group_id", "disabled", "proactive")
+        overrides = {row["group_id"]: row for row in rows}
+        ids = set(groups) | set(overrides)
+        for scene in await AIChatScene.all().values_list("scene_id", flat=True):
+            bot_id, group_id, _ = parse_session(scene)
+            if group_id and bot_id != "dsh":
+                ids.add(group_id)
+        return Result.ok(
+            [
+                {
+                    "group_id": gid,
+                    "group_name": groups.get(gid, ""),
+                    "enabled": not overrides.get(gid, {}).get("disabled"),
+                    "proactive": overrides.get(gid, {}).get("proactive"),
+                }
+                for gid in sorted(ids)
+            ]
+        )
+
+    settings = {row.group_id: row for row in await AIChatGroup.all()}
+    personas = {
+        group_id: persona
+        for persona in await AIPersona.filter(enabled=True)
+        .only("id", "name", "group_ids")
+        .order_by("-id")
+        for group_id in persona.group_ids or []
+    }
     targets: dict[str, dict[str, dict]] = {}
     for row in await AIChatScene.all():
         bot_id, group_id, _ = parse_session(row.scene_id)

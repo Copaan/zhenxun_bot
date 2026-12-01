@@ -103,7 +103,9 @@ class AgentSessionManager:
 
     def register(self, context, task: asyncio.Task | None = None) -> str:
         """登记已接纳的运行及来源，排队阶段也属于可取消范围。"""
-        if self.closing:
+        from zhenxun.services.lifecycle import lifecycle_kernel
+
+        if self.closing or lifecycle_kernel.shutdown_requested:
             raise asyncio.CancelledError("Bot 正在关闭，不再接纳运行")
         run = context.run
         if run.cancellation_token is None:
@@ -285,10 +287,13 @@ class AgentSessionManager:
         self.closing = True
         entries = list(self.runs.items())
         results = await asyncio.gather(
-            *(self.stop(run_id, "shutdown") for run_id, _ in entries)
+            *(self.stop(run_id, "shutdown") for run_id, _ in entries),
+            return_exceptions=True,
         )
         unknown = [
-            run_id for (run_id, _), stopped in zip(entries, results) if not stopped
+            run_id
+            for (run_id, _), stopped in zip(entries, results)
+            if stopped is not True
         ]
         if unknown:
             from zhenxun.models.ai_agent_run import AIAgentRun

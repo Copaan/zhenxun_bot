@@ -3,10 +3,10 @@ import hashlib
 import json
 import time
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from nonebot.adapters import Bot, Event
-from nonebot_plugin_alconna import Text, UniMessage
+from nonebot_plugin_alconna import At, AtAll, Reply, Text, UniMessage
 
 from zhenxun.configs.config import BotConfig, Config
 from zhenxun.models.ai_chat_group import AIChatGroup
@@ -22,7 +22,7 @@ from zhenxun.services.ai.llm.client import request_timeout
 from zhenxun.services.ai.message_builder import MessageBuilder
 from zhenxun.services.ai.run.context import NoneBotDeps, RunContext
 from zhenxun.services.ai.run.session import session_manager
-from zhenxun.services.ai.utils.runtime import ContextUtils
+from zhenxun.services.ai.utils.runtime import ChatAddress, ContextUtils
 from zhenxun.services.log import logger
 from zhenxun.utils.enum import GoldHandle
 from zhenxun.utils.exception import InsufficientGold
@@ -33,8 +33,12 @@ from ._buffer import (
     ChatBuffer,
     mentioned_users,
     sender_name,
+    source_message_id,
     summarize,
 )
+
+if TYPE_CHECKING:
+    from ._proactive import Interjection
 
 MODULE = "ai_chat"
 PLUGIN_MODULE = "zhenxun.builtin_plugins.ai_chat"
@@ -59,8 +63,8 @@ DEFAULT_PROMPT = (
 IDENTITY_PROMPT = (
     "## 消息格式\n"
     "输入里的“昵称(用户ID)”、#消息ID 和时间是内部索引，用来区分同名的人、"
-    "定位消息和填写工具参数。本轮输入最后以“昵称(用户ID)”开头的消息是你要"
-    "回应的，前面附带的聊天记录只用于了解语境。\n"
+    "定位消息和填写工具参数。定向对话才回应当前发言人；标注为旁听的消息是"
+    "群友之间的交流，不是发给你的。前面附带的聊天记录只用于了解语境。\n"
     "回复时用昵称或自然称呼，不带括号里的编号、消息编号、时间或“名字:”前缀，"
     "历史回复里出现过也不要模仿；对方明确要求查询编号时才说明。普通数字、日期"
     "和代码照常书写，调用工具时使用准确的用户ID和消息ID。\n"
@@ -85,8 +89,9 @@ PROACTIVE_SOURCES = {"interject": "插话", "task": "任务"}
 SILENT = "[SILENT]"
 """主动发言时模型放弃发言的沉默令牌"""
 PROACTIVE_PROMPT = (
-    "这条群消息不是对你说的，你可以像群友一样自然地接一句：简短，一到两句，"
-    f"不要说明自己在插话。不适合接话、没有合适的话或拿不准时，只输出 {SILENT}。"
+    "你正在旁听，没有人叫你。群友说的“你”、提问、请求或图片都不默认指你。"
+    "不要替被问的人答话或执行请求。只有话题向全群开放且你有具体补充时，"
+    f"才以旁观群友的身份简短接话；两人对话、指向不明或无可补充时只输出 {SILENT}。"
 )
 """主动插话时附在本轮输入后的提醒"""
 REFERENCE_WORDS = ("刚才", "之前", "那个", "这个", "他", "她")
@@ -129,7 +134,9 @@ class AIChatManager:
     """被停止指令取消的请求任务，结束时正常返回"""
 
     @classmethod
-    async def blocked(cls, bot: Bot, group_id: str, user_id: str | None) -> bool:
+    async def blocked(
+        cls, bot: Bot, group_id: str, user_id: str | None, *, event=None
+    ) -> bool:
         """群聊消息是否不应进入 AI 聊天：群停用 AI 聊天、插件在该群不可用，
         或用户、群被 ban（QQ 官方适配器不检查 ban）
 
@@ -150,6 +157,19 @@ class AIChatManager:
 
         scope = PlatformUtils.get_platform_scope(bot)
         scene = f"{MODULE}:{bot.self_id}:{scoped_group_id(group_id, scope)}"
+        if event is not None and scope == "qq_api":
+            address = ChatAddress.resolve(bot, event)
+            legacy = getattr(event, "group_id", None)
+            if (
+                address
+                and address.scene == "group"
+                and address.group == group_id
+                and legacy
+                and ":" not in legacy
+            ):
+                await Conversations.inherit_group_stop(
+                    scene, f"{MODULE}:{bot.self_id}:{legacy}", group_id
+                )
         if await Conversations.disabled(scene):
             return True
         from zhenxun.services.scheduler.engine import _plugin_blocked
@@ -193,7 +213,7 @@ class AIChatManager:
             bool: 是否回复
         """
         setting = await AIChatGroup.get_setting(group_id) if group_id else None
-        if not cls._wakes(event, message, setting):
+        if not cls._wakes(event, message, setting, bot.self_id if bot else None):
             return False
         if bot is None:
             return not (setting and setting.disabled)
@@ -202,9 +222,35 @@ class AIChatManager:
         return not await Conversations.disabled(cls.session_id(bot, event), setting)
 
     @staticmethod
-    def _wakes(event: Event, message: UniMessage, setting) -> bool:
+    def _wakes(
+        event: Event, message: UniMessage, setting, bot_id: str | None = None
+    ) -> bool:
+        bot_id = bot_id or str(getattr(event, "self_id", ""))
         if event.is_tome():
             return True
+        if bot_id and any(
+            isinstance(seg, At) and seg.flag == "user" and seg.target == bot_id
+            for seg in message
+        ):
+            return True
+        sender = getattr(getattr(event, "reply", None), "sender", None)
+        if bot_id and str(getattr(sender, "user_id", "")) == bot_id:
+            return True
+        first = next(
+            (
+                s
+                for s in message
+                if not isinstance(s, Reply)
+                and not (isinstance(s, Text) and not s.text.strip())
+            ),
+            None,
+        )
+        if (
+            isinstance(first, At | AtAll)
+            or getattr(sender, "user_id", None)
+            or getattr(getattr(event, "reply", None), "author", None)
+        ):
+            return False
         words = [
             str(word)
             for word in (
@@ -237,7 +283,12 @@ class AIChatManager:
         scope = PlatformUtils.get_platform_scope(bot)
         if group_id := ContextUtils.extract_group_id(deps):
             return f"{MODULE}:{bot.self_id}:{scoped_group_id(group_id, scope)}"
-        user_id = scoped_user_id(ContextUtils.extract_user_id(deps), scope)
+        address = ChatAddress.resolve(bot, event)
+        if address is None or not address.user:
+            raise ValueError("无法确认当前聊天会话")
+        user_id = scoped_user_id(address.user, scope)
+        if scope == "qq_api" and address.scene == "guild_dm":
+            user_id = f"guild_dm:{user_id}"
         return f"{MODULE}:{bot.self_id}:private:{user_id}"
 
     @classmethod
@@ -385,7 +436,7 @@ class AIChatManager:
         bot: Bot,
         event: Event,
         message: UniMessage,
-        proactive: str | None = None,
+        proactive: "Interjection | None" = None,
         *,
         input_anchor: int | None = None,
     ) -> None:
@@ -398,18 +449,17 @@ class AIChatManager:
             bot: Bot
             event: 事件
             message: 消息
-            proactive: 主动插话时给 AI 的接话原因（概率触发时为空字符串），为 None 时
-                不是主动插话
+            proactive: 本轮主动插话占用，定向对话为空
         """
         task = asyncio.current_task()
-        if task is None:
+        if task is None or not ChatAddress.resolve(bot, event):
             return
-        if proactive is not None and (
-            group_id := ContextUtils.extract_group_id(NoneBotDeps(bot=bot, event=event))
-        ):
+        if proactive is not None:
             from ._proactive import Proactive
 
-            Proactive.begin(group_id)
+            group_id = ContextUtils.extract_group_id(NoneBotDeps(bot=bot, event=event))
+            if not Proactive.begin(proactive, bot, group_id):
+                return
         try:
             await cls._chat(bot, event, message, proactive, input_anchor=input_anchor)
         except asyncio.CancelledError:
@@ -420,21 +470,17 @@ class AIChatManager:
             cls._admitted.discard(task)
             deps = NoneBotDeps(bot=bot, event=event)
             if proactive is None and (group_id := ContextUtils.extract_group_id(deps)):
-                message_id = getattr(event, "message_id", None)
+                message_id = source_message_id(event)
                 AtWaiter.discard(
                     bot.self_id,
                     group_id,
                     ContextUtils.extract_user_id(deps) or "",
-                    str(message_id) if message_id is not None else None,
+                    message_id,
                 )
-            if proactive is not None and (
-                group_id := ContextUtils.extract_group_id(
-                    NoneBotDeps(bot=bot, event=event)
-                )
-            ):
+            if proactive is not None:
                 from ._proactive import Proactive
 
-                Proactive.release(group_id)
+                Proactive.release(proactive)
 
     @classmethod
     async def _admit(
@@ -442,7 +488,7 @@ class AIChatManager:
         bot: Bot,
         event: Event,
         message: UniMessage,
-        proactive: str | None,
+        proactive: "Interjection | None",
         *,
         conversation_id: str,
         personal: bool = False,
@@ -454,7 +500,7 @@ class AIChatManager:
             bot: Bot
             event: 事件
             message: 消息
-            proactive: 主动插话原因，为 None 时不是主动插话
+            proactive: 本轮主动插话占用，定向对话为空
             conversation_id: 当前对话id
             personal: 是否为个人 Agent 会话
 
@@ -463,15 +509,14 @@ class AIChatManager:
         """
         from zhenxun.services.platform_identity import scoped_user_id
 
-        from ._reply import quote_reply
+        from ._reply import quote_reply, reply_to_event
         from ._safety import INPUT_NOTICE, RateLimit, Safety, SessionLimit
 
         deps = NoneBotDeps(bot=bot, event=event)
         user_id = ContextUtils.extract_user_id(deps) or ""
         group_id = ContextUtils.extract_group_id(deps)
         session_id = cls.session_id(bot, event)
-        message_id = getattr(event, "message_id", None)
-        message_id = str(message_id) if message_id is not None else None
+        message_id = source_message_id(event)
         message = strip_slash(message)
         if is_blank(message) and group_id and event.is_tome() and proactive is None:
             if follow := await AtWaiter.wait(
@@ -501,7 +546,9 @@ class AIChatManager:
             )
         if notice is not None:
             if notice:
-                await UniMessage(Text(notice)).send(reply_to=quote_reply(group_id))
+                await reply_to_event(
+                    bot, event, UniMessage(Text(notice)), quote=quote_reply(group_id)
+                )
             return None
         if not await SessionLimit.acquire(
             session_id, conversation_id=conversation_id, check_queue=not personal
@@ -536,6 +583,19 @@ class AIChatManager:
             for target in mentioned_users(event)
             if target not in {user_id, str(getattr(context.get_bot(), "self_id", ""))}
         ]
+        address = context.state.get("_chat_address")
+        if address and address.platform == "qq_api":
+            people = []
+            rows = (
+                ChatBuffer.recent(address.bot_id, address.group, ChatBuffer.MAX_LINES)
+                if address.group
+                else []
+            )
+            for target in mentioned_users(event):
+                owners = {row.user_id for row in rows if row.native_user == target}
+                if len(owners) == 1 and user_id not in owners:
+                    people.extend(owners)
+            context.state["_retrieval_people"] = list(dict.fromkeys(people))
         if nearby:
             context.state["_retrieval_query"] += "\n有限语境：" + nearby[-800:]
 
@@ -642,7 +702,7 @@ class AIChatManager:
         bot: Bot,
         event: Event,
         setting: AIChatGroup | None,
-        proactive: str | None,
+        proactive: "Interjection | None",
         text: str,
         message_id: str | None,
         context: RunContext,
@@ -654,7 +714,7 @@ class AIChatManager:
             bot: Bot
             event: 事件
             setting: 群聊设置
-            proactive: 主动插话原因，为 None 时不是主动插话
+            proactive: 本轮主动插话占用，定向对话为空
             text: 最终消息的纯文本
             message_id: 消息id
             context: 运行上下文
@@ -690,8 +750,10 @@ class AIChatManager:
             context.run.current_model = setting.model
         if proactive is not None:
             prompt = PROACTIVE_PROMPT
-            if proactive:
-                prompt += f"\n你决定接话的原因：{proactive}"
+            if proactive.hint:
+                prompt += (
+                    f"\n监听参考（不代表有人向你提问，也可以不接话）：{proactive.hint}"
+                )
             context.run.add_system_prompt(prompt, "proactive")
         elif hint := str(Config.get_config(MODULE, "SEARCH_HINT") or "").strip():
             from zhenxun.services.ai.tools.providers.builtin.web import SEARCH_HINT
@@ -708,7 +770,7 @@ class AIChatManager:
         bot: Bot,
         event: Event,
         message: UniMessage,
-        proactive: str | None,
+        proactive: "Interjection | None",
         *,
         input_anchor: int | None = None,
     ) -> None:
@@ -739,17 +801,21 @@ class AIChatManager:
         context.state["_conversation"] = snapshot
         context.state["_scene_configuration"] = effective
         if group_id := context.get_group_id():
-            message_id = getattr(event, "message_id", None)
+            message_id = source_message_id(event)
             context.state["_input_anchor"] = ChatBuffer.anchor(
                 bot.self_id,
                 group_id,
-                str(message_id) if message_id is not None else None,
+                message_id,
                 input_anchor,
             )
         from ._safety import SessionLimit
 
         if SessionLimit.personal_full(personal):
-            await UniMessage.text("个人 Agent 队列已满，请稍后再试。").send()
+            from ._reply import reply_to_event
+
+            await reply_to_event(
+                bot, event, UniMessage.text("个人 Agent 队列已满，请稍后再试。")
+            )
             return
         session_manager.register(context)
         scene = snapshot["scene_id"]
@@ -783,7 +849,7 @@ class AIChatManager:
         bot: Bot,
         event: Event,
         message: UniMessage,
-        proactive: str | None,
+        proactive: "Interjection | None",
         context: RunContext,
     ) -> None:
         """检查最终输入，组装群聊背景与发送者头，运行 Agent 并结算
@@ -792,11 +858,11 @@ class AIChatManager:
             bot: Bot
             event: 事件
             message: 消息
-            proactive: 主动插话原因，为 None 时不是主动插话
+            proactive: 本轮主动插话占用，定向对话为空
         """
         from ._memory import Memory, context_scope
         from ._proactive import Proactive
-        from ._reply import quote_reply
+        from ._reply import quote_reply, reply_to_event
         from ._runner import run_dsh, select_dsh_session
         from ._safety import INPUT_NOTICE, Safety
         from ._sessions import Conversations
@@ -836,8 +902,11 @@ class AIChatManager:
         text = "\n".join(p.text for p in parts if isinstance(p, TextPart))
         if Safety.check_input(text):
             if proactive is None:
-                await UniMessage(Text(INPUT_NOTICE)).send(
-                    reply_to=quote_reply(group_id)
+                await reply_to_event(
+                    bot,
+                    event,
+                    UniMessage(Text(INPUT_NOTICE)),
+                    quote=quote_reply(group_id),
                 )
             return
         policy_group = None if personal else group_id
@@ -849,6 +918,8 @@ class AIChatManager:
         sender, quota_id = context.state["_sender_identity"], context.state["_quota_id"]
         mark = f" #{message_id}" if group_id and message_id else ""
         head = f"{sender}{mark}: "
+        if proactive is not None:
+            head = "旁听到的群聊发言（非定向输入）：\n" + head
         parts = [TextPart(text=head), *parts]
         prompt = LLMMessage.user(parts)
         prompt.metadata = {"chat_input_anchor": context.state.get("_input_anchor")}
@@ -889,13 +960,19 @@ class AIChatManager:
             usage_id=quota_id if proactive is None else None,
             revision=revision,
         )
-        context.run.history_metadata["reply_to_user"] = quota_id
+        if proactive is None:
+            context.run.history_metadata["reply_to_user"] = quota_id
         context.run.prepare_follow_up = lambda item: cls.prepare_background(
             context, item
         )
 
+        def check_claim():
+            if proactive is not None and not Proactive.current(proactive):
+                raise asyncio.CancelledError("插话占用已过期")
+
         async def prepare_run():
             nonlocal setting, persona, agent
+            check_claim()
             await Conversations.check(snapshot)
             if (
                 await Conversations.personal(context, context.state["_entry_scene"])
@@ -959,13 +1036,20 @@ class AIChatManager:
             except Exception as exc:
                 logger.warning(f"无法复核聊天投递权限：{type(exc).__name__}", MODULE)
                 blocked = True
+            check_claim()
             if blocked:
                 context.run.outcome = "cancelled"
                 raise asyncio.CancelledError("聊天已停用或本轮授权已变更")
 
         context.state["_chat_delivery_check"] = check_delivery
+        if proactive is not None:
+            context.state["_interjection"] = proactive
 
         async def before_run():
+            from zhenxun.services.ai.utils.runtime import PermissionUtils
+
+            PermissionUtils.ensure_current(context)
+            check_claim()
             await Conversations.check(snapshot)
             if not turn.current:
                 raise asyncio.CancelledError("会话已重置")
@@ -983,13 +1067,13 @@ class AIChatManager:
             if proactive is not None:
                 Proactive.spend(group_id or "", turn.tokens)
                 if report["effective_reply"]:
-                    Proactive.sent(bot.self_id, group_id or "")
+                    Proactive.sent(proactive)
                 elif (
                     turn.reply_kind == "failure"
                     or turn.delivery.status not in {"skipped", "pending"}
                     or error
                 ):
-                    Proactive.failed(bot.self_id, group_id or "")
+                    Proactive.failed(proactive)
             elif report["chargeable_reply"]:
                 if cost := int(Config.get_config(MODULE, "COST_GOLD") or 0):
                     try:

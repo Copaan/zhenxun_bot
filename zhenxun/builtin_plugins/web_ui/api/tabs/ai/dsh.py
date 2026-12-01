@@ -68,6 +68,7 @@ class DshSessionChoice(BaseModel):
     owner: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     remote_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,128}$")
     expected_revision: int = Field(ge=0)
+    expected_remote_revision: str | None = Field(default=None, max_length=256)
 
 
 class DshStopRequest(DshSessionChoice):
@@ -123,7 +124,7 @@ def _management_context(request):
     return context
 
 
-def _agent_targets(request) -> list[dict]:
+async def _agent_targets(request) -> list[dict]:
     """可选择 Agent 会话的归属：当前管理账号、已连接 Bot 的超级用户，以及已有
     Agent 会话记录的 QQ 超管
 
@@ -133,12 +134,12 @@ def _agent_targets(request) -> list[dict]:
     返回:
         list[dict]: 归属，含 owner、label 与 caller
     """
-    from .console import personal_targets
+    from .console import verified_personal_targets
 
     callers = [("当前 WebUI 账号", _management_context(request).run.caller)]
     callers.extend(
         (f"QQ 超管 {caller.user_id} · Bot {caller.bot_id}", caller)
-        for caller in personal_targets().values()
+        for caller in (await verified_personal_targets()).values()
     )
     targets: dict[str, dict] = {}
     for label, caller in callers:
@@ -147,7 +148,7 @@ def _agent_targets(request) -> list[dict]:
     return list(targets.values())
 
 
-def _target(request, owner: str | None) -> tuple[dict, list[dict]]:
+async def _target(request, owner: str | None) -> tuple[dict, list[dict]]:
     """在可选归属中找到指定归属，未指定时为当前管理账号
 
     参数:
@@ -160,7 +161,7 @@ def _target(request, owner: str | None) -> tuple[dict, list[dict]]:
     from zhenxun.utils.atomic_json import AtomicJsonRecordError
 
     try:
-        targets = _agent_targets(request)
+        targets = await _agent_targets(request)
     except AtomicJsonRecordError as exc:
         raise HTTPException(
             409,
@@ -176,14 +177,16 @@ def _target(request, owner: str | None) -> tuple[dict, list[dict]]:
 
 
 @router.get("/dsh/sessions", dependencies=[authentication()], response_model=Result)
-async def desktop_sessions(request: Request, owner: str | None = None) -> Result:
+async def desktop_sessions(
+    request: Request, owner: str | None = None, detail_id: str | None = None
+) -> Result:
     """列出可选归属，以及指定归属可接入的桌面会话"""
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
     from zhenxun.services.ai.core.exceptions import RunInterrupted
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    target, targets = _target(request, owner)
+    target, targets = await _target(request, owner)
     settings = dsh_settings()
     list_error = None
     try:
@@ -191,6 +194,21 @@ async def desktop_sessions(request: Request, owner: str | None = None) -> Result
     except (DshUnavailable, RunInterrupted):
         items = []
         list_error = "已有会话列表暂不可读；新建会话将单独核验。"
+    if detail_id is not None:
+        selected = next((row for row in items if row["remote_id"] == detail_id), None)
+        if not selected:
+            raise HTTPException(404, detail={"message": "未找到可查看的会话。"})
+        if settings.transport == "sdk":
+            client = await DshControl.client(settings)
+            try:
+                selected = await DshControl.sdk_detail(client, selected)
+            except (DshUnavailable, RunInterrupted) as exc:
+                raise HTTPException(
+                    409, detail={"message": "该会话详情不可读或已变化。"}
+                ) from exc
+            finally:
+                await client.close()
+        return Result.ok(selected)
     current = DshSessions.for_settings(settings)._read()["owners"].get(target["owner"])
     reason, _, actions = await DshControl.inspect(settings, current, "agent")
     return Result.ok(
@@ -215,13 +233,14 @@ async def choose_desktop_session(payload: DshSessionChoice, request: Request) ->
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    target, targets = _target(request, payload.owner)
+    target, targets = await _target(request, payload.owner)
     try:
         selected = await DshControl.choose(
             target["caller"],
             dsh_settings(),
             payload.remote_id,
             payload.expected_revision,
+            expected_remote_revision=payload.expected_remote_revision,
         )
     except (DshUnavailable, RunInterrupted) as exc:
         raise HTTPException(
@@ -256,6 +275,8 @@ class DshAuthorization(BaseModel):
     tool: str | None = Field(default=None, max_length=80)
     model: dict | None = None
     scope: str | None = Field(default=None, max_length=16)
+    requestId: str | None = Field(default=None, max_length=128)
+    retry: int | None = Field(default=None, ge=1, le=4)
 
 
 @router.get("/dsh/status", dependencies=[authentication()], response_model=Result)
@@ -325,18 +346,33 @@ async def sdk_host_action(
             else await SdkClient.open(settings)
         )
         if action == "stop":
+            if not client.project_owned:
+                raise DshUnavailable("此宿主未登记为本项目所有，请在所属实例停止。")
             if payload.expected_boot != client.endpoint["boot"]:
                 raise HTTPException(
                     409, detail={"message": "宿主代际已变化，请刷新后确认。"}
                 )
-            result = await client.call("shutdown")
+            if not SdkClient.supports_drain(await client.call("status")):
+                raise DshUnavailable(
+                    "旧宿主不支持安全停止；请确认后台任务结束后手动退出。"
+                )
             import psutil
 
-            for _ in range(100):
-                if not psutil.pid_exists(client.endpoint["pid"]):
-                    result = {"stopped": True}
-                    break
-                await asyncio.sleep(0.1)
+            try:
+                process = psutil.Process(client.endpoint["pid"])
+            except psutil.NoSuchProcess as exc:
+                raise DshUnavailable("原宿主已退出，请刷新状态。") from exc
+            result = await client.call(
+                "drain", {"expected_boot": payload.expected_boot}
+            )
+            if result.get("stopping") is not True:
+                raise DshUnavailable("SDK 仍有活动或结果待核验，未关闭。")
+            try:
+                await asyncio.to_thread(process.wait, timeout=10)
+            except psutil.TimeoutExpired:
+                pass
+            else:
+                result = {"stopped": True}
         else:
             result = await client.call("status")
     except (DshUnavailable, RunInterrupted) as error:
@@ -368,6 +404,45 @@ async def authorize_desktop(payload: DshAuthorization, request: Request) -> dict
         raise HTTPException(403, detail={"code": "dsh_execution_denied"}) from exc
 
 
+def local_dsh_token(request: Request) -> str:
+    """读取本机守卫请求的运行凭据。"""
+    header = request.headers.get("Authorization", "")
+    if (
+        not request.client
+        or request.client.host not in {"127.0.0.1", "::1"}
+        or not header.startswith("Bearer ")
+        or not header.isascii()
+        or len(header) > 100
+    ):
+        raise HTTPException(403, detail="dsh_tool_denied")
+    return header[7:]
+
+
+class DshManifest(BaseModel):
+    sessionId: str = Field(min_length=1, max_length=128)
+    runId: str = Field(min_length=1, max_length=64)
+    requestId: str = Field(min_length=1, max_length=64)
+    definitions: dict[str, dict]
+    nativeSearch: bool = Field(strict=True)
+
+
+@router.post("/dsh/manifest")
+async def dsh_manifest(payload: DshManifest, request: Request) -> dict:
+    """只接受本机守卫对本轮工具注册结果的确认。"""
+    from zhenxun.services.ai.run.dsh_tools import owned_bridge
+
+    token = local_dsh_token(request)
+    try:
+        _, bridge = owned_bridge(token, payload)
+        instructions = bridge.confirm(payload.definitions, payload.nativeSearch)
+        return {
+            "instructions": instructions,
+            "userData": bridge.confirmed_data(instructions),
+        }
+    except PermissionError as exc:
+        raise HTTPException(403, detail="dsh_manifest_denied") from exc
+
+
 class DshToolCall(BaseModel):
     sessionId: str = Field(min_length=1, max_length=128)
     runId: str = Field(min_length=1, max_length=64)
@@ -383,17 +458,9 @@ async def dsh_tool(payload: DshToolCall, request: Request) -> dict:
     """仅接受本机执行器持本轮凭据发起的工具调用。"""
     from zhenxun.services.ai.run.dsh_tools import invoke_bridge
 
-    header = request.headers.get("Authorization", "")
-    if (
-        not request.client
-        or request.client.host not in {"127.0.0.1", "::1"}
-        or not header.startswith("Bearer ")
-        or not header.isascii()
-        or len(header) > 100
-    ):
-        raise HTTPException(403, detail="dsh_tool_denied")
+    token = local_dsh_token(request)
     try:
-        return await invoke_bridge(header[7:], payload)
+        return await invoke_bridge(token, payload)
     except asyncio.CancelledError as exc:
         raise HTTPException(409, detail="dsh_tool_cancelled") from exc
     except PermissionError as exc:

@@ -7,8 +7,8 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
-from tortoise.expressions import Q
-from tortoise.functions import Count, Max, Sum
+from tortoise import connections
+from tortoise.functions import Count, Sum
 
 from zhenxun.services.log import logger
 
@@ -57,9 +57,9 @@ async def scene_settings(scene_id: str) -> Result:
     _require_scene(scene_id)
     owner = None
     if scene_id.split(":", 2)[-1].startswith("personal:"):
-        from .console import personal_targets
+        from .console import verified_personal_targets
 
-        owner = personal_targets().get(scene_id.rsplit(":", 1)[1])
+        owner = (await verified_personal_targets()).get(scene_id.rsplit(":", 1)[1])
     state = await Conversations.resolve(scene_id, inspect_policy=True, owner=owner)
     state["models"] = {
         task: Conversations.models(task) for task in ("chat", "tts", "stt")
@@ -167,6 +167,58 @@ def _require_session(session_id: str) -> str:
     return session_id
 
 
+async def _session_page(term: str, page: int, size: int):
+    """合并本地会话与历史消息，在同一快照中计数和分页。"""
+    from zhenxun.services.db_context.utils import db_dialect
+
+    connection = connections.get("default")
+    dialect = db_dialect(connection)
+    args = []
+
+    def bind(value):
+        args.append(value)
+        if dialect == "postgres":
+            return f"${len(args)}"
+        return "%s" if dialect == "mysql" else "?"
+
+    def escaped(value):
+        return value.replace("!", "!!").replace("_", "!_").replace("%", "!%")
+
+    meta_filter = f"scene_id NOT LIKE {bind(escaped('webui_entry:') + '%')} ESCAPE '!'"
+    pattern = "%" + escaped(term) + "%"
+    if term:
+        meta_filter += (
+            f" AND (session_id LIKE {bind(pattern)} ESCAPE '!'"
+            f" OR name LIKE {bind(pattern)} ESCAPE '!')"
+        )
+    msg_filter = f"session_id LIKE {bind(escaped(SESSION_PREFIX) + '%')} ESCAPE '!'"
+    if term:
+        msg_filter += (
+            f" AND (session_id LIKE {bind(pattern)} ESCAPE '!'"
+            " OR session_id IN (SELECT session_id FROM meta))"
+        )
+    sql = f"""
+        WITH meta AS (
+            SELECT session_id, created_at FROM ai_chat_conversation WHERE {meta_filter}
+        ), histories AS (
+            SELECT session_id, COUNT(*) AS messages, MAX(created_at) AS last_at
+            FROM ai_chat_message WHERE {msg_filter} GROUP BY session_id
+        ), candidates AS (
+            SELECT session_id, messages, last_at, last_at AS sort_at FROM histories
+            UNION ALL
+            SELECT m.session_id, 0, NULL, m.created_at FROM meta m
+            WHERE NOT EXISTS (SELECT 1 FROM histories h WHERE h.session_id=m.session_id)
+        ), slice_rows AS (
+            SELECT * FROM candidates ORDER BY sort_at DESC, session_id
+            LIMIT {bind(size)} OFFSET {bind((page - 1) * size)}
+        )
+        SELECT s.session_id, s.messages, s.last_at, t.total FROM
+            (SELECT COUNT(*) AS total FROM candidates) t LEFT JOIN slice_rows s ON 1=1
+        ORDER BY s.sort_at DESC, s.session_id
+    """
+    return await connection.execute_query_dict(sql, args)
+
+
 @router.get("/chat/sessions", dependencies=[authentication()], response_model=Result)
 async def list_sessions(
     keyword: str = Query(default="", max_length=64),
@@ -178,34 +230,23 @@ async def list_sessions(
     from zhenxun.models.ai_chat_message import AIChatMessage
     from zhenxun.models.ai_chat_scene import AIChatScene
 
-    metadata = AIChatConversation.exclude(scene_id__startswith="webui_entry:")
-    term = keyword.strip()
-    if term:
-        metadata = metadata.filter(
-            Q(session_id__contains=term) | Q(name__contains=term)
-        )
-    conversations = await metadata
-    query = AIChatMessage.filter(session_id__startswith=SESSION_PREFIX)
-    if term:
-        query = query.filter(
-            Q(session_id__contains=term)
-            | Q(session_id__in=[item.session_id for item in conversations])
-        )
-    rows = (
-        await query.annotate(messages=Count("id"), last_at=Max("created_at"))
-        .group_by("session_id")
-        .order_by("-last_at")
-        .values("session_id", "messages", "last_at")
+    rows = await _session_page(keyword.strip(), page, page_size)
+    items = {}
+    timestamp = AIChatMessage._meta.fields_map["created_at"]
+    for row in rows:
+        sid = row["session_id"]
+        if sid is not None:
+            items[sid] = {
+                "session_id": sid,
+                **_parse_session(sid),
+                "messages": row["messages"],
+                "last_at": timestamp.to_python_value(row["last_at"]).isoformat()
+                if row["last_at"]
+                else None,
+            }
+    conversations = await AIChatConversation.filter(session_id__in=list(items)).exclude(
+        scene_id__startswith="webui_entry:"
     )
-    items = {
-        row["session_id"]: {
-            "session_id": row["session_id"],
-            **_parse_session(row["session_id"]),
-            "messages": row["messages"],
-            "last_at": row["last_at"].isoformat() if row["last_at"] else None,
-        }
-        for row in rows
-    }
     scenes = {
         row.scene_id: row
         for row in await AIChatScene.filter(
@@ -213,15 +254,7 @@ async def list_sessions(
         )
     }
     for item in conversations:
-        row = items.setdefault(
-            item.session_id,
-            {
-                "session_id": item.session_id,
-                **_parse_session(item.session_id),
-                "messages": 0,
-                "last_at": None,
-            },
-        )
+        row = items[item.session_id]
         scene = scenes.get(item.scene_id)
         row.update(
             name=item.name,
@@ -250,15 +283,7 @@ async def list_sessions(
                 active=True,
                 archived=False,
             )
-    ordered = sorted(
-        items.values(),
-        key=lambda row: row.get("last_at") or row.get("created_at") or "",
-        reverse=True,
-    )
-    start = (page - 1) * page_size
-    return Result.ok(
-        {"total": len(ordered), "items": ordered[start : start + page_size]}
-    )
+    return Result.ok({"total": rows[0]["total"], "items": list(items.values())})
 
 
 class SessionAction(BaseModel):
@@ -429,14 +454,19 @@ async def reset_session(
 async def chat_usage(limit: int = Query(default=20, ge=1, le=100)) -> Result:
     from zhenxun.models.ai_token_usage import AITokenUsage
 
-    today = AITokenUsage.filter(day=date.today())
+    day = date.today()
+    today = AITokenUsage.filter(day=day)
     rows = await today.order_by("-tokens").limit(limit).values("user_id", "tokens")
-    total = (await today.annotate(total=Sum("tokens")).values("total"))[0]["total"]
+    summary = (
+        await today.annotate(total=Sum("tokens"), users=Count("id")).values(
+            "total", "users"
+        )
+    )[0]
     return Result.ok(
         {
-            "day": date.today().isoformat(),
-            "total": int(total or 0),
-            "users": await today.count(),
+            "day": day.isoformat(),
+            "total": int(summary["total"] or 0),
+            "users": summary["users"],
             "top": rows,
         }
     )

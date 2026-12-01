@@ -1,5 +1,7 @@
 """AI 聊天的表情包工具：收藏、搜索、修改、合并、删除、发送"""
 
+from typing import Literal
+
 from nonebot_plugin_alconna import Segment
 from pydantic import BaseModel, Field
 
@@ -150,23 +152,23 @@ class StickerToolkit(BaseToolkit):
         if isinstance(picked, str):
             return ToolResult(output=picked).as_error()
         by_index = {note.index: note for note in notes}
-        lines, collected, limited = [], 0, ""
+        lines, succeeded = [], False
         for index, segment in picked:
-            line, ok, limited = await self._collect_one(
+            line, status = await self._collect_one(
                 scene, segment, by_index[index], owner, len(picked) > 1
             )
-            if limited:
-                lines.append(limited)
+            if status == "limited":
+                lines.append(line)
                 break
             lines.append(f"第 {index} 张：{line}" if len(picked) > 1 else line)
-            collected += ok
+            succeeded |= status in {"created", "existing"}
         result = ToolResult(output="\n".join(lines))
-        return result if collected or not limited else result.as_error(False)
+        return result if succeeded else result.as_error(False)
 
     @staticmethod
     async def _collect_one(
         scene: Scene, segment: Segment, note: StickerNote, owner: str | None, many: bool
-    ) -> tuple[str, bool, str]:
+    ) -> tuple[str, Literal["created", "existing", "failed", "limited"]]:
         """收藏一张图片
 
         参数:
@@ -177,11 +179,11 @@ class StickerToolkit(BaseToolkit):
             many: 是否一次收藏多张
 
         返回:
-            tuple[str, bool, str]: 结果说明、是否新收藏、达到收藏上限时的原因
+            结果说明与单张图片的收藏状态
         """
         raw, url, summary = image_source(segment)
         if raw is None and not url:
-            return "读取不到这张图片。", False, ""
+            return "读取不到这张图片。", "failed"
         key = ("collect", scene.key[1])
         if reason := SendQuota.take(
             key,
@@ -190,7 +192,7 @@ class StickerToolkit(BaseToolkit):
             int(Config.get_config(MODULE, "STICKER_PER_HOUR") or 0),
             unit="张",
         ):
-            return "", False, f"剩下的图片没有收藏：{reason}" if many else reason
+            return (f"剩下的图片没有收藏：{reason}" if many else reason), "limited"
         try:
             if raw is None:
                 raw = await fetch_image(scene.bot, segment, STICKER_MAX_BYTES)
@@ -206,18 +208,18 @@ class StickerToolkit(BaseToolkit):
             SendQuota.refund(key, 1)
             logger.debug(f"下载表情失败: {e}", MODULE)
             reason = "图片超过 2MB。" if e.too_large else "图片下载失败。"
-            return reason, False, ""
+            return reason, "failed"
         except ValueError as e:
             SendQuota.refund(key, 1)
-            return str(e), False, ""
+            return str(e), "failed"
         except BaseException:
             SendQuota.refund(key, 1)
             raise
         if not created:
             SendQuota.refund(key, 1)
-            return f"已经收藏过了：{Stickers.describe(sticker)}", False, ""
+            return f"已经收藏过了：{Stickers.describe(sticker)}", "existing"
         await Stickers.push_qq(scene.bot, raw, sticker.remark)
-        return f"已收藏：{Stickers.describe(sticker)}", True, ""
+        return f"已收藏：{Stickers.describe(sticker)}", "created"
 
     @tool(
         name="find_stickers",

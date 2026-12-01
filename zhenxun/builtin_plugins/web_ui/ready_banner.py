@@ -69,7 +69,8 @@ class UvicornReadyBanner:
                     await result
                 return
         finally:
-            self._task = None
+            if self._task is asyncio.current_task():
+                self._task = None
 
     def reset(self) -> None:
         task = self._task

@@ -39,11 +39,14 @@ def _wall_time(value: float | None) -> float | None:
     return None if value is None else time.time() - (time.monotonic() - value)
 
 
-def _state_item(bot_id: str, group_id: str, st: Any, cooldown: int) -> dict[str, Any]:
+def _state_item(
+    scope: str, bot_id: str, group_id: str, st: Any, cooldown: int
+) -> dict[str, Any]:
     from zhenxun.builtin_plugins.ai_chat._proactive import Proactive
 
-    last = Proactive._last_sent.get(group_id)
-    left = cooldown - (time.monotonic() - last) if last is not None else 0
+    last = Proactive.last_sent((scope, group_id))
+    recent = max((t for t in (last, st.last_failure) if t is not None), default=None)
+    left = cooldown - (time.monotonic() - recent) if recent is not None else 0
     return {
         "bot_id": bot_id,
         "group_id": group_id,
@@ -68,7 +71,7 @@ async def proactive_state(
     _, judges = await Steal.today("")
     states = []
     summaries = {}
-    for (bot_id, group_id), st in list(Proactive._states.items()):
+    for (scope, bot_id, group_id), st in list(Proactive._states.items()):
         if selected is not None and group_id not in selected:
             continue
         if group_id not in summaries:
@@ -78,7 +81,7 @@ async def proactive_state(
             count = await Proactive.count_today(group_id)
             summaries[group_id] = cfg, group_used, stolen, count
         cfg, group_used, stolen, count = summaries[group_id]
-        item = _state_item(bot_id, group_id, st, cfg.cooldown if cfg else 0)
+        item = _state_item(scope, bot_id, group_id, st, cfg.cooldown if cfg else 0)
         states.append(
             {
                 **item,
@@ -114,23 +117,6 @@ def _task_error(error: ValueError) -> HTTPException:
     return HTTPException(422, detail={"code": "invalid_task", "message": str(error)})
 
 
-async def _last_runs() -> dict[str, Any]:
-    from zhenxun.builtin_plugins.ai_chat._tasks import AITasks
-    from zhenxun.models.ai_agent_run import AIAgentRun
-
-    ids = {str(job.id) for job in await AITasks.all()}
-    runs: dict[str, Any] = {}
-    for run in await AIAgentRun.filter(source="task").order_by("-id").limit(500):
-        key = str((run.details or {}).get("schedule_id", ""))
-        if key in ids and key not in runs:
-            runs[key] = {
-                "status": run.status,
-                "output": run.output or run.error,
-                "at": run.created_at.isoformat(),
-            }
-    return runs
-
-
 @router.get("/chat/tasks", dependencies=[authentication()], response_model=Result)
 async def list_tasks() -> Result:
     from zhenxun.builtin_plugins.ai_chat._tasks import AITasks
@@ -146,18 +132,29 @@ async def list_tasks() -> Result:
         if not context.run.parent_run_id
     }
 
-    runs = await _last_runs()
+    from zhenxun.utils.time_utils import TimeUtils
+
+    jobs = await AITasks.all()
     return Result.ok(
         {
             "tasks": [
                 {
                     **AITasks.item(job),
-                    "last_run": runs.get(str(job.id)),
+                    "last_run": {
+                        "status": job.last_run_status,
+                        "at": job.last_run_at.isoformat(),
+                        "output": (job.execution_options or {}).get(
+                            "last_result_reason", ""
+                        ),
+                    }
+                    if job.last_run_at and job.last_run_status not in (None, "RUNNING")
+                    else None,
                     "active_run": active.get(str(job.id)),
                 }
-                for job in await AITasks.all()
+                for job in jobs
             ],
             "bots": list(nonebot.get_bots()),
+            "timezone": str(TimeUtils.zone()),
         }
     )
 

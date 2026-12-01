@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from datetime import datetime
 from html import escape
 import json
@@ -188,13 +189,32 @@ async def favicon():
     )
 
 
-async def init_public(app: FastAPI) -> bool:
+def include_router_once(app: FastAPI, part: APIRouter) -> None:
+    """同一应用只安装一次指定路由；安装失败时撤销本次同步追加。"""
+    installed = getattr(app.state, "zhenxun_routers", None)
+    if installed is None:
+        installed = app.state.zhenxun_routers = set()
+    if id(part) in installed:
+        return
+    routes = app.router.routes
+    count = len(routes)
+    try:
+        app.include_router(part)
+    except BaseException:
+        del routes[count:]
+        raise
+    installed.add(id(part))
+
+
+async def init_public(app: FastAPI, active: Callable[[], bool]) -> bool:
     try:
         webui_resources.app = app
         await webui_resources.start(ZhenxunRepoManager.config.WEBUI_PATH)
-        app.include_router(router)
+        if not active():
+            return False
+        include_router_once(app, router)
         update_service.start_webui_update(webui_resources.published)
         return True
     except Exception as e:
         logger.error("初始化 WebUI资源 失败", "WebUI", e=e)
-        return False
+        raise

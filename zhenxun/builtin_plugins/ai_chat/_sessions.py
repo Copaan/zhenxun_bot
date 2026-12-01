@@ -83,6 +83,37 @@ class Conversations:
                     raise ConversationConflict("入口设置已变化，请重新读取。")
         return scene if scene in owners else None
 
+    @classmethod
+    async def inherit_group_stop(cls, scene: str, legacy: str, group: str) -> None:
+        """仅承接同一 Bot 旧场景的停用策略，保留新场景的显式选择。"""
+        from zhenxun.models.ai_chat_group import AIChatGroup
+
+        old = await AIChatScene.get_or_none(scene_id=legacy)
+        if not old:
+            return
+        stopped = (old.settings or {}).get("disabled")
+        if stopped is None:
+            previous = await AIChatGroup.get_setting(legacy.split(":", 2)[2])
+            stopped = previous and previous.disabled
+        if stopped is not True:
+            return
+        setting = await AIChatGroup.get_setting(group)
+        if setting and setting.disabled is not None:
+            return
+        async with cls.locked(scene):
+            row, _ = await cls._current(scene, create=True, activate=False)
+            values = dict(row.settings or {})
+            if values.get("disabled") is not None or values.get(
+                "_inherited_group_stop"
+            ):
+                return
+            values.update(disabled=True, _inherited_group_stop=True)
+            values["_execution_revision"] = values.get("_execution_revision", 0) + 1
+            if not await AIChatScene.filter(id=row.id, revision=row.revision).update(
+                revision=row.revision + 1, settings=values
+            ):
+                raise ConversationConflict("群设置已变化，请重新读取。")
+
     @staticmethod
     async def disabled(scene: str, setting=None) -> bool:
         """场景是否停用 AI，不加锁；场景未覆盖时继承群设置

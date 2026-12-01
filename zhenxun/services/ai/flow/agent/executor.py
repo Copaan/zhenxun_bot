@@ -250,7 +250,6 @@ class AgentExecutor:
     async def _fit_request(messages, tools, state, resources):
         """裁剪单次请求视图，保留当前问题及工具配对，不改写持久历史。"""
         from zhenxun.services.ai.context.memory.compression import (
-            MessageDropper,
             ToolPrunerReducer,
         )
         from zhenxun.services.ai.llm.protocols import split_tools
@@ -293,7 +292,7 @@ class AgentExecutor:
         def count(values):
             return token_counter.count_context(values, model, overhead)
 
-        if count(messages) <= limit:
+        if not state._omitted_history and count(messages) <= limit:
             return list(messages)
         head_size = sum(bool(text.strip()) for text in state.static_system_prompt)
         old_size = next(
@@ -303,13 +302,31 @@ class AgentExecutor:
         head = list(messages[:head_size])
         old = list(messages[head_size : head_size + old_size])
         current = list(messages[head_size + old_size :])
-        sentinel = LLMMessage.user("")
-        fixed = count([*head, *current])
-        old, _, _ = await MessageDropper(limit).reduce(
-            [*old, sentinel], count(messages), model, fixed
-        )
-        old = [m for m in old if m is not sentinel]
-        fitted = [*head, *old, *current]
+        omitted = state._omitted_history
+        fitted = [
+            *head,
+            *(msg for i, msg in enumerate(old) if i not in omitted),
+            *current,
+        ]
+        total = count(fitted)
+        if total <= limit:
+            return fitted
+        target = int(limit * 0.85)
+        starts = [i for i, msg in enumerate(old) if msg.role == "user"]
+        for start, end in zip(starts, [*starts[1:], len(old)]):
+            if total <= target:
+                break
+            if start in omitted or any(
+                (m.metadata or {}).get("pinned") for m in old[start:end]
+            ):
+                continue
+            omitted.update(range(start, end))
+            total -= token_counter.count_context(old[start:end], model)
+        fitted = [
+            *head,
+            *(msg for i, msg in enumerate(old) if i not in omitted),
+            *current,
+        ]
         if count(fitted) > limit:
             pruner = ToolPrunerReducer(keep_recent_turns=2, trigger_tokens=0)
             current, _, _ = await pruner.reduce(
