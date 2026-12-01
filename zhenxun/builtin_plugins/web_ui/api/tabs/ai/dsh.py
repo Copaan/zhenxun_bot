@@ -326,7 +326,7 @@ class DshHostAction(BaseModel):
     "/dsh/host/{action}", dependencies=[authentication()], response_model=Result
 )
 async def sdk_host_action(
-    action: Literal["start", "stop"], payload: DshHostAction
+    action: Literal["start", "stop", "stop-legacy"], payload: DshHostAction
 ) -> Result:
     """显式管理独立 SDK 宿主；不影响桌面进程或其他 DSH home。"""
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
@@ -340,6 +340,12 @@ async def sdk_host_action(
     if settings.transport != "sdk":
         raise HTTPException(409, detail={"message": "当前未选择 SDK 模式。"})
     try:
+        if action == "stop-legacy":
+            await SdkClient.stop_legacy(settings, payload.expected_boot)
+            return Result.ok(
+                {"stopped": True},
+                info="旧宿主已停止，下次使用 SDK 时自动启动；不会重放旧任务。",
+            )
         client = (
             await SdkClient.ensure(settings, payload.mode)
             if action == "start"

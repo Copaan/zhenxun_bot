@@ -240,6 +240,68 @@ class SdkClient:
         task.add_done_callback(finished)
         return await asyncio.shield(task)
 
+    def legacy_process(self, status):
+        """核验旧协议宿主的启动身份及项目专属默认目录。"""
+        project = sdk_project()
+        try:
+            process = psutil.Process(self.identity[1])
+            home = project / "data/ai/dsh/sdk-host"
+            script = project / "zhenxun/services/ai/run/dsh_sdk_host.py"
+            if (
+                not self.project_owned
+                and status.get("connection_revision") == 10
+                and (status.get("boot"), status.get("pid"), process.create_time())
+                == self.identity
+                and self.home == home == home.resolve()
+                and Path(process.cwd()).resolve() == home
+                and script == Path(__file__).resolve().with_name("dsh_sdk_host.py")
+                and process.cmdline()[1:] == [str(script), "--home", str(home)]
+                and Path(process.exe()).resolve() == Path(sys.executable).resolve()
+                and process.username() == psutil.Process().username()
+            ):
+                return process
+        except (OSError, psutil.Error):
+            pass
+        return None
+
+    @classmethod
+    async def stop_legacy(cls, settings, boot):
+        """按管理端确认的代际停止旧宿主及其直接 SDK 执行端。"""
+        async with cls._starting:
+            client = await cls.open(settings)
+            if not boot or boot != client.identity[0]:
+                raise DshUnavailable("宿主已变化，请刷新后重新确认。")
+            host = client.legacy_process(await client.call("status"))
+            if host is None:
+                raise DshUnavailable("无法确认旧宿主归属，未执行强停。")
+
+            def stop():
+                workers = host.children()
+                for worker in workers:
+                    cwd = Path(worker.cwd()).resolve()
+                    if cwd not in {client.home / "chat", client.home / "agent"} or (
+                        worker.cmdline()[-4:]
+                        != [
+                            "--profile",
+                            "sdk",
+                            "--patch",
+                            str(cwd / "zhenxun-control/profile.patch.yml"),
+                        ]
+                    ):
+                        raise DshUnavailable("存在身份未确认的子进程，未执行强停。")
+                host.terminate()
+                host.wait(timeout=5)
+                for worker in workers:
+                    with contextlib.suppress(psutil.NoSuchProcess):
+                        worker.terminate()
+                if psutil.wait_procs(workers, timeout=5)[1]:
+                    raise DshUnavailable("旧执行端退出待核验，请检查后台任务。")
+
+            try:
+                await asyncio.to_thread(stop)
+            except psutil.Error as exc:
+                raise DshUnavailable("旧宿主退出待核验，请刷新后检查。") from exc
+
     @classmethod
     async def _spawn_host(cls, settings, mode, epoch):
         from .dsh_sdk_host import atomic
@@ -343,6 +405,10 @@ class SdkClient:
             status = await client.call("status")
             if cls.needs_restart(status):
                 if not client.project_owned:
+                    if client.legacy_process(status) is not None:
+                        raise DshUnavailable(
+                            "请在 DSH 设置的宿主操作中确认停止旧宿主一次。"
+                        )
                     raise DshUnavailable(
                         "宿主不属于当前项目或缺少归属登记，不能自动替换。"
                     )
@@ -507,6 +573,7 @@ class SdkClient:
                 "restart_required" if restart_required else "per_turn"
             )
             automatic = client.project_owned and cls.supports_drain(data)
+            legacy = restart_required and client.legacy_process(data) is not None
             result.update(
                 handoff_phase="waiting"
                 if data.get("draining")
@@ -518,6 +585,7 @@ class SdkClient:
                 connected=True,
                 host_boot=data["boot"],
                 project_owned=client.project_owned,
+                legacy_stop_available=legacy,
                 native_ready=workers.get("agent", {}).get("ready", False),
                 standard_ready=workers.get("agent", {}).get("ready", False),
                 presets={"chat": workers.get("chat", {}).get("ready", False)},
@@ -539,7 +607,9 @@ class SdkClient:
                     (
                         "下次运行将在空闲时自动更新 SDK 宿主。"
                         if automatic
-                        else "旧 SDK 需在任务结束后手动退出一次。"
+                        else "本项目旧宿主：请在宿主操作中确认停止，下次使用自动启动。"
+                        if legacy
+                        else "无法自动交接，请在宿主所属实例确认任务并停止。"
                     )
                     if restart_required
                     else ""
