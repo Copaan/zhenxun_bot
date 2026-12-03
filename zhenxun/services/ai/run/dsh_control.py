@@ -9,6 +9,7 @@ from zhenxun.services.ai.run.dsh_desktop import (
     DesktopClient,
     DesktopSessionMissing,
     DshUnavailable,
+    desktop_version_issue,
 )
 
 from . import dsh_claims, shared_agent
@@ -114,8 +115,6 @@ class DshControl:
     async def inspect(cls, settings, item, mode, *, clients=None):
         from zhenxun.services.ai.core.exceptions import RunInterrupted
 
-        from .dsh import DESKTOP_VERSION
-
         client = None
         try:
             key = mode if settings.transport == "sdk" else "desktop"
@@ -131,11 +130,11 @@ class DshControl:
                 mode == "agent"
                 and settings.transport == "desktop"
                 and client
-                and client.version != DESKTOP_VERSION
+                and (issue := desktop_version_issue(client.version))
             ):
                 return (
                     "unverified",
-                    "桌面版本不在已核验范围，不接管会话",
+                    issue,
                     ["stop"] if item and item.get("inflight") else [],
                 )
             return await cls.actions(settings, item, client)

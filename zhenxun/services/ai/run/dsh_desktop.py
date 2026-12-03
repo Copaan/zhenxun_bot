@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 from pathlib import Path
+import re
 import struct
 import time
 from typing import Any
@@ -27,6 +28,43 @@ class DshUnavailable(LLMException):
 
 class DesktopSessionMissing(DshUnavailable):
     """桌面已明确拒绝读取不存在的会话。"""
+
+
+MIN_CONTROLLER_VERSION = "0.2.2-rc.3"
+_NUMBER = r"(0|[1-9][0-9]*)"
+_LABELS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_PACKAGE_VERSION = re.compile(
+    rf"v?{_NUMBER}\.{_NUMBER}\.{_NUMBER}(?:-({_LABELS}))?(?:\+{_LABELS})?"
+)
+
+
+def _controller_version_key(version: str | None):
+    """按 npm SemVer 比较正式版和预发布标识，不计构建元数据。"""
+    match = _PACKAGE_VERSION.fullmatch(version) if isinstance(version, str) else None
+    if not match:
+        raise ValueError
+    major, minor, patch, preview = match.groups()
+    parts = preview.split(".") if preview else []
+    if any(p.isdigit() and len(p) > 1 and p.startswith("0") for p in parts):
+        raise ValueError
+    labels = tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+    return int(major), int(minor), int(patch), not parts, labels
+
+
+_MIN_CONTROLLER_KEY = _controller_version_key(MIN_CONTROLLER_VERSION)
+
+
+def desktop_version_issue(version: str | None) -> str | None:
+    """检查桌面会话控制器的最低版本；具体能力仍以本次握手为准。"""
+    try:
+        if _controller_version_key(version) >= _MIN_CONTROLLER_KEY:
+            return None
+    except ValueError:
+        return "无法识别桌面会话控制器版本，请确认 DSH 桌面安装完整。"
+    return (
+        f"桌面会话控制器版本过低（{version}），"
+        f"请更新至 {MIN_CONTROLLER_VERSION} 或以上。"
+    )
 
 
 def loopback_url(value: str) -> str:
@@ -83,7 +121,7 @@ def _b64(value: bytes) -> str:
 
 
 def desktop_version(identity: tuple[int, float]) -> str | None:
-    """从已确认的桌面进程安装包读取协议版本，不读取账号数据。"""
+    """从已确认的桌面进程安装包读取会话控制器的包版本。"""
     try:
         process = psutil.Process(identity[0])
         if process.create_time() != identity[1]:
@@ -104,8 +142,10 @@ def desktop_version(identity: tuple[int, float]) -> str | None:
             ):
                 node = node["files"][key]
             stream.seek(8 + header[1] + int(node["offset"]))
-            return json.loads(stream.read(node["size"])).get("version")
-    except (OSError, psutil.Error, ValueError, KeyError, TypeError):
+            package = json.loads(stream.read(node["size"]))
+            version = package.get("version") if isinstance(package, dict) else None
+            return version if isinstance(version, str) else None
+    except (OSError, psutil.Error, ValueError, KeyError, TypeError, struct.error):
         return None
 
 

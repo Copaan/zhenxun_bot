@@ -18,7 +18,7 @@ from zhenxun.services.log import logger
 
 from ._agent import record_run, start_run
 from ._data_source import MODULE
-from ._reply import DeliveryResult, delivery_target, parse_silent
+from ._reply import DeliveryResult, delivery_target, is_silent_marker, parse_silent
 
 FAILED_NOTICE = "本轮没有可交付的回复，请查看运行详情。"
 """无具体失败原因时在管理端投递报告中显示的摘要。"""
@@ -163,17 +163,20 @@ class ChatTurn:
         self.reply_kind = "failure"
         if run.outcome in {None, "completed"} and result.outcome == "completed":
             run.outcome = result.outcome = "failed"
-            result.reason = issue or "empty_reply"
+            result.reason = issue or (
+                "silent_marker" if is_silent_marker(text) else "empty_reply"
+            )
             if "dsh" in run.operations:
                 run.operations["dsh"]["reply_issue"] = result.reason
             run.user_notice = (
                 run.user_notice
                 or (text if issue == "output_blocked" else None)
-                or (
-                    "这次模型只返回了文本形式的工具调用，没有可发送的回答。"
-                    if issue == "tool_markup_only"
-                    else "这次模型没有返回可发送的正文。"
-                )
+                or {
+                    "silent_marker": "模型选择沉默，没有生成回复正文。",
+                    "tool_markup_only": (
+                        "这次模型只返回了文本形式的工具调用，没有可发送的回答。"
+                    ),
+                }.get(result.reason, "这次模型没有返回可发送的正文。")
             )
         return None
 
@@ -194,6 +197,12 @@ class ChatTurn:
         record = operations.get("deliveries", {}).get(self.target)
         records = [record] if record else []
         entries = [entry for record in records for entry in record["entries"]]
+        if self.source in {"qq", "interject", "task"}:
+            report["attempted"] = bool(
+                self.delivery.attempted
+                or entries
+                or (record and record.get("attempted"))
+            )
         report["text"] = "\n".join(
             [entry["text"] for entry in entries] if entries else self.delivery.parts
         )

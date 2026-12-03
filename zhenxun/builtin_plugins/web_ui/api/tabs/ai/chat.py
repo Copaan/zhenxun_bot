@@ -289,6 +289,32 @@ class AgentSettingsPayload(BaseModel):
 
 
 def _run_item(run: Any) -> dict[str, Any]:
+    details = run.details if isinstance(run.details, dict) else {}
+    delivery = details.get("delivery")
+    if (
+        isinstance(delivery, dict)
+        and delivery.get("reply_issue") == "empty_reply"
+        and run.output
+    ):
+        from zhenxun.builtin_plugins.ai_chat._reply import is_silent_marker
+
+        if is_silent_marker(run.output):
+            delivery = {**delivery, "reply_issue": "silent_marker"}
+            if (
+                "attempted" not in delivery
+                and run.source == "qq"
+                and run.tools == 0
+                and delivery.get("reply_kind") == "failure"
+                and delivery.get("status") == "failed"
+                and delivery.get("receipts") == []
+                and delivery.get("uncertain") is False
+                and delivery.get("operation_uncertain") is False
+                and not any(
+                    delivery.get(key) for key in ("text", "error", "attachment")
+                )
+            ):
+                delivery["attempted"] = False
+            details = {**details, "delivery": delivery}
     return {
         "run_id": run.run_id,
         "source": run.source,
@@ -304,7 +330,7 @@ def _run_item(run: Any) -> dict[str, Any]:
         "status": run.status,
         "error": run.error,
         "duration": run.duration,
-        "details": run.details or {},
+        "details": details,
         "created_at": run.created_at.isoformat(),
     }
 

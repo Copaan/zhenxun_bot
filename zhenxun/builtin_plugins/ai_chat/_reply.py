@@ -576,6 +576,7 @@ async def _deliver(
                     )
                     record["deduplicated"] += count
             start = len(result.parts)
+            attempts = result.attempted
             try:
                 return await _deliver_unlocked(
                     text,
@@ -592,6 +593,8 @@ async def _deliver(
                 )
             finally:
                 if record is not None:
+                    if result.attempted > attempts:
+                        record["attempted"] = True
                     record["entries"].extend(
                         {
                             "text": part,
@@ -912,6 +915,12 @@ def _strip_dsml(text: str) -> str:
         if parts:
             blocks.append("".join(parts))
     return "\n".join(blocks).strip()
+
+
+def is_silent_marker(text: str) -> bool:
+    """判断模型输出是否只有静默标记，不匹配正文或代码中的示例。"""
+    text = text.strip()
+    return text.upper() == "SILENT" or _SILENT.fullmatch(text) is not None
 
 
 def parse_silent(text: str) -> str | None:

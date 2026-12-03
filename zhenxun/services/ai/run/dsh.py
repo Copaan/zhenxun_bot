@@ -29,7 +29,11 @@ from zhenxun.services.ai.core.messages import (
     VideoPart,
 )
 from zhenxun.services.ai.run import dsh_claims, shared_agent
-from zhenxun.services.ai.run.dsh_desktop import DesktopClient, DshUnavailable
+from zhenxun.services.ai.run.dsh_desktop import (
+    DesktopClient,
+    DshUnavailable,
+    desktop_version_issue,
+)
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 from zhenxun.services.log import logger
 from zhenxun.utils.atomic_json import (
@@ -44,7 +48,6 @@ DSH_PATH = DATA_PATH / "ai" / "dsh"
 BOOT_ID = uuid.uuid4().hex
 INTEGRATION = Path(__file__).with_name("dsh_guard.mjs")
 PRESETS = {"chat": "zhenxun-chat", "agent": "zhenxun-agent"}
-DESKTOP_VERSION = "0.2.2-rc.3"
 TOOLS = {"chat": [], "agent": ["zx_list", "zx_read", "zx_write", "ask_user_question"]}
 Approver = Callable[[str, str], Awaitable[bool]]
 Asker = Callable[[str], Awaitable[str]]
@@ -1015,16 +1018,12 @@ class DshRuntime:
         client = None
         try:
             client = await DesktopClient.open(settings.desktop_url, settings.home)
-            if client.version != DESKTOP_VERSION:
-                result.update(
-                    connected=True,
-                    version=client.version,
-                    reason="当前桌面版本不在已核验协议范围内。",
-                )
-                return result
             result.update(
                 connected=True, endpoint=client.endpoint, version=client.version
             )
+            if issue := desktop_version_issue(client.version):
+                result["reason"] = issue
+                return result
             login = await cls.desktop_login(client)
             result.update(login_state=login, logged_in=login == "credential-stored")
             if not result["logged_in"]:
@@ -1224,8 +1223,8 @@ class DshRuntime:
         turn = _Turn(context, binding, client, approve, ask)
         cls._turns[context.run.run_id] = turn
         try:
-            if client.version != DESKTOP_VERSION:
-                raise DshUnavailable("当前桌面版本不在已核验协议范围内，已阻止执行。")
+            if issue := desktop_version_issue(client.version):
+                raise DshUnavailable(issue)
             if await cls.desktop_login(client) != "credential-stored":
                 raise DshUnavailable("桌面未登录，未提交问题。")
             guard_revision = hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
