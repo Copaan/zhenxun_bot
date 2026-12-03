@@ -19,7 +19,7 @@ from zhenxun.services.log import logger
 from zhenxun.utils.github_utils.const import get_aliyun_token
 
 from .config import LOG_COMMAND, RepoConfig
-from .exceptions import GitUnavailableError
+from .exceptions import GitUnavailableError, RepoUpdateError
 
 if TYPE_CHECKING:
     from zhenxun.services.network_proxy import ProxyPolicy
@@ -483,27 +483,20 @@ async def sparse_checkout_clone(
         return downloaded_paths
 
 
+def aliyun_git_url(repo_url: str, group_name: str | None = None) -> str:
+    """按云效组织和分组生成不含凭据的仓库地址。"""
+    config = RepoConfig.get_instance().aliyun_codeup
+    repo_name = repo_url.split("/tree/")[0].rsplit("/", 1)[-1].removesuffix(".git")
+    group = group_name or config.organization_name
+    return f"https://codeup.aliyun.com/{config.organization_id}/{group}/{repo_name}.git"
+
+
 def prepare_aliyun_url(repo_url: str, group_name: str | None = None) -> str:
-    """解析阿里云CodeUp的仓库URL
-
-    参数:
-        repo_url: 仓库URL
-        group_name: 分组名称，如果为None则使用默认组织名称
-
-    返回:
-        str: 解析后的仓库URL
-    """
-    config = RepoConfig.get_instance()
-
-    repo_name = repo_url.split("/tree/")[0].split("/")[-1].replace(".git", "")
-    # 使用指定的分组名或默认组织名称
-    group = group_name or config.aliyun_codeup.organization_name
-    # 构建仓库URL
-    # 阿里云CodeUp的仓库URL格式通常为：
-    # https://codeup.aliyun.com/{organization_id}/{group_name}/{repo_name}.git
-    url = f"https://codeup.aliyun.com/{config.aliyun_codeup.organization_id}/{group}/{repo_name}.git"
-
-    token = get_aliyun_token(config.aliyun_codeup.rdc_access_token_encrypted)
+    """生成仅用于本次 Git 传输认证的云效地址。"""
+    url = aliyun_git_url(repo_url, group_name)
+    token = get_aliyun_token(
+        RepoConfig.get_instance().aliyun_codeup.rdc_access_token_encrypted
+    )
     return url.replace("https://", f"https://oauth2:{quote(token, safe='')}@", 1)
 
 
@@ -539,6 +532,21 @@ async def get_aliyun_group_for_repo(repo_name: str) -> str | None:
     return None
 
 
+def git_worktree_environment() -> dict[str, str]:
+    """保留本机检出规则，不继承调用进程指定的其他工作区、索引或对象库。"""
+    overrides = {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_NAMESPACE",
+    }
+    return {k: v for k, v in os.environ.items() if k.upper() not in overrides}
+
+
 def git_download_environment(
     policy: "ProxyPolicy", url: str, authentication: dict[str, str] | None = None
 ) -> tuple[dict[str, str], str]:
@@ -567,12 +575,18 @@ def git_download_environment(
     # Neither user-wide Git settings nor inherited NO_PROXY may defeat a forced route.
     environment = {
         key: value
-        for key, value in os.environ.items()
+        for key, value in git_worktree_environment().items()
         if not (
             key.upper().endswith("_PROXY")
-            or key.upper().startswith("GIT_CONFIG")
+            or key.upper().startswith(("GIT_CONFIG", "GIT_TRACE"))
             or key.upper()
-            in {"GIT_SSL_NO_VERIFY", "GIT_PROXY_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS"}
+            in {
+                "GIT_SSL_NO_VERIFY",
+                "GIT_PROXY_COMMAND",
+                "GIT_ASKPASS",
+                "SSH_ASKPASS",
+                "GIT_CURL_VERBOSE",
+            }
         )
     }
     environment.update(
@@ -580,6 +594,7 @@ def git_download_environment(
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0",
+            "GCM_INTERACTIVE": "Never",
         }
     )
     config = []
@@ -617,3 +632,50 @@ def git_download_environment(
         else "direct"
     )
     return environment, route
+
+
+def update_git_transport(authenticated_url: str) -> tuple[str, dict[str, str]]:
+    """返回可持久化的更新地址，以及仅对子进程生效的网络和认证配置。"""
+    from zhenxun.services.network_proxy import proxy_runtime
+
+    url = canonicalize_git_url(authenticated_url)
+    env, _ = git_download_environment(
+        proxy_runtime.policy_snapshot(),
+        url,
+        git_auth_environment(authenticated_url, url),
+    )
+    return url, env
+
+
+async def ensure_git_origin(directory: Path, repo_url: str) -> None:
+    """核对现有工作区的拉取地址；只修正 origin，不初始化非 Git 安装。"""
+    if not os.path.lexists(directory / ".git"):
+        return
+    url, env = update_git_transport(canonicalize_git_url(repo_url))
+
+    async def git(*args: str) -> tuple[bool, str, str]:
+        return await run_git_command(
+            list(args), cwd=directory, env=env, isolated_env=True, timeout_seconds=10
+        )
+
+    error = "无法核对或修正本地 origin，已停止更新；请检查 Git 配置及写入权限"
+    ok, remotes, _ = await git("remote")
+    if not ok:
+        raise RepoUpdateError(error)
+    if "origin" not in remotes.splitlines():
+        ok, _, _ = await git("remote", "add", "origin", url)
+        changed = True
+    else:
+        ok, configured, _ = await git("config", "--get-all", "remote.origin.url")
+        changed = not ok or configured != url
+        if changed:
+            ok, _, _ = await git(
+                "config", "--local", "--replace-all", "remote.origin.url", url
+            )
+    if not ok:
+        raise RepoUpdateError(error)
+    ok, effective, _ = await git("remote", "get-url", "--all", "origin")
+    if not ok or effective != url:
+        raise RepoUpdateError(error)
+    if changed:
+        logger.info("已将本地 origin 拉取地址修正为配置的更新源", LOG_COMMAND)

@@ -26,7 +26,12 @@ from zhenxun.utils.github_utils import GithubUtils
 from zhenxun.utils.http_utils import AsyncHttpx
 from zhenxun.utils.repo_utils import AliyunRepoManager, GithubRepoManager
 from zhenxun.utils.repo_utils.models import RepoType, RepoUpdateResult
-from zhenxun.utils.repo_utils.utils import check_git, redact_git_output
+from zhenxun.utils.repo_utils.utils import (
+    aliyun_git_url,
+    check_git,
+    ensure_git_origin,
+    redact_git_output,
+)
 
 LOG_COMMAND = "ZhenxunRepoManager"
 _RESOURCE_UPDATE_LOCK = asyncio.Lock()
@@ -52,15 +57,6 @@ class ZhenxunRepoConfig:
         f"https://api.github.com/repos/{GITHUB_REPOS['bot']}/releases/latest"
     )
     ZHENXUN_BOT_BACKUP_PATH = Path() / "backup"
-    # 需要替换的文件夹
-    ZHENXUN_BOT_UPDATE_FOLDERS: ClassVar[list[str]] = [
-        "zhenxun/builtin_plugins",
-        "zhenxun/services",
-        "zhenxun/utils",
-        "zhenxun/models",
-        "zhenxun/configs",
-        "zhenxun/ui",
-    ]
     ZHENXUN_BOT_VERSION_FILE_STRING = "__version__"
     ZHENXUN_BOT_VERSION_FILE = Path() / ZHENXUN_BOT_VERSION_FILE_STRING
 
@@ -71,6 +67,7 @@ class ZhenxunRepoConfig:
         "requirements.txt",
         ".env.dev",
         ".env.example",
+        "resources.spec",
     ]
 
     # WEB UI 相关配置
@@ -189,6 +186,7 @@ class ZhenxunRepoManagerClass:
 
     def __backup_zhenxun(self):
         """备份真寻文件"""
+        self.config.ZHENXUN_BOT_BACKUP_PATH.mkdir(parents=True, exist_ok=True)
         for filename in os.listdir(self.config.ZHENXUN_BOT_CODE_PATH):
             file_path = self.config.ZHENXUN_BOT_CODE_PATH / filename
             if file_path.exists():
@@ -219,70 +217,50 @@ class ZhenxunRepoManagerClass:
             logger.error("检查更新真寻获取版本失败", LOG_COMMAND, e=e)
         return {}
 
-    async def zhenxun_download_zip(self, ver_type: Literal["main", "release"]) -> str:
-        """下载真寻最新版文件
+    async def zhenxun_download_zip(self, ver_type: Literal["main", "release"]) -> None:
+        """从配置的 GitHub 分支或发布标签下载本体 ZIP。"""
+        from zhenxun.services.update.update_service import (
+            _download_archive,
+            _latest_ref,
+        )
 
-        参数:
-            ver_type: 版本类型，main 为最新版，release 为最新release版
+        ref = await _latest_ref("bot", ver_type, "github")
+        await _download_archive("bot", ref, self.config.ZHENXUN_BOT_DOWNLOAD_FILE)
 
-        返回:
-            str: 版本号
-        """
-        repo_info = GithubUtils.parse_github_url(self.config.ZHENXUN_BOT_GITHUB_URL)
-        if ver_type == "main":
-            download_url = await repo_info.get_archive_download_urls()
-            new_version = await self.zhenxun_get_version_from_repo()
-        else:
-            release_data = await self.zhenxun_get_latest_releases_data()
-            logger.debug(f"获取真寻RELEASES最新版本信息: {release_data}", LOG_COMMAND)
-            if not release_data:
-                raise ZhenxunUpdateException("获取真寻RELEASES最新版本失败...")
-            new_version = release_data.get("name", "")
-            download_url = await repo_info.get_release_source_download_urls_tgz(
-                new_version
-            )
-        if not download_url:
-            raise ZhenxunUpdateException("获取真寻最新版文件下载链接失败...")
-        if self.config.ZHENXUN_BOT_DOWNLOAD_FILE.exists():
-            self.config.ZHENXUN_BOT_DOWNLOAD_FILE.unlink()
-        if await AsyncHttpx.download_file(
-            download_url, self.config.ZHENXUN_BOT_DOWNLOAD_FILE, stream=True
-        ):
-            logger.debug("下载真寻最新版文件完成...", LOG_COMMAND)
-        else:
-            raise ZhenxunUpdateException("下载真寻最新版文件失败...")
-        return new_version
+    async def zhenxun_unzip(self) -> str:
+        """校验并安装本体 ZIP，返回包内的实际版本。"""
+        from zhenxun.services.update.update_service import (
+            _read_version_file,
+            _replace_package,
+            _safe_extract,
+            _validate_staging,
+        )
 
-    async def zhenxun_unzip(self):
-        """解压真寻最新版文件"""
         if not self.config.ZHENXUN_BOT_DOWNLOAD_FILE.exists():
             raise FileNotFoundError("真寻最新版文件不存在")
         if self.config.ZHENXUN_BOT_UNZIP_PATH.exists():
             shutil.rmtree(self.config.ZHENXUN_BOT_UNZIP_PATH)
-        tf = None
         try:
-            tf = zipfile.ZipFile(self.config.ZHENXUN_BOT_DOWNLOAD_FILE)
-            tf.extractall(self.config.ZHENXUN_BOT_UNZIP_PATH)
+            unzip_dir = _safe_extract(
+                self.config.ZHENXUN_BOT_DOWNLOAD_FILE,
+                self.config.ZHENXUN_BOT_UNZIP_PATH,
+            )
+            _validate_staging("bot", unzip_dir)
+            version = _read_version_file(unzip_dir / "__version__")
             logger.debug("解压Zhenxun Bot文件压缩包完成!", LOG_COMMAND)
             self.__backup_zhenxun()
             for filename in self.config.BACKUP_FILES:
-                self.__copy_files(
-                    self.config.ZHENXUN_BOT_UNZIP_PATH / filename,
-                    Path() / filename,
-                )
+                if filename != ".env.dev" and (unzip_dir / filename).is_file():
+                    self.__copy_files(unzip_dir / filename, Path() / filename)
             logger.debug("备份真寻更新文件完成!", LOG_COMMAND)
-            unzip_dir = next(self.config.ZHENXUN_BOT_UNZIP_PATH.iterdir())
-            for folder in self.config.ZHENXUN_BOT_UPDATE_FOLDERS:
-                self.__copy_files(unzip_dir / folder, Path() / folder)
+            _replace_package(unzip_dir / "zhenxun", self.config.ZHENXUN_BOT_CODE_PATH)
             logger.debug("移动真寻更新文件完成!", LOG_COMMAND)
             if self.config.ZHENXUN_BOT_UNZIP_PATH.exists():
                 shutil.rmtree(self.config.ZHENXUN_BOT_UNZIP_PATH)
+            return version
         except Exception as e:
             logger.error("解压真寻最新版文件失败...", LOG_COMMAND, e=e)
             raise
-        finally:
-            if tf:
-                tf.close()
 
     async def zhenxun_zip_update(self, ver_type: Literal["main", "release"]) -> str:
         """使用zip更新真寻
@@ -293,8 +271,9 @@ class ZhenxunRepoManagerClass:
         返回:
             str: 版本号
         """
-        new_version = await self.zhenxun_download_zip(ver_type)
-        await self.zhenxun_unzip()
+        await ensure_git_origin(Path(), self.config.ZHENXUN_BOT_GIT)
+        await self.zhenxun_download_zip(ver_type)
+        new_version = await self.zhenxun_unzip()
         await self.zhenxun_write_version_file(new_version)
         return new_version
 
@@ -308,20 +287,27 @@ class ZhenxunRepoManagerClass:
             branch: 分支名称
             force: 是否强制更新
         """
-        if source == "git" or not aliyun_mirrored("bot"):
-            return await GithubRepoManager.update_via_git(
-                self.config.ZHENXUN_BOT_GIT,
-                Path(),
-                branch=branch,
-                force=force,
+        use_aliyun = source == "ali" and aliyun_mirrored("bot")
+        manager = AliyunRepoManager if use_aliyun else GithubRepoManager
+        url = self.config.ZHENXUN_BOT_GIT
+        if branch == "release":
+            from zhenxun.services.update.update_service import _latest_ref
+
+            await ensure_git_origin(Path(), aliyun_git_url(url) if use_aliyun else url)
+            tag = await _latest_ref(
+                "bot", "release", "aliyun" if use_aliyun else "github"
             )
-        else:
-            return await AliyunRepoManager.update_via_git(
-                self.config.ZHENXUN_BOT_GIT,
-                Path(),
-                branch=branch,
-                force=force,
-            )
+            branch = f"refs/tags/{tag}"
+        installed = self.config.ZHENXUN_BOT_VERSION_FILE
+        return await manager.update_via_git(
+            url,
+            Path(),
+            branch=branch,
+            force=force,
+            minimum_version=installed.read_text(encoding="utf-8")
+            if installed.is_file()
+            else None,
+        )
 
     async def zhenxun_update(
         self,
@@ -339,7 +325,9 @@ class ZhenxunRepoManagerClass:
             ver_type: 版本类型，main 为最新版，release 为最新release版
         """
         if await check_git():
-            await self.zhenxun_git_update(source, branch, force)
+            result = await self.zhenxun_git_update(source, branch, force)
+            if not result.success:
+                raise ZhenxunUpdateException(result.error_message)
             logger.debug("使用git更新真寻!", LOG_COMMAND)
         else:
             await self.zhenxun_zip_update(ver_type)
@@ -416,6 +404,11 @@ class ZhenxunRepoManagerClass:
             work = self.config.RESOURCE_ZIP_FILE.parent / ("resource-" + uuid4().hex)
             work.mkdir(parents=True)
             try:
+                url = self.config.RESOURCE_GIT
+                await ensure_git_origin(
+                    self.config.RESOURCE_PATH,
+                    aliyun_git_url(url) if use_aliyun else url,
+                )
                 if source is not None:
                     manager = AliyunRepoManager if use_aliyun else GithubRepoManager
                     result = await manager.update_via_git(
@@ -542,6 +535,7 @@ class ZhenxunRepoManagerClass:
 
     async def webui_zip_update(self):
         """使用zip更新 Web UI"""
+        await ensure_git_origin(self.config.WEBUI_PATH, self.config.WEBUI_GIT)
         await self.webui_download_zip()
         await self.webui_unzip()
 
@@ -582,7 +576,9 @@ class ZhenxunRepoManagerClass:
             source: 更新源，git 为 git 更新，ali 为阿里云更新
         """
         if await check_git():
-            await self.webui_git_update(source, branch, force)
+            result = await self.webui_git_update(source, branch, force)
+            if not result.success:
+                raise ZhenxunUpdateException(result.error_message)
             logger.debug("使用git更新Web UI!", LOG_COMMAND)
         else:
             await self.webui_zip_update()

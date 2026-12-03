@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 
 RepoKey = Literal["bot", "resource", "plugin", "webui"]
@@ -43,3 +44,10 @@ def aliyun_mirrored(key: RepoKey) -> bool:
         bool: 是否可使用阿里云镜像
     """
     return GITHUB_REPOS[key] == ALIYUN_MIRROR_REPOS[key]
+
+
+def version_numbers(value: object) -> tuple[int, ...] | None:
+    """读取发布版本或 __version__ 文件开头的三段数字。"""
+    version = str(value or "").removeprefix("__version__:").strip()
+    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version, re.IGNORECASE)
+    return tuple(map(int, match.groups())) if match else None

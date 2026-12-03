@@ -1,6 +1,5 @@
 import base64
 import contextlib
-import os
 import re
 import sys
 from typing import Any, ClassVar, Protocol
@@ -520,37 +519,16 @@ class AliyunFileInfo:
             dict[str, str]: 引用名到提交的映射
         """
         from zhenxun.utils.repo_utils.utils import (
-            canonicalize_git_url,
             get_aliyun_group_for_repo,
-            git_auth_environment,
             prepare_aliyun_url,
             run_git_command,
+            update_git_transport,
         )
 
         group = await get_aliyun_group_for_repo(repo)
-        authenticated = prepare_aliyun_url(repo, group)
-        canonical = canonicalize_git_url(authenticated)
-        environment = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.upper().startswith(("GIT_CONFIG", "GIT_TRACE"))
-            and key.upper() != "GIT_CURL_VERBOSE"
-        }
-        environment.update(git_auth_environment(authenticated, canonical) or {})
-        count = int(environment.get("GIT_CONFIG_COUNT", "0"))
-        environment.update(
-            {
-                "GIT_TERMINAL_PROMPT": "0",
-                "GCM_INTERACTIVE": "Never",
-                "GIT_CONFIG_COUNT": str(count + 1),
-                f"GIT_CONFIG_KEY_{count}": "credential.helper",
-                f"GIT_CONFIG_VALUE_{count}": "",
-            }
-        )
+        canonical, environment = update_git_transport(prepare_aliyun_url(repo, group))
         success, output, _ = await run_git_command(
             [
-                "-c",
-                "http.followRedirects=false",
                 "ls-remote",
                 *(["--tags"] if tags else []),
                 canonical,

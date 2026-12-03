@@ -429,6 +429,7 @@ class AliyunCodeupManager(BaseRepoManager):
         repo_type: RepoType | None = None,
         owner: str | None = None,
         prepare_repo_url: Callable[[str], str] | None = None,
+        minimum_version: str | None = None,
     ) -> RepoUpdateResult:
         """
         通过Git命令直接更新仓库
@@ -448,6 +449,7 @@ class AliyunCodeupManager(BaseRepoManager):
             branch=branch,
             force=force,
             repo_type=RepoType.ALIYUN,
+            minimum_version=minimum_version,
             owner=self.config.aliyun_codeup.organization_id,
             prepare_repo_url=prepare_aliyun_url,
         )

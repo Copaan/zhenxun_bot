@@ -3,14 +3,16 @@
 """
 
 from abc import ABC, abstractmethod
+import os
 from pathlib import Path
 
 import aiofiles
-from anyio import Path as AsyncPath
 
+from zhenxun.configs.repo_config import version_numbers
 from zhenxun.services.log import logger
 
 from .config import LOG_COMMAND, RepoConfig
+from .exceptions import RepoUpdateError
 from .models import (
     FileDownloadResult,
     RepoCommitInfo,
@@ -19,13 +21,13 @@ from .models import (
     RepoUpdateResult,
 )
 from .utils import (
-    canonicalize_git_url,
     check_git,
+    ensure_git_origin,
     filter_files,
-    git_auth_environment,
-    git_download_environment,
+    git_worktree_environment,
     redact_git_output,
     run_git_command,
+    update_git_transport,
 )
 
 
@@ -221,6 +223,7 @@ class BaseRepoManager(ABC):
         repo_type: RepoType | None = None,
         owner="",
         prepare_repo_url=None,
+        minimum_version: str | None = None,
     ) -> RepoUpdateResult:
         """
         通过Git命令直接更新仓库
@@ -233,257 +236,132 @@ class BaseRepoManager(ABC):
             repo_type: 仓库类型
             owner: 仓库拥有者
             prepare_repo_url: 预处理仓库URL的函数
+            minimum_version: 本地已安装版本，拒绝切到更低版本的代码
 
         返回:
             RepoUpdateResult: 更新结果
         """
-        from .models import RepoType
-
-        repo_name = repo_url.split("/tree/")[0].split("/")[-1].replace(".git", "")
-
+        repo_name = repo_url.split("/tree/")[0].rsplit("/", 1)[-1].removesuffix(".git")
+        result = RepoUpdateResult(
+            repo_type=repo_type or RepoType.GITHUB,
+            repo_name=repo_name,
+            owner=owner or "",
+            old_version="",
+            new_version="",
+        )
         try:
-            # 创建结果对象
-            result = RepoUpdateResult(
-                repo_type=repo_type or RepoType.GITHUB,  # 默认使用GitHub类型
-                repo_name=repo_name,
-                owner=owner or "",
-                old_version="",
-                new_version="",
-            )
-
-            # 检查Git是否可用
             if not await check_git():
-                return RepoUpdateResult(
-                    repo_type=repo_type or RepoType.GITHUB,
-                    repo_name=repo_name,
-                    owner=owner or "",
-                    old_version="",
-                    new_version="",
-                    error_message="Git命令不可用",
-                )
-
-            # 预处理仓库URL
-            authenticated_url = repo_url
-            if prepare_repo_url:
-                authenticated_url = prepare_repo_url(repo_url)
-            repo_url = canonicalize_git_url(authenticated_url)
-            git_env = git_auth_environment(authenticated_url, repo_url)
-            from zhenxun.services.network_proxy import proxy_runtime
-
-            git_env, _ = git_download_environment(
-                proxy_runtime.policy_snapshot(), repo_url, git_env
+                raise RepoUpdateError("Git 命令不可用")
+            url, env = update_git_transport(
+                prepare_repo_url(repo_url) if prepare_repo_url else repo_url
             )
+            worktree_env = git_worktree_environment()
 
-            # 检查本地目录是否存在
-            if not await AsyncPath(local_path).exists():
-                # 如果不存在，则克隆仓库
-                logger.info(
-                    f"正在克隆仓库 {redact_git_output(repo_url)}，请耐心等待...",
-                    LOG_COMMAND,
+            async def try_git(*args: str) -> tuple[bool, str, str]:
+                return await run_git_command(
+                    list(args), cwd=local_path, env=worktree_env, isolated_env=True
                 )
-                success, _stdout, stderr = await run_git_command(
-                    ["clone", "--progress", "-b", branch, repo_url, str(local_path)],
-                    env=git_env,
+
+            async def git(*args: str) -> str:
+                ok, value, error = await try_git(*args)
+                if not ok:
+                    raise RepoUpdateError(error or f"Git {args[0]} 失败")
+                return value
+
+            tag = (
+                branch.removeprefix("refs/tags/")
+                if branch.startswith("refs/tags/")
+                else None
+            )
+            if not local_path.exists():
+                logger.info(f"正在克隆仓库 {url}", LOG_COMMAND)
+                ok, _, error = await run_git_command(
+                    [
+                        "clone",
+                        "--progress",
+                        "-b",
+                        tag or branch,
+                        "--",
+                        url,
+                        str(local_path),
+                    ],
+                    env=env,
                     isolated_env=True,
                 )
-                if not success:
-                    return RepoUpdateResult(
-                        repo_type=repo_type or RepoType.GITHUB,
-                        repo_name=repo_name,
-                        owner=owner or "",
-                        old_version="",
-                        new_version="",
-                        error_message=f"克隆仓库失败: {stderr}",
-                    )
-
-                # 获取当前提交ID
-                success, new_version, _ = await run_git_command(
-                    "rev-parse HEAD", cwd=local_path
-                )
-                if not success:
-                    raise RuntimeError("无法确认仓库提交")
-                result.new_version = new_version.strip()
-                result.success = True
-                return result
-
-            # 如果目录存在，检查是否是Git仓库
-            # 首先检查目录本身是否有.git文件夹
-            git_dir = local_path / ".git"
-
-            if not git_dir.is_dir():
-                # 如果不是Git仓库，尝试初始化它
-                logger.info(f"目录 {local_path} 不是Git仓库，尝试初始化", LOG_COMMAND)
-                init_success, _, init_stderr = await run_git_command(
-                    "init", cwd=local_path
-                )
-                if not init_success:
-                    return RepoUpdateResult(
-                        repo_type=repo_type or RepoType.GITHUB,
-                        repo_name=repo_name,
-                        owner=owner or "",
-                        old_version="",
-                        new_version="",
-                        error_message=f"初始化Git仓库失败: {init_stderr}",
-                    )
-
-                # 添加远程仓库
-                remote_success, _, remote_stderr = await run_git_command(
-                    f"remote add origin {repo_url}", cwd=local_path
-                )
-                if not remote_success:
-                    return RepoUpdateResult(
-                        repo_type=repo_type or RepoType.GITHUB,
-                        repo_name=repo_name,
-                        owner=owner or "",
-                        old_version="",
-                        new_version="",
-                        error_message=f"添加远程仓库失败: {remote_stderr}",
-                    )
-
-                logger.info(f"成功初始化Git仓库 {local_path}", LOG_COMMAND)
-
-            # 获取当前提交ID作为旧版本
-            success, old_version, _ = await run_git_command(
-                "rev-parse HEAD", cwd=local_path
-            )
-            old_version = old_version.strip() if success else ""
-            result.old_version = old_version
-
-            # 获取当前远程URL
-            success, remote_url, _ = await run_git_command(
-                "config --get remote.origin.url", cwd=local_path
-            )
-
-            # 如果远程URL不匹配，则更新它
-            remote_url = remote_url.strip()
-            canonical_remote_url = canonicalize_git_url(remote_url)
-            if success and (
-                canonical_remote_url != repo_url or remote_url != canonical_remote_url
-            ):
-                logger.info("已更新远程仓库地址并清理持久凭据", LOG_COMMAND)
-                await run_git_command(
-                    ["remote", "set-url", "origin", repo_url], cwd=local_path
-                )
-
-            # 获取远程更新
-            logger.info(f"获取远程更新: {redact_git_output(repo_url)}", LOG_COMMAND)
-            success, _, stderr = await run_git_command(
-                "fetch origin", cwd=local_path, env=git_env, isolated_env=True
-            )
-            if not success:
-                return RepoUpdateResult(
-                    repo_type=repo_type or RepoType.GITHUB,
-                    repo_name=repo_name,
-                    owner=owner or "",
-                    old_version=old_version.strip(),
-                    new_version="",
-                    error_message=f"获取远程更新失败: {stderr}",
-                )
-
-            # 获取当前分支
-            success, current_branch, _ = await run_git_command(
-                "rev-parse --abbrev-ref HEAD", cwd=local_path
-            )
-            current_branch = current_branch.strip()
-
-            # 如果当前分支不是目标分支，则切换分支
-            if success and current_branch != branch:
-                logger.info(f"切换分支: {current_branch} -> {branch}", LOG_COMMAND)
-                success, _, stderr = await run_git_command(
-                    f"checkout {branch}", cwd=local_path
-                )
-                if not success:
-                    return RepoUpdateResult(
-                        repo_type=repo_type or RepoType.GITHUB,
-                        repo_name=repo_name,
-                        owner=owner or "",
-                        old_version=old_version.strip(),
-                        new_version="",
-                        error_message=f"切换分支失败: {stderr}",
-                    )
-
-            # 拉取最新代码
-            logger.info(f"拉取最新代码: {redact_git_output(repo_url)}", LOG_COMMAND)
-            if force:
-                logger.info("使用强制拉取模式", LOG_COMMAND)
-                # 强制模式需要两步：先 fetch，再 reset，不能用 shell && 链式写法
-                success, _, stderr = await run_git_command(
-                    "fetch origin", cwd=local_path, env=git_env, isolated_env=True
-                )
-                if not success:
-                    return RepoUpdateResult(
-                        repo_type=repo_type or RepoType.GITHUB,
-                        repo_name=repo_name,
-                        owner=owner or "",
-                        old_version=old_version.strip(),
-                        new_version="",
-                        error_message=f"拉取最新代码失败: {stderr}",
-                    )
-                success, _, stderr = await run_git_command(
-                    f"reset --hard origin/{branch}", cwd=local_path
-                )
+                if not ok:
+                    raise RepoUpdateError(f"克隆仓库失败: {error}")
+                result.new_version = await git("rev-parse", "HEAD")
             else:
-                success, _, stderr = await run_git_command(
-                    ["pull", "origin", branch],
+                if not os.path.lexists(local_path / ".git"):
+                    await git("init")
+                await ensure_git_origin(local_path, url)
+                ok, old_version, _ = await try_git("rev-parse", "--verify", "HEAD")
+                result.old_version = old_version if ok else ""
+
+                # 使用本轮已核对的地址和显式引用；更新工作树时不再次解析 origin。
+                refspec = (
+                    branch
+                    if tag
+                    else f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+                )
+                ok, _, error = await run_git_command(
+                    [
+                        "fetch",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        "--",
+                        url,
+                        refspec,
+                    ],
                     cwd=local_path,
-                    env=git_env,
+                    env=env,
                     isolated_env=True,
                 )
-            if not success:
-                return RepoUpdateResult(
-                    repo_type=repo_type or RepoType.GITHUB,
-                    repo_name=repo_name,
-                    owner=owner or "",
-                    old_version=old_version.strip(),
-                    new_version="",
-                    error_message=f"拉取最新代码失败: {stderr}",
-                )
-
-            # 获取更新后的提交ID
-            success, new_version, _ = await run_git_command(
-                "rev-parse HEAD", cwd=local_path
-            )
-            if not success:
-                raise RuntimeError("无法确认资源仓库提交")
-            result.new_version = new_version.strip()
-
-            # 如果版本相同，则无需更新
-            if old_version.strip() == new_version.strip() and not force:
-                logger.info(
-                    f"仓库 {redact_git_output(repo_url)} 已是最新版本: "
-                    f"{new_version.strip()}",
-                    LOG_COMMAND,
-                )
-                result.success = True
-                return result
-
-            # 获取变更的文件列表
-            success, changed_files_output, _ = await run_git_command(
-                ["diff", "--name-only", old_version, new_version.strip()]
-                if old_version
-                else ["ls-files"],
-                cwd=local_path,
-            )
-            if success:
-                changed_files = [
-                    line.strip()
-                    for line in changed_files_output.splitlines()
-                    if line.strip()
-                ]
-                result.changed_files = changed_files
-                logger.info(f"变更的文件列表: {changed_files}", LOG_COMMAND)
-
+                if not ok:
+                    raise RepoUpdateError(f"获取远程更新失败: {error}")
+                target = await git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+                if minimum_version is not None:
+                    candidate = version_numbers(
+                        await git("show", f"{target}:__version__")
+                    )
+                    installed = version_numbers(minimum_version)
+                    if not candidate or (installed and candidate < installed):
+                        raise RepoUpdateError(
+                            "所选源的代码版本无效或低于本地，未覆盖；请换源或等待镜像同步"
+                        )
+                if tag:
+                    await git(
+                        "checkout", *(["--force"] if force else []), "--detach", target
+                    )
+                else:
+                    _, current, _ = await try_git("symbolic-ref", "--short", "HEAD")
+                    if current != branch:
+                        exists, _, _ = await try_git(
+                            "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"
+                        )
+                        if exists:
+                            await git("checkout", branch)
+                        else:
+                            await git("checkout", "-b", branch, target)
+                    if force:
+                        await git("reset", "--hard", target)
+                    else:
+                        await git("merge", "--ff-only", target)
+                result.new_version = await git("rev-parse", "HEAD")
+                if result.old_version != result.new_version:
+                    files = (
+                        await git(
+                            "diff",
+                            "--name-only",
+                            result.old_version,
+                            result.new_version,
+                        )
+                        if result.old_version
+                        else await git("ls-files")
+                    )
+                    result.changed_files = files.splitlines()
             result.success = True
-            return result
-
-        except Exception as e:
-            safe_error = redact_git_output(e)
-            logger.error(f"Git更新失败: {safe_error}", LOG_COMMAND)
-            return RepoUpdateResult(
-                repo_type=repo_type or RepoType.GITHUB,
-                repo_name=repo_name,
-                owner=owner or "",
-                old_version="",
-                new_version="",
-                error_message=safe_error,
-            )
+        except Exception as error:
+            result.error_message = redact_git_output(error)
+            logger.error(f"Git 更新失败: {result.error_message}", LOG_COMMAND)
+        return result

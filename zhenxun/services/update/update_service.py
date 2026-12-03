@@ -24,7 +24,12 @@ import zipfile
 import httpx
 from packaging.version import Version
 
-from zhenxun.configs.repo_config import GITHUB_REPOS, aliyun_mirrored
+from zhenxun.configs.repo_config import (
+    GITHUB_REPOS,
+    aliyun_mirrored,
+    github_url,
+    version_numbers,
+)
 from zhenxun.services.lifecycle import lifecycle_kernel
 from zhenxun.services.network_proxy import ManagedAsyncClient
 from zhenxun.services.resource_install import (
@@ -112,26 +117,13 @@ class ResourceHotSwapUnavailable(UpdateServiceError):
     pass
 
 
-def _release_numbers(value: object) -> tuple[int, ...] | None:
-    """提取版本号开头的 x.y.z 数字部分
-
-    参数:
-        value: 版本号，如 v0.2.4-fix3、v0.2.4-203754e
-
-    返回:
-        tuple[int, ...] | None: 数字部分，无法识别时为 None
-    """
-    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(value or "").strip().lower())
-    return tuple(int(part) for part in match.groups()) if match else None
-
-
-def _blocked_release_reason(
+def _blocked_version_reason(
     component: UpdateComponent,
     channel: UpdateChannel,
     value: object,
     current: object,
 ) -> str | None:
-    """判断本体正式版能否更新，只允许更新到数字版本号更高的正式版
+    """禁止安装低于本地的本体代码，正式版还须比当前版本新
 
     参数:
         component: 更新组件
@@ -142,10 +134,14 @@ def _blocked_release_reason(
     返回:
         str | None: 禁止更新的原因，允许时为 None
     """
-    if component != "bot" or channel != "release":
+    if component != "bot":
         return None
-    latest = _release_numbers(value)
-    installed = _release_numbers(current)
+    latest = version_numbers(value)
+    installed = version_numbers(current)
+    if channel == "main":
+        if latest and installed and latest < installed:
+            return "所选更新源的本体版本低于本地，已禁止降级。请换源或等待镜像同步。"
+        return None
     if latest is None or installed is None:
         return "无法比较当前版本与正式版的版本号，已禁止更新到正式版。"
     if latest <= installed:
@@ -270,13 +266,17 @@ async def _repo_text(
     """
     from zhenxun.utils.github_utils.models import AliyunFileInfo
 
-    return await _from_sources(
-        component,
-        lambda repo: AliyunFileInfo.get_file_content(path, repo, ref),
-        lambda: _get_text(
-            f"https://raw.githubusercontent.com/{GITHUB_REPOS[component]}/{ref}/{path}"
-        ),
-        source,
+    if source == "aliyun" and aliyun_mirrored(component):
+        try:
+            return await AliyunFileInfo.get_file_content(
+                path, GITHUB_REPOS[component].split("/", 1)[1], ref
+            )
+        except Exception:
+            # 文件接口不可用时，不能拿 GitHub 分支的新版冒充镜像当前版本。
+            if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                ref = await _branch_commit(component, ref, source)
+    return await _get_text(
+        f"https://raw.githubusercontent.com/{GITHUB_REPOS[component]}/{ref}/{path}"
     )
 
 
@@ -324,18 +324,17 @@ async def _latest_release(source: UpdateSource = "aliyun") -> str:
     return await _from_sources("bot", aliyun, github, source)
 
 
-async def _remote_versions(channel: UpdateChannel) -> dict[str, dict[str, Any]]:
-    if channel == "release":
-        bot_version = await _latest_release() or "unknown"
-        bot_ref = bot_version
-    else:
-        text = await _repo_text("bot", "main", "__version__")
-        bot_version = text.split(":", 1)[-1].strip() or "unknown"
-        bot_ref = "main"
+async def _remote_versions(
+    channel: UpdateChannel, source: UpdateSource = "aliyun"
+) -> dict[str, dict[str, Any]]:
+    bot_ref = await _latest_release(source) if channel == "release" else "main"
+    text = await _repo_text("bot", bot_ref, "__version__", source) if bot_ref else ""
+    bot_code_version = text.split(":", 1)[-1].strip() or "unknown"
+    bot_version = (bot_ref or "unknown") if channel == "release" else bot_code_version
 
     resource_text, webui_sha = await asyncio.gather(
-        _repo_text("resource", "main", "__version__"),
-        _branch_commit("webui", "dist"),
+        _repo_text("resource", "main", "__version__", source),
+        _branch_commit("webui", "dist", source),
     )
     resource_version = resource_text.split(":", 1)[-1].strip() or "unknown"
     webui_version = "unknown"
@@ -344,7 +343,9 @@ async def _remote_versions(channel: UpdateChannel) -> dict[str, dict[str, Any]]:
     webui_source_commit: str | None = None
     webui_revision: str | None = None
     try:
-        manifest = json.loads(await _repo_text("webui", webui_sha, "version.json"))
+        manifest = json.loads(
+            await _repo_text("webui", webui_sha, "version.json", source)
+        )
         webui_version = str(manifest.get("version") or "unknown")
         webui_manifest = True
         webui_api_version = int(manifest.get("api_version"))
@@ -355,7 +356,12 @@ async def _remote_versions(channel: UpdateChannel) -> dict[str, dict[str, Any]]:
             webui_version = f"dist-{webui_sha[:7]}"
 
     return {
-        "bot": {"version": bot_version, "ref": bot_ref, "manifest": True},
+        "bot": {
+            "version": bot_version,
+            "code_version": bot_code_version,
+            "ref": bot_ref,
+            "manifest": True,
+        },
         "resource": {
             "version": resource_version,
             "ref": "main",
@@ -399,10 +405,19 @@ def _component_status(
         comparable_current, comparable_latest = current_revision, latest_revision
     comparable = comparable_current != "unknown" and comparable_latest != "unknown"
     block_reason = (
-        _blocked_release_reason(component, channel, latest_version, current_version)
+        _blocked_version_reason(component, channel, latest_version, current_version)
         if latest_version != "unknown"
         else None
     )
+    if (
+        component == "bot"
+        and channel == "release"
+        and not block_reason
+        and "code_version" in remote
+    ):
+        block_reason = _blocked_version_reason(
+            "bot", channel, remote["code_version"], current_version
+        )
     return {
         "component": component,
         "current_version": current_version,
@@ -427,7 +442,10 @@ def _component_status(
 
 
 async def check_updates(
-    *, channel: UpdateChannel = "main", refresh: bool = False
+    *,
+    channel: UpdateChannel = "main",
+    source: UpdateSource = "aliyun",
+    refresh: bool = False,
 ) -> dict[str, Any]:
     global _STATUS_CACHE
     async with _STATUS_LOCK:
@@ -437,6 +455,7 @@ async def check_updates(
             and _STATUS_CACHE is not None
             and now - _STATUS_CACHE[0] < _STATUS_CACHE_SECONDS
             and _STATUS_CACHE[1].get("channel") == channel
+            and _STATUS_CACHE[1].get("source") == source
         ):
             return {
                 **_STATUS_CACHE[1],
@@ -450,7 +469,7 @@ async def check_updates(
         webui_current, webui_commit = _read_webui_version()
         errors: list[str] = []
         try:
-            remote = await _remote_versions(channel)
+            remote = await _remote_versions(channel, source)
         except Exception as exc:
             logger.warning(
                 "WebUIUpdate: 检查官方更新失败（%s）", exc.__class__.__name__
@@ -463,6 +482,7 @@ async def check_updates(
 
         result = {
             "channel": channel,
+            "source": source,
             "checked_at": _now_iso(),
             "cache_ttl_seconds": _STATUS_CACHE_SECONDS,
             "launcher_managed": bool(os.getenv("ZHENXUN_LAUNCHER_PID")),
@@ -592,6 +612,8 @@ def applied_update_pending() -> bool:
 
 
 def _git_dirty() -> bool:
+    if not os.path.lexists(_ROOT / ".git"):
+        return False
     try:
         result = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
@@ -617,13 +639,16 @@ async def _latest_ref(
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             raise UpdateServiceError(f"{component}_ref_invalid")
         return ref
-    if component == "resource" or channel == "main":
+    if channel == "main":
         return "main"
     ref = await _latest_release(source)
     if not ref:
         raise UpdateServiceError("release_not_found")
     current = _read_version_file(_ROOT / "__version__")
-    if _blocked_release_reason(component, channel, ref, current):
+    if _blocked_version_reason(component, channel, ref, current):
+        raise UpdateServiceError("release_blocked")
+    code_version = await _repo_text("bot", ref, "__version__", source)
+    if _blocked_version_reason("bot", channel, code_version, current):
         raise UpdateServiceError("release_blocked")
     return ref
 
@@ -1319,6 +1344,7 @@ async def stop_webui_update() -> None:
 def _webui_failure_reason(code: str) -> str:
     """将更新错误转换为公开页面可展示的固定诊断。"""
     reasons = {
+        "update_origin_unverified": "无法核对本地更新源，请检查 Git 配置及写入权限",
         "webui_candidate_not_newer": "发布源尚未提供预期的新版页面",
         "webui_target_mismatch": "候选页面与本次检查的发布身份不符",
         "webui_publish_superseded": "页面已被另一项更新替换，将重新核对发布版本",
@@ -1366,7 +1392,8 @@ def _run_git(
         cwd=_ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
     deadline = time.monotonic() + timeout
@@ -1396,19 +1423,14 @@ def _clone_ref(
     source: UpdateSource,
     stop: threading.Event | None = None,
 ) -> Path:
-    repo_url = f"https://github.com/{GITHUB_REPOS[component]}.git"
-    authenticated_url = repo_url
-    if source == "aliyun":
-        from zhenxun.utils.repo_utils.utils import prepare_aliyun_url
+    from zhenxun.utils.repo_utils.utils import prepare_aliyun_url, update_git_transport
 
-        authenticated_url = prepare_aliyun_url(repo_url)
-    from zhenxun.utils.repo_utils.utils import (
-        canonicalize_git_url,
-        git_auth_environment,
+    repo_url = github_url(component)
+    repo_url, git_env = update_git_transport(
+        prepare_aliyun_url(repo_url)
+        if source == "aliyun" and aliyun_mirrored(component)
+        else repo_url
     )
-
-    repo_url = canonicalize_git_url(authenticated_url)
-    auth_env = git_auth_environment(authenticated_url, repo_url)
     commands = [
         [
             "git",
@@ -1432,7 +1454,7 @@ def _clone_ref(
     for command in commands:
         code, stderr = _run_git(
             command,
-            {**os.environ, **auth_env} if auth_env else None,
+            git_env,
             _RESOURCE_DOWNLOAD_SECONDS if component == "resource" else 300,
             stop,
         )
@@ -1497,7 +1519,15 @@ def _validate_staging(component: UpdateComponent, root: Path) -> None:
         required = (root / "index.html", root / "js", root / "css")
     if any(not path.exists() for path in required):
         raise UpdateServiceError("staged_package_incomplete")
-    if component == "webui":
+    if component == "bot":
+        candidate = _read_version_file(root / "__version__")
+        if not version_numbers(candidate):
+            raise UpdateServiceError("staged_package_incomplete")
+        if _blocked_version_reason(
+            "bot", "main", candidate, _read_version_file(_ROOT / "__version__")
+        ):
+            raise UpdateServiceError("update_source_older")
+    elif component == "webui":
         _validate_webui_staging(root)
     elif component == "resource":
         validate_resources(root, _ROOT / "resources.spec")
@@ -1786,6 +1816,22 @@ async def _prepare_job(job_id: str) -> None:
         _update_job(job_id, state="preparing", progress=10)
         if component == "bot" and _git_dirty() and not job["force"]:
             raise UpdateServiceError("working_tree_dirty")
+        installed = {
+            "bot": _ROOT,
+            "resource": _ROOT / "resources",
+            "webui": _ROOT / "data/web_ui/public",
+        }[component]
+        if os.path.lexists(installed / ".git"):
+            from zhenxun.utils.repo_utils.exceptions import RepoUpdateError
+            from zhenxun.utils.repo_utils.utils import aliyun_git_url, ensure_git_origin
+
+            url = github_url(component)
+            try:
+                await ensure_git_origin(
+                    installed, aliyun_git_url(url) if job["source"] == "aliyun" else url
+                )
+            except RepoUpdateError as exc:
+                raise UpdateServiceError("update_origin_unverified") from exc
         ref = (job.get("webui_target") or {}).get("dist_commit") or (
             await asyncio.wait_for(
                 _latest_ref(component, job["channel"], job["source"]), 30
@@ -1798,6 +1844,7 @@ async def _prepare_job(job_id: str) -> None:
         checksum: str | None = None
         cloned: Path | None = None
         attempted_sources = [job["source"]]
+        _update_job(job_id, attempted_sources=attempted_sources)
         if job["method"] == "git":
             startup = job.get("startup_resource") or job.get("startup_webui")
             effective_source = job["source"]
@@ -1817,15 +1864,13 @@ async def _prepare_job(job_id: str) -> None:
                     else type(exc).__name__,
                 )
                 attempted_sources.append("github")
+                _update_job(job_id, attempted_sources=attempted_sources)
                 effective_source = "github"
                 await asyncio.to_thread(_remove_tree, source_root)
                 if not startup:
                     cloned = await _clone(component, ref, source_root, "github")
-            _update_job(
-                job_id,
-                attempted_sources=attempted_sources,
-                effective_source=effective_source,
-            )
+            if cloned is not None:
+                _update_job(job_id, effective_source=effective_source)
         if cloned is not None:
             root = cloned
         else:
@@ -2001,6 +2046,7 @@ async def create_update_job(
             previous = resource_startup_status()
             if previous and previous["state"] in {"applying", "recovery_required"}:
                 raise UpdateServiceError("resource_recovery_required")
+        requested_source, requested_method = source, method
         if source == "aliyun" and not aliyun_mirrored(component):
             source = "github"
         if source == "aliyun" and method == "download":
@@ -2029,8 +2075,8 @@ async def create_update_job(
             "channel": channel,
             "method": method,
             "source": source,
-            "requested_method": method,
-            "requested_source": source,
+            "requested_method": requested_method,
+            "requested_source": requested_source,
             "effective_source": None,
             "attempted_sources": [],
             "force": force,

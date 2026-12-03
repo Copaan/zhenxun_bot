@@ -24,6 +24,7 @@ router = APIRouter(prefix="/update")
 
 class UpdateCheckRequest(BaseModel):
     channel: Literal["main", "release"] = "main"
+    source: Literal["github", "aliyun"] = "aliyun"
 
 
 class UpdateJobRequest(BaseModel):
@@ -74,8 +75,11 @@ def _service_error(error: UpdateServiceError) -> HTTPException:
     response_model=Result,
     response_class=JSONResponse,
 )
-async def update_status(channel: Literal["main", "release"] = "main") -> Result:
-    return Result.ok(await check_updates(channel=channel))
+async def update_status(
+    channel: Literal["main", "release"] = "main",
+    source: Literal["github", "aliyun"] = "aliyun",
+) -> Result:
+    return Result.ok(await check_updates(channel=channel, source=source))
 
 
 @router.post(
@@ -85,7 +89,11 @@ async def update_status(channel: Literal["main", "release"] = "main") -> Result:
     response_class=JSONResponse,
 )
 async def update_check(payload: UpdateCheckRequest) -> Result:
-    return Result.ok(await check_updates(channel=payload.channel, refresh=True))
+    return Result.ok(
+        await check_updates(
+            channel=payload.channel, source=payload.source, refresh=True
+        )
+    )
 
 
 @router.post(

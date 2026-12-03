@@ -6,8 +6,15 @@ from nonebot.adapters import Bot
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
-from zhenxun.configs.repo_config import GITHUB_REPOS, RepoKey, aliyun_mirrored
+from zhenxun.configs.repo_config import GITHUB_REPOS, aliyun_mirrored
 from zhenxun.services.log import logger
+from zhenxun.services.update.update_service import (
+    UpdateComponent,
+    UpdateSource,
+    _branch_commit,
+    _latest_release,
+    _repo_text,
+)
 from zhenxun.utils._restart_utils import request_dependency_restart
 from zhenxun.utils.http_utils import AsyncHttpx
 from zhenxun.utils.manager.zhenxun_repo_manager import (
@@ -15,39 +22,25 @@ from zhenxun.utils.manager.zhenxun_repo_manager import (
     ZhenxunRepoManager,
 )
 from zhenxun.utils.platform import PlatformUtils
-from zhenxun.utils.repo_utils import RepoFileManager
-from zhenxun.utils.repo_utils.models import RepoType
 
 LOG_COMMAND = "AutoUpdate"
 
 
 class UpdateManager:
     @staticmethod
-    def _repo_type(key: RepoKey) -> RepoType | None:
-        """获取读取仓库文件的下载源，无阿里云镜像时只使用 GitHub
-
-        参数:
-            key: 仓库标识
-
-        返回:
-            RepoType | None: 下载源，为空时先阿里云后 GitHub
-        """
-        return None if aliyun_mirrored(key) else RepoType.GITHUB
-
-    @staticmethod
-    async def _get_latest_commit_date(repo: str, path: str) -> str:
-        """获取文件最新 commit 日期
-
-        参数:
-            repo: GitHub 仓库（owner/repo）
-            path: 文件路径
-
-        返回:
-            str: commit 日期
-        """
+    async def _get_latest_commit_date(
+        component: UpdateComponent, path: str, source: UpdateSource
+    ) -> str:
+        """读取所选更新源对应提交中文件的最近更新日期。"""
+        repo = GITHUB_REPOS[component]
         api_url = f"https://api.github.com/repos/{repo}/commits"
-        params = {"path": path, "page": 1, "per_page": 1}
         try:
+            ref = (
+                await _branch_commit(component, "main", source)
+                if source == "aliyun" and aliyun_mirrored(component)
+                else "main"
+            )
+            params = {"path": path, "sha": ref, "page": 1, "per_page": 1}
             data = await AsyncHttpx.get_json(api_url, params=params)
             if data and isinstance(data, list) and data[0]:
                 date_str = data[0]["commit"]["committer"]["date"]
@@ -57,21 +50,17 @@ class UpdateManager:
         return "获取失败"
 
     @classmethod
-    async def check_version(cls) -> str:
-        """检查真寻和资源的版本"""
+    async def check_version(cls, source: str = "ali") -> str:
+        """按所选更新源检查本体、发布标签和资源版本。"""
         bot_cur_version = cls.__get_version()
-
-        release_task = ZhenxunRepoManager.zhenxun_get_latest_releases_data()
-        dev_version_task = RepoFileManager.get_text_content(
-            ZhenxunRepoConfig.ZHENXUN_BOT_GITHUB_URL,
-            "__version__",
-            repo_type=cls._repo_type("bot"),
-        )
+        provider: UpdateSource = "github" if source == "git" else "aliyun"
+        release_task = _latest_release(provider)
+        dev_version_task = _repo_text("bot", "main", "__version__", provider)
         bot_commit_date_task = cls._get_latest_commit_date(
-            GITHUB_REPOS["bot"], "__version__"
+            "bot", "__version__", provider
         )
         res_commit_date_task = cls._get_latest_commit_date(
-            GITHUB_REPOS["resource"], "__version__"
+            "resource", "__version__", provider
         )
 
         (
@@ -87,12 +76,10 @@ class UpdateManager:
             return_exceptions=True,
         )
 
-        if isinstance(release_data, dict):
-            bot_release_version = release_data.get("name", "获取失败")
-            bot_release_date = release_data.get("created_at", "").split("T")[0]
+        if isinstance(release_data, str) and release_data:
+            bot_release_version = release_data
         else:
             bot_release_version = "获取失败"
-            bot_release_date = "获取失败"
             logger.warning(f"获取 Bot release 信息失败: {release_data}")
 
         if isinstance(dev_version_text, str):
@@ -121,7 +108,7 @@ class UpdateManager:
         bot_update_info = (
             f"当前版本: {bot_cur_version}\n"
             f"最新开发版: {bot_dev_version} (更新于: {bot_commit_date})\n"
-            f"最新正式版: {bot_release_version} (发布于: {bot_release_date})"
+            f"最新正式版: {bot_release_version}"
             f"{bot_update_hint}"
         )
 
@@ -133,10 +120,8 @@ class UpdateManager:
 
         res_latest_version = "获取失败"
         try:
-            res_latest_version_text = await RepoFileManager.get_text_content(
-                ZhenxunRepoConfig.RESOURCE_GITHUB_URL,
-                "__version__",
-                repo_type=cls._repo_type("resource"),
+            res_latest_version_text = await _repo_text(
+                "resource", "main", "__version__", provider
             )
             res_latest_version = res_latest_version_text.split(":")[-1].strip()
         except Exception as e:
@@ -239,18 +224,17 @@ class UpdateManager:
             force: 是否强制更新
             source: 更新源
             zip: 是否下载zip文件
-            update_type: 更新方式
 
         返回:
-            str | None: 返回消息
+            str: 返回消息
         """
         cur_version = cls.__get_version()
         await PlatformUtils.send_superuser(
             bot,
-            f"检测真寻已更新，当前版本：{cur_version}\n开始更新...",
+            f"当前版本：{cur_version}\n正在核对更新源并准备更新...",
             user_id,
         )
-        result_message = ""
+        needs_restart = True
         if zip:
             new_version = await ZhenxunRepoManager.zhenxun_zip_update(version_type)
             result_message = f"版本更新完成！\n版本: {cur_version} -> {new_version}"
@@ -266,20 +250,17 @@ class UpdateManager:
                     LOG_COMMAND,
                 )
                 return f"版本更新失败...错误: {result.error_message}"
+            needs_restart = bool(force or result.old_version != result.new_version)
             result_message = (
-                f"版本更新完成！\n"
-                f"版本: {cur_version} -> {result.new_version}\n"
-                f"变更文件个数: {len(result.changed_files)}"
-                f"{'' if source == 'git' else '（阿里云更新不支持查看变更文件）'}"
+                f"版本更新完成！\n版本: {cur_version} -> {cls.__get_version()}\n"
+                f"提交: {result.new_version[:8]}；变更文件: {len(result.changed_files)}"
+                if needs_restart
+                else "本地已包含所选源的提交，无需重启。"
             )
         resource_warning = ""
         if version_type == "main":
             try:
-                spec_content = await RepoFileManager.get_text_content(
-                    ZhenxunRepoConfig.ZHENXUN_BOT_GITHUB_URL,
-                    "resources.spec",
-                    repo_type=cls._repo_type("bot"),
-                )
+                spec_content = Path("resources.spec").read_text(encoding="utf-8")
                 required_spec_str = None
                 for line in spec_content.splitlines():
                     if line.startswith("require_resources_version:"):
@@ -314,6 +295,8 @@ class UpdateManager:
                 resource_warning = (
                     "\n\n⚠️ 检查资源版本兼容性时出错，建议手动运行 `检查更新 resource`"
                 )
+        if not needs_restart:
+            return result_message + resource_warning
         _, dependency_message = await request_dependency_restart(
             "auto_update", {Path("pyproject.toml"), Path("uv.lock")}
         )

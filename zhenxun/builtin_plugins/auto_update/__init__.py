@@ -15,6 +15,7 @@ from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun.configs.utils import PluginExtraData
 from zhenxun.services.log import logger
+from zhenxun.services.update.update_service import UpdateServiceError
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.message import MessageUtils
 
@@ -28,7 +29,7 @@ __plugin_meta__ = PluginMetadata(
         检查更新真寻最新版本，包括了自动更新
         资源文件大小一般在130mb左右，除非必须更新一般仅更新代码文件
         指令：
-            检查更新 [main|release|resource|webui] ?[-r] ?[-f] ?[-z] ?[-t]
+            检查更新 [main|release|resource|webui] [-s git|ali] [-r] [-f] [-z]
                 main: main分支
                 release: 最新release
                 resource: 资源文件
@@ -36,10 +37,8 @@ __plugin_meta__ = PluginMetadata(
                 -r: 下载资源文件，一般在更新main或release时使用
                 -f: 强制更新，一般用于更新main时使用（仅git更新时有效）
                 -s: 更新源，为 git 或 ali（默认使用ali）
-                -z: 下载zip文件进行更新（仅git有效）
-                -t: 更新方式，git或download（默认使用git）
-                        git: 使用git pull（推荐）
-                        download: 通过commit hash比较文件后下载更新（仅git有效）
+                -z: 改用 GitHub 下载包；不使用云效
+                更新前会核对本地 origin；校源不会重置源码，无需使用 -f。
 
             示例:
             检查更新 main
@@ -79,14 +78,14 @@ async def _(
     ver_type: Match[str],
     resource: Query[bool] = Query("resource", False),
     force: Query[bool] = Query("force", False),
-    source: Query[str] = Query("source", "ali"),
+    source: Query[str] = Query("s.source", "ali"),
     zip: Query[bool] = Query("zip", False),
 ):
     result = ""
     await MessageUtils.build_message("正在进行检查更新...").send(reply_to=True)
 
     if not ver_type.available:
-        result += await UpdateManager.check_version()
+        result += await UpdateManager.check_version(source.result)
         logger.info("查看当前版本...", "检查更新", session=session)
         await MessageUtils.build_message(result).finish()
         return
@@ -103,6 +102,14 @@ async def _(
                 source_str,  # type: ignore
                 zip.result,
             )
+        except UpdateServiceError as error:
+            message = {
+                "release_blocked": "所选正式版的实际代码不高于本地，未执行更新。",
+                "release_not_found": "所选更新源没有可用的正式版。",
+                "update_source_older": "所选源版本低于本地，请换源或等待镜像同步。",
+            }.get(str(error), "无法校验所选源的更新包，未执行更新。")
+            logger.warning(f"更新未执行: {error}", "检查更新", session=session)
+            await MessageUtils.build_message(message).finish()
         except Exception as e:
             logger.error("版本更新失败...", "检查更新", session=session, e=e)
             await MessageUtils.build_message(f"更新版本失败...e: {e}").finish()
@@ -113,7 +120,7 @@ async def _(
             result += await UpdateManager.update_webui(
                 source_str,  # type: ignore
                 "dist",
-                True,
+                force.result,
             )
         except Exception as e:
             logger.error("WebUI更新失败...", "检查更新", session=session, e=e)

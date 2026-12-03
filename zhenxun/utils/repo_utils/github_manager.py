@@ -410,6 +410,7 @@ class GithubManager(BaseRepoManager):
         repo_type: RepoType | None = None,
         owner: str | None = None,
         prepare_repo_url: Callable[[str], str] | None = None,
+        minimum_version: str | None = None,
     ) -> RepoUpdateResult:
         """
         通过Git命令直接更新仓库
@@ -433,6 +434,7 @@ class GithubManager(BaseRepoManager):
             branch=branch,
             force=force,
             repo_type=RepoType.GITHUB,
+            minimum_version=minimum_version,
             owner=repo_info.owner,
         )
 
