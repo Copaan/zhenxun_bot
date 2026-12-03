@@ -137,10 +137,46 @@ class AgentSessionManager:
                 },
             )
 
+    async def claim_qq_input(self, context, entry: str, message_id: str) -> bool:
+        """按平台、Bot、实际入口和发送者领取一条定向输入，重复事件不登记运行。"""
+        import json
+
+        from zhenxun.models.ai_agent_run import AIAgentRun
+
+        caller = context.run.caller
+        key = json.dumps(
+            [
+                "zhenxun:agent-input",
+                caller.platform,
+                caller.bot_id,
+                entry,
+                caller.user_id,
+                str(message_id),
+            ],
+            ensure_ascii=False,
+        )
+        run_id = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+        _, fresh = await AIAgentRun.get_or_create(
+            run_id=run_id,
+            defaults={
+                "source": "qq",
+                "session_id": context.session_id or "",
+                "user_id": caller.user_id,
+                "group_id": caller.group_id,
+                "status": "queued",
+                "details": self.details(context),
+            },
+        )
+        if fresh:
+            context.run.run_id = run_id
+        return fresh
+
     def details(self, context) -> dict:
         """返回不含凭据的生命周期证据。"""
         return {
             "boot_id": self.boot_id,
+            "platform": context.run.caller.platform if context.run.caller else None,
+            "bot_id": context.run.caller.bot_id if context.run.caller else None,
             "entry_scene": context.state.get("_entry_scene"),
             "personal_scene": context.state.get("_personal_scene"),
             "phase": context.run.phase,
@@ -174,7 +210,11 @@ class AgentSessionManager:
             await AIAgentRun.filter(
                 run_id=context.run.run_id,
                 status__in=["queued", "running", "delivering", "settling", "stopping"],
-            ).update(status=phase, details=self.details(context))
+            ).update(
+                status=phase,
+                session_id=context.session_id or "",
+                details=self.details(context),
+            )
 
     def interrupt_siblings(self, context, reason: str) -> None:
         """通信失败取消同根兄弟；异常沿当前父调用栈向上传递。"""

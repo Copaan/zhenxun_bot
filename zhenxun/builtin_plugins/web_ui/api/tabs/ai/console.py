@@ -11,7 +11,7 @@ import uuid
 import anyio
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from zhenxun.services.log import logger
 
@@ -26,7 +26,7 @@ _tasks: dict[str, asyncio.Task] = {}
 
 
 class ConsoleEntry(BaseModel):
-    owner: str | None = Field(default=None, max_length=64)
+    model_config = ConfigDict(extra="forbid")
     agent: bool = False
 
 
@@ -35,6 +35,7 @@ class ConsoleRequest(ConsoleEntry):
     persona_id: int | None = None
     session_id: str | None = Field(default=None, max_length=255)
     executor: str | None = Field(default=None, max_length=16)
+    revision: int | None = Field(default=None, ge=0)
 
 
 class ConsoleStopRequest(BaseModel):
@@ -86,39 +87,6 @@ def management_subject(request: Request) -> str:
     return str(principal["sub"])
 
 
-async def verified_personal_targets():
-    """列出在线 Bot 当前配置的超管，映射历史不能作为身份依据。"""
-    import nonebot
-
-    from zhenxun.adapters.qq_official.context import official_superusers
-    from zhenxun.services.ai.run.context import CallerIdentity
-    from zhenxun.services.ai.run.dsh import DshSessions
-    from zhenxun.utils.platform import PlatformUtils
-
-    result = {}
-    for bot in nonebot.get_bots().values():
-        platform = PlatformUtils.get_platform_scope(bot)
-        users = (
-            await official_superusers(bot)
-            if platform == "qq_api"
-            else PlatformUtils.get_superusers(bot)
-        )
-        for user in sorted(users):
-            if platform in {"qq_api", "qq_client"} and (
-                (platform == "qq_api") != user.startswith("principal:")
-            ):
-                continue
-            owner = CallerIdentity(
-                "qq",
-                platform,
-                str(bot.self_id),
-                user,
-                None,
-            )
-            result[DshSessions.owner_key(owner, "agent")] = owner
-    return result
-
-
 def console_entry(subject):
     return "webui_entry:" + hashlib.sha256(subject.encode()).hexdigest()
 
@@ -127,11 +95,8 @@ def console_entry(subject):
 async def set_console_entry(payload: ConsoleEntry, request: Request) -> Result:
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
-    owner = (await verified_personal_targets()).get(payload.owner)
-    if owner is None:
-        raise HTTPException(409, detail={"message": "请选择当前 Bot 的有效超管。"})
     await Conversations.owner_entry(
-        owner, console_entry(management_subject(request)), payload.agent
+        None, console_entry(management_subject(request)), payload.agent
     )
     return Result.ok(info="已保存本人控制台入口。")
 
@@ -152,29 +117,24 @@ async def resolve_console_session(
     from ....security import validate_access_token
 
     subject = management_subject(request)
-    targets = await verified_personal_targets()
-    if owner is None and len(targets) == 1:
-        owner = next(iter(targets))
-    if owner and owner not in targets:
-        raise HTTPException(409, detail={"message": "所选超管已失效。"})
-    selected = targets.get(owner)
-    personal = (
-        await Conversations.owner_entry(selected, console_entry(subject))
-        if selected
-        else None
-    )
-    choices = [
-        {"id": k, "label": f"{v.user_id} · Bot {v.bot_id} ({v.platform})"}
-        for k, v in targets.items()
-    ]
-    data = {
-        "owners": choices,
-        "owner": owner,
-        "agent": bool(personal),
-        "executor": agent_runner(),
-    }
+    if owner is not None:
+        raise HTTPException(422, detail={"message": "控制台不能指定其他使用者。"})
+    personal = await Conversations.owner_entry(None, console_entry(subject))
+    data = {"agent": bool(personal), "executor": agent_runner()}
     if data["executor"] == "local":
-        snapshot = await Conversations.snapshot(personal) if personal else None
+        from zhenxun.builtin_plugins.ai_chat._sessions import ConversationConflict
+
+        try:
+            snapshot = await Conversations.snapshot(personal) if personal else None
+        except ConversationConflict as exc:
+            return Result.ok(
+                {
+                    **data,
+                    "session_id": None,
+                    "revision": None,
+                    "selection_issue": str(exc),
+                }
+            )
         return Result.ok(
             {
                 **data,
@@ -193,7 +153,6 @@ async def resolve_console_session(
     )
     context.state[AGENT_ACTIVE_KEY] = bool(personal)
     context.state["_personal_scene"] = personal
-    context.state["_personal_owner"] = selected
     mode = "agent" if personal else "chat"
     records = DshSessions.for_settings(dsh_settings())
     item = records._read()["owners"].get(records.owner(context, mode))
@@ -332,19 +291,14 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
     async def verify_entry():
-        owner = (
-            (await verified_personal_targets()).get(payload.owner)
-            if payload.owner
-            else None
-        )
-        personal = (
-            await Conversations.owner_entry(owner, console_entry(subject))
-            if owner
-            else None
-        )
-        if bool(personal) != payload.agent or (payload.owner and not owner):
-            raise ValueError("控制台入口已变化，请刷新后重新发送。")
-        return owner, personal
+        personal = await Conversations.owner_entry(None, console_entry(subject))
+        if (
+            not management_check
+            or not management_check()
+            or bool(personal) != payload.agent
+        ):
+            raise ValueError("管理登录或控制台入口已变化，请刷新后重新发送。")
+        return personal
 
     context.state[USER_KEY] = f"webui:{subject}"
     context.state["_dsh_event"] = queue.put_nowait
@@ -375,33 +329,32 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     try:
         if payload.executor and payload.executor != runner:
             raise ValueError("执行器已变化")
-        owner, personal = await verify_entry()
-        context.state["_personal_owner"] = owner
+        personal = await verify_entry()
         context.state["_personal_scene"] = personal
         if personal:
             context.run.follow_up = False
-            snapshot = await Conversations.snapshot(personal)
+            snapshot = await Conversations.snapshot(
+                personal, activate=runner == "local"
+            )
             context.state["_conversation"] = snapshot
             context.state["_entry_scene"] = console_entry(subject)
             context.state["_scene_configuration"] = await Conversations.resolve(
-                personal, snapshot, owner=owner
+                personal, snapshot
             )
             if context.state["_scene_configuration"]["effective"]["disabled"]:
-                raise ValueError("个人会话已停用")
-            if payload.persona_id is None:
-                persona = await Conversations.persona(snapshot, None, owner.user_id)
+                raise ValueError("共享会话已停用")
+            persona = await Conversations.persona(snapshot, None, None)
             context.session_id = context.session.session_id = snapshot["session_id"]
-
-            async def authorized_owner():
-                return bool(
-                    management_check
-                    and management_check()
-                    and (await verified_personal_targets()).get(payload.owner) == owner
-                )
-
-            context.run.management_check = authorized_owner
+            if (
+                runner == "local"
+                and payload.revision is not None
+                and payload.revision != snapshot["revision"]
+            ):
+                raise ValueError("共享对话已变化")
         if runner == "dsh":
-            await select_dsh_session(context, persona)
+            binding = await select_dsh_session(context, persona)
+            if payload.revision is not None and payload.revision != binding["revision"]:
+                raise ValueError("DSH 会话已变化")
         if payload.session_id and payload.session_id != context.session_id:
             raise ValueError("会话已变化")
     except Exception:
@@ -420,7 +373,7 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             {
                 "type": "done",
                 "outcome": "skipped",
-                "error": "个人 Agent 队列已满，请稍后再试。",
+                "error": "共享 Agent 队列已满，请稍后再试。",
             }
         )
         return
@@ -456,7 +409,9 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         if agent_runner() != runner:
             raise LLMException("排队期间执行器已切换，请重新发送。")
 
-        if payload.persona_id is not None:
+        if personal:
+            persona = await Conversations.persona(snapshot, None, None)
+        elif payload.persona_id is not None:
             persona = await AIPersona.get_or_none(id=payload.persona_id)
             if persona is None or not persona.enabled:
                 context.run.user_notice = "所选人设已删除或停用，请重新选择。"
@@ -608,6 +563,8 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
 async def console_run(payload: ConsoleRequest, request: Request) -> StreamingResponse:
     from zhenxun.models.ai_persona import AIPersona
 
+    if payload.agent and payload.persona_id is not None:
+        raise HTTPException(422, detail={"message": "共享 Agent 使用共享场景的人设。"})
     persona = None
     if payload.persona_id is not None:
         persona = await AIPersona.get_or_none(id=payload.persona_id)

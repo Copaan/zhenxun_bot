@@ -629,7 +629,7 @@ CONFIGS = [
         "local",
         str,
         "回复执行器",
-        "所有聊天和计划共用此执行器。切换不会开启个人 Agent 或迁移历史。",
+        "所有聊天和计划共用此执行器。切换不会开启共享 Agent 或迁移历史。",
         options=_options(local="本地 Agent", dsh="DeepSeek Harness"),
     ),
     _config(
@@ -734,15 +734,15 @@ CONFIGS = [
         "留空使用当前用户 .dsh，每轮时限使用整轮时限；"
         "permission：Agent 权限，sandbox 在沙箱内执行，越权操作需超管批准，"
         "可回复“全部允许”批准本轮后续请求；full 不使用沙箱且不再询问；"
-        "allow_tools：允许符合"
-        "当前授权的超管通过 QQ 操作 DSH 原生 Agent，不另加工具白名单。"
+        "allow_tools：允许当前超管和管理控制台从已开启的入口使用 DSH 原生 Agent，"
+        "不授予其他用户权限，也不限制 DSH 自身的宿主工具。"
         "桌面无需 API Key；sdk_bin 指向已安装 SDK，sdk_home 为独立宿主目录，"
         "sdk_provider 引用已配置的官方 DeepSeek 提供商，"
         "sdk_model、sdk_thinking 为新会话默认选择。"
         "SDK 原生 Agent 在 Bot 退出后继续运行；只停止转发，不补发旧消息。"
         "两种后端分别继承会话，不迁移或共用桌面运行目录。"
-        "超管 Agent 跨群和私聊共享历史，完整回复发到本轮触发位置，"
-        "群内回复可能包含此前私聊或工具读取的信息。",
+        "全体超管和管理控制台共享 Agent 历史，回复只发到本轮触发位置；"
+        "群内回复可能引用其他超管、私聊、控制台或工具读取的信息。",
         advanced=True,
         visible_when=_when("AGENT_RUNNER", "dsh"),
     ),

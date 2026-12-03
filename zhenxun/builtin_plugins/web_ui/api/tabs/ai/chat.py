@@ -503,12 +503,16 @@ async def update_chat_group(group_id: str, payload: GroupSettingPayload) -> Resu
             raise _persona_error(422, "knowledge_base_missing", "知识库不存在。")
     await AIChatGroup.save_setting(
         group_id,
-        active_probability=payload.active_probability,
         wake_words=words,
         model=(payload.model or "").strip() or None,
         voice_reply=payload.voice_reply,
         knowledge_bases=bases,
         disabled=None if payload.enabled else True,
+        **(
+            {"active_probability": payload.active_probability}
+            if "active_probability" in payload.model_fields_set
+            else {}
+        ),
     )
     for persona in await AIPersona.all():
         bound = group_id in (persona.group_ids or [])

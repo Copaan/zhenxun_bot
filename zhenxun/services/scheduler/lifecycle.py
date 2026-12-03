@@ -154,9 +154,10 @@ def _persistent_id(job_id: str) -> int | None:
 
 
 def _observe_core_job(event) -> None:
-    if event.code == EVENT_JOB_MISSED and (
-        schedule_id := _persistent_id(event.job_id)
-    ) is not None:
+    if (
+        event.code == EVENT_JOB_MISSED
+        and (schedule_id := _persistent_id(event.job_id)) is not None
+    ):
         task = asyncio.get_running_loop().create_task(_mark_missed(schedule_id))
         _MISSED_TASKS.add(task)
         task.add_done_callback(_MISSED_TASKS.discard)

@@ -124,56 +124,15 @@ def _management_context(request):
     return context
 
 
-async def _agent_targets(request) -> list[dict]:
-    """可选择 Agent 会话的归属：当前管理账号、已连接 Bot 的超级用户，以及已有
-    Agent 会话记录的 QQ 超管
+def _shared_caller(request, owner):
+    """会话管理只选择本实例的 Agent，不代替其他账号发起请求。"""
+    from zhenxun.services.ai.run import shared_agent
 
-    参数:
-        request: 当前请求
-
-    返回:
-        list[dict]: 归属，含 owner、label 与 caller
-    """
-    from .console import verified_personal_targets
-
-    callers = [("当前 WebUI 账号", _management_context(request).run.caller)]
-    callers.extend(
-        (f"QQ 超管 {caller.user_id} · Bot {caller.bot_id}", caller)
-        for caller in (await verified_personal_targets()).values()
-    )
-    targets: dict[str, dict] = {}
-    for label, caller in callers:
-        owner = DshSessions.owner_key(caller, "agent")
-        targets.setdefault(owner, {"owner": owner, "label": label, "caller": caller})
-    return list(targets.values())
-
-
-async def _target(request, owner: str | None) -> tuple[dict, list[dict]]:
-    """在可选归属中找到指定归属，未指定时为当前管理账号
-
-    参数:
-        request: 当前请求
-        owner: 归属键
-
-    返回:
-        tuple[dict, list[dict]]: 选中的归属与全部可选归属
-    """
-    from zhenxun.utils.atomic_json import AtomicJsonRecordError
-
-    try:
-        targets = await _agent_targets(request)
-    except AtomicJsonRecordError as exc:
+    if owner not in (None, shared_agent.OWNER):
         raise HTTPException(
-            409,
-            detail={
-                "code": "dsh_mapping_invalid",
-                "message": "会话映射损坏或不可读取，已阻止切换。",
-            },
-        ) from exc
-    for target in targets:
-        if owner in (None, target["owner"]):
-            return target, targets
-    raise HTTPException(404, detail={"message": "该超管不可选择，请刷新列表。"})
+            409, detail={"message": "不能为指定超管选择会话，请刷新页面。"}
+        )
+    return _management_context(request).run.caller
 
 
 @router.get("/dsh/sessions", dependencies=[authentication()], response_model=Result)
@@ -186,11 +145,12 @@ async def desktop_sessions(
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    target, targets = await _target(request, owner)
+    caller = _shared_caller(request, owner)
+    owner = DshSessions.owner_key(caller, "agent")
     settings = dsh_settings()
     list_error = None
     try:
-        items = await DshControl.list(settings, target["owner"])
+        items = await DshControl.list(settings, owner)
     except (DshUnavailable, RunInterrupted):
         items = []
         list_error = "已有会话列表暂不可读；新建会话将单独核验。"
@@ -209,12 +169,11 @@ async def desktop_sessions(
             finally:
                 await client.close()
         return Result.ok(selected)
-    current = DshSessions.for_settings(settings)._read()["owners"].get(target["owner"])
+    current = DshSessions.for_settings(settings)._read()["owners"].get(owner)
     reason, _, actions = await DshControl.inspect(settings, current, "agent")
     return Result.ok(
         {
-            "targets": [{"owner": t["owner"], "label": t["label"]} for t in targets],
-            "owner": target["owner"],
+            "owner": owner,
             "items": items,
             "list_error": list_error,
             "reason_code": reason,
@@ -233,14 +192,24 @@ async def choose_desktop_session(payload: DshSessionChoice, request: Request) ->
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    target, targets = await _target(request, payload.owner)
+    caller = _shared_caller(request, payload.owner)
+    settings = dsh_settings()
+
+    async def authorize():
+        if (
+            _shared_caller(request, payload.owner) != caller
+            or dsh_settings() != settings
+        ):
+            raise DshUnavailable("管理登录或 DSH 连接已变化，未切换。")
+
     try:
         selected = await DshControl.choose(
-            target["caller"],
-            dsh_settings(),
+            caller,
+            settings,
             payload.remote_id,
             payload.expected_revision,
             expected_remote_revision=payload.expected_remote_revision,
+            authorize=authorize,
         )
     except (DshUnavailable, RunInterrupted) as exc:
         raise HTTPException(
@@ -252,12 +221,6 @@ async def choose_desktop_session(payload: DshSessionChoice, request: Request) ->
                 else "无法确认 DSH 会话状态，请刷新后再选择。",
             },
         ) from exc
-    if target is not targets[0]:
-        logger.info(
-            f"WebUI 为 {target['label']} 选择了 DSH 会话 "
-            f"{payload.remote_id or '（新建）'}",
-            "WebUi",
-        )
     return Result.ok(
         selected,
         info="已选择原会话，保留桌面模型、思考等级和模式。"
@@ -282,6 +245,7 @@ class DshAuthorization(BaseModel):
 @router.get("/dsh/status", dependencies=[authentication()], response_model=Result)
 async def desktop_status() -> Result:
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+    from zhenxun.services.ai.run import shared_agent
     from zhenxun.services.ai.run.dsh_control import DshControl
 
     settings = dsh_settings()
@@ -299,7 +263,11 @@ async def desktop_status() -> Result:
                 if status.get("connected")
                 else ("offline", "宿主不可达，请先连接", [])
             )
-            item.update(reason_code=reason, allowed_actions=actions)
+            item.update(
+                reason_code=reason,
+                allowed_actions=actions,
+                shared=item["owner"] == shared_agent.OWNER,
+            )
             run_id = (item.get("inflight") or {}).get("run_id")
             active = session_manager.runs.get(run_id)
             item["local_running"] = bool(active and not active[1].done())

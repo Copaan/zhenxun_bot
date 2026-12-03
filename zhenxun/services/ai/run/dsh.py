@@ -28,6 +28,7 @@ from zhenxun.services.ai.core.messages import (
     UsageInfo,
     VideoPart,
 )
+from zhenxun.services.ai.run import dsh_claims, shared_agent
 from zhenxun.services.ai.run.dsh_desktop import DesktopClient, DshUnavailable
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 from zhenxun.services.log import logger
@@ -94,6 +95,13 @@ class DshSessions:
 
     FILE = DSH_PATH / "desktop-sessions.json"
     TRANSPORT = "desktop"
+    resetting: ClassVar[set[tuple[str, str]]] = set()
+
+    @classmethod
+    def check_reset(cls, owner: str) -> None:
+        """重置完成前不准入同一归属的新运行或切换。"""
+        if (cls.TRANSPORT, owner) in cls.resetting:
+            raise DshUnavailable("会话正在重置，未启动或切换对话。")
 
     @staticmethod
     def for_settings(settings):
@@ -153,8 +161,6 @@ class DshSessions:
     def mapping_caller(context, mode: str):
         """普通定时聊天按目标归属历史，授权与用量仍取真实创建者。"""
         caller = context.run.caller
-        if mode == "agent" and caller and caller.source == "webui":
-            return context.state.get("_personal_owner", caller)
         if mode == "chat" and caller and caller.source == "task":
             return context.state.get("_dsh_chat_target", caller)
         address = context.state.get("_chat_address")
@@ -166,6 +172,15 @@ class DshSessions:
 
     @staticmethod
     def owner_key(caller, mode: str) -> str:
+        """共享 Agent 不使用发起人作为会话归属，普通聊天仍按目的地隔离。"""
+        if mode == "agent":
+            if not caller or caller.source not in {"qq", "webui"} or not caller.user_id:
+                raise DshUnavailable("无法确认共享 Agent 发起来源。")
+            return shared_agent.OWNER
+        return DshSessions.actor_key(caller, mode)
+
+    @staticmethod
+    def actor_key(caller, mode: str) -> str:
         """按调用者身份与模式计算会话所有者
 
         参数:
@@ -177,6 +192,11 @@ class DshSessions:
         """
         if caller is None or not caller.user_id:
             raise DshUnavailable("无法确认 DSH 会话发起人。")
+        return DshSessions.address_key(caller, mode)
+
+    @staticmethod
+    def address_key(caller, mode: str) -> str:
+        """计算持久化地址的归属键；群映射无需记录最初发言者。"""
         scene = (
             ["user", caller.user_id]
             if mode == "agent" or not caller.group_id
@@ -195,11 +215,14 @@ class DshSessions:
     def route(cls, context, mode: str, persona_key: str) -> dict:
         caller = cls.mapping_caller(context, mode)
         owner = cls.owner_key(caller, mode)
+        cls.check_reset(owner)
 
         def edit(data):
             item = data["owners"].get(owner)
+            if mode == "agent" and item and not dsh_claims.verified(cls, item):
+                raise DshUnavailable("共享 Agent 的会话归属无法核验，未提交。")
             address = context.state.get("_chat_address")
-            if address and address.platform == "qq_api":
+            if address and address.platform == "qq_api" and mode == "chat":
                 from dataclasses import replace
 
                 event = context.get_event()
@@ -234,15 +257,9 @@ class DshSessions:
                     raise DshUnavailable(
                         "旧会话的归属或运行结果待核验，请在会话管理中确认。"
                     )
-            input_id = context.state.get("_dsh_input_id")
-            if input_id and any(
-                (row.get("unresolved_run") or row.get("inflight") or {}).get("input_id")
-                == input_id
-                or row.get("overflow_input") == input_id
-                for row in [*data["archives"], item or {}]
-                if row.get("owner") == owner
-            ):
-                raise DshUnavailable("这条输入已有运行收据，未重复提交。")
+            dsh_claims.check_input(
+                data, owner, mode, context.state.get("_dsh_input_id")
+            )
             if (
                 item
                 and item.get("inflight")
@@ -250,6 +267,11 @@ class DshSessions:
             ):
                 item["quarantined"] = "previous_boot_interrupted"
             if item is None:
+                if mode == "agent" and any(
+                    row.get("mode") == mode
+                    for row in [*data["archives"], *data["owners"].values()]
+                ):
+                    raise DshUnavailable("已有 Agent 会话尚未接管，未新建。")
                 remote = "zx-" + uuid.uuid4().hex
                 item = {
                     "transport": cls.TRANSPORT,
@@ -303,6 +325,7 @@ class DshSessions:
         mode: str,
         *,
         previous: dict | None,
+        target_records: list | None = None,
     ) -> dict:
         """按可信所有者和模式切换映射，普通聊天只复用自身记录。"""
         if mode not in PRESETS:
@@ -312,6 +335,7 @@ class DshSessions:
             if previous and caller is None
             else cls.owner_key(caller, mode)
         )
+        cls.check_reset(owner)
         remote_id = selected["remote_id"] if selected else "zx-" + uuid.uuid4().hex
 
         def edit(data):
@@ -321,6 +345,21 @@ class DshSessions:
                 or (current["revision"] if current else 0) != expected_revision
             ):
                 raise DshUnavailable("会话映射已变化，请重新选择。")
+            if mode == "agent":
+                if owner != shared_agent.OWNER or (
+                    current
+                    and (
+                        not dsh_claims.verified(cls, current)
+                        or dsh_claims.blocked(current)
+                    )
+                ):
+                    raise DshUnavailable("当前 Agent 的归属或收据待核验。")
+                if selected:
+                    observed = dsh_claims.records_for(data, remote_id)
+                    if observed != target_records:
+                        raise DshUnavailable("所选 Agent 的归属已变化，请刷新。")
+                    if observed:
+                        return dsh_claims.adopt(data, observed, current, cls)
             for item in [*data["archives"], *data["owners"].values()]:
                 if item["remote_id"] == remote_id and item["owner"] != owner:
                     raise DshUnavailable("该会话已分配给其他用户。")
@@ -418,6 +457,10 @@ class DshSessions:
                 for key in ("preset_revision", "sdk_home"):
                     if key in owned:
                         item[key] = owned[key]
+            if selected and mode == "agent":
+                for key in ("desktop_home", "sdk_home", "home_identity"):
+                    if key in selected:
+                        item[key] = selected[key]
             data["owners"][owner] = item
             return dict(item)
 
@@ -432,14 +475,7 @@ class DshSessions:
             current[key] != item[key] for key in ("local_id", "remote_id", "revision")
         ):
             raise DshUnavailable("会话已新开或重置，请重新提问。")
-        if input_id and any(
-            (row.get("inflight") or row.get("unresolved_run") or {}).get("input_id")
-            == input_id
-            or row.get("overflow_input") == input_id
-            for row in [current, *data["archives"]]
-            if row.get("owner") == item["owner"]
-        ):
-            raise DshUnavailable("这条输入已有运行收据，未重复提交。")
+        dsh_claims.check_input(data, item["owner"], item["mode"], input_id)
         item.update(current)
 
     @classmethod
@@ -522,6 +558,9 @@ class DshSessions:
                         raise DshUnavailable("运行停止尚未确认，不能重置会话。")
                     data["archives"].append({**item, "archive_reason": "unmapped"})
                     del data["owners"][owner]
+                    return
+            if previous is not None:
+                raise DshUnavailable("会话已解除或切换，未操作后续映射。")
 
         cls._mutate(edit)
 
@@ -1289,8 +1328,11 @@ class DshRuntime:
                         await recover("desktop_restarted")
             workspace = (
                 Path(binding["cwd"])
-                if binding.get("inherited")
-                else DSH_PATH / "workspaces" / binding["owner"]
+                if binding.get("cwd")
+                and (binding.get("inherited") or binding.get("origin_owner"))
+                else DSH_PATH
+                / "workspaces"
+                / binding.get("origin_owner", binding["owner"])
             )
             group = None
             if binding["mode"] == "chat" and not binding.get("inherited"):

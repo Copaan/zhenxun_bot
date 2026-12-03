@@ -502,7 +502,7 @@ class AIChatManager:
             message: 消息
             proactive: 本轮主动插话占用，定向对话为空
             conversation_id: 当前对话id
-            personal: 是否为个人 Agent 会话
+            personal: 是否为实例共享 Agent 会话
 
         返回:
             tuple[UniMessage, str | None] | None: 最终消息与消息id，不处理时为空
@@ -786,19 +786,23 @@ class AIChatManager:
         context = RunContext(deps=NoneBotDeps(bot=bot, event=event))
         bind_source(context, "qq" if proactive is None else "interject")
         personal = await Conversations.personal(context, entry)
-        snapshot = await Conversations.snapshot(personal or entry)
-        owner = context.run.caller if personal else None
-        effective = await Conversations.resolve(
-            snapshot["scene_id"], snapshot, owner=owner
+        from ._runner import agent_runner
+
+        runner = agent_runner()
+        snapshot = await Conversations.snapshot(
+            personal or entry, activate=not personal or runner == "local"
         )
-        if effective["effective"]["disabled"]:
+        effective = await Conversations.resolve(snapshot["scene_id"], snapshot)
+        if (
+            effective["effective"]["disabled"]
+            or effective["effective"]["runner"] != runner
+        ):
             return
         if personal and await Conversations.disabled(entry):
             return
         context.session_id = context.session.session_id = snapshot["session_id"]
         context.state["_entry_scene"] = entry
         context.state["_personal_scene"] = personal
-        context.state["_personal_owner"] = owner
         context.state["_conversation"] = snapshot
         context.state["_scene_configuration"] = effective
         if group_id := context.get_group_id():
@@ -811,11 +815,22 @@ class AIChatManager:
             )
         from ._safety import SessionLimit
 
+        claimed = False
+        if personal and (ident := source_message_id(event)) is not None:
+            claimed = await session_manager.claim_qq_input(context, entry, str(ident))
+            if not claimed:
+                return
         if SessionLimit.personal_full(personal):
             from ._reply import reply_to_event
 
+            if claimed:
+                from zhenxun.models.ai_agent_run import AIAgentRun
+
+                await AIAgentRun.filter(
+                    run_id=context.run.run_id, status="queued"
+                ).update(status="skipped")
             await reply_to_event(
-                bot, event, UniMessage.text("个人 Agent 队列已满，请稍后再试。")
+                bot, event, UniMessage.text("共享 Agent 队列已满，请稍后再试。")
             )
             return
         session_manager.register(context)
@@ -876,7 +891,7 @@ class AIChatManager:
         group_id = ContextUtils.extract_group_id(deps)
         snapshot = context.state["_conversation"]
         await Conversations.check(snapshot)
-        session_id = snapshot["session_id"]
+        session_id = snapshot["session_id"] or snapshot["scene_id"]
         revision = session_manager.revision(session_id)
         admitted = await cls._admit(
             bot,
@@ -931,7 +946,15 @@ class AIChatManager:
         accepted_runner = context.state["_scene_configuration"]["effective"]["runner"]
         if accepted_runner == "dsh":
             context.state["_dsh_input_id"] = (
-                [group_id, user_id, str(message_id)] if message_id is not None else None
+                [
+                    context.run.caller.platform,
+                    context.run.caller.bot_id,
+                    group_id,
+                    user_id,
+                    str(message_id),
+                ]
+                if message_id is not None
+                else None
             )
             try:
                 await select_dsh_session(context, persona)
@@ -989,7 +1012,6 @@ class AIChatManager:
             context.state["_scene_configuration"] = await Conversations.resolve(
                 snapshot["scene_id"],
                 snapshot,
-                owner=context.state.get("_personal_owner"),
             )
             runner = context.state["_scene_configuration"]["effective"]["runner"]
             if runner != accepted_runner:
@@ -1217,24 +1239,16 @@ class AIChatManager:
 
     @classmethod
     async def reset(cls, session_id: str) -> None:
-        """停止会话中的对话，清空短期对话记忆、整理进度与 dsh 会话映射，群聊会话
-        同时不再看到此前的群消息；已经形成的长期记忆保留
+        """停止会话，清空短期对话与整理进度，保留已形成的长期记忆
 
         参数:
             session_id: 会话id
         """
-        from zhenxun.services.ai.run.dsh import DshSessions, SdkSessions
-
         from ._memory import Memory
 
         session_manager.invalidate(session_id)
         await cls.stop(session_id)
-        DshSessions.reset(session_id)
-        SdkSessions.reset(session_id)
         await Memory.reset(session_id)
-        bot_id, group_id, _ = parse_session(session_id)
-        if group_id and not session_id.startswith("ai_chat:dsh:"):
-            ChatBuffer.reset(bot_id, group_id)
         if backend := chat_backend(cls.get_agent(None).memory_config):
             await backend.clear(session_id)
 

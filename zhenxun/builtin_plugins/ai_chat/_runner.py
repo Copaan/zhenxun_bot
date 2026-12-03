@@ -196,19 +196,39 @@ async def select_dsh_session(context: RunContext, persona: AIPersona | None) -> 
     """在排队前绑定所有者与模式，回复位置仍由本轮上下文持有。"""
     mode = await dsh_mode(context, persona)
     if context.state.get("_personal_scene") and mode != "agent":
-        raise LLMException("当前 DSH 权限或人设不允许个人 Agent，未进入普通聊天。")
+        raise LLMException("当前 DSH 权限或人设不允许共享 Agent，未进入普通聊天。")
     key = f"{persona.id}:{persona.updated_at.isoformat()}" if persona else ""
-    return DshSessions.for_settings(dsh_settings()).route(context, mode, key)
+    settings = dsh_settings()
+    if mode == "agent":
+        from zhenxun.services.ai.run.dsh_control import DshControl
+
+        from ._sessions import Conversations
+
+        async def authorize():
+            caller = context.run.caller
+            entry = context.state["_entry_scene"]
+            allowed = (
+                await Conversations.owner_entry(None, entry)
+                if caller.source == "webui"
+                else await Conversations.personal(context, entry)
+            )
+            if (
+                not allowed
+                or agent_runner() != "dsh"
+                or dsh_settings() != settings
+                or (await dsh_mode(context, persona) != "agent")
+            ):
+                raise LLMException("共享入口、执行器或权限已变化，未接管。")
+
+        return await DshControl.route_agent(context, settings, key, authorize)
+    return DshSessions.for_settings(settings).route(context, mode, key)
 
 
-def scene_session(context: RunContext, snapshot: dict, runner: str) -> str:
-    """读取命令已绑定的历史，不创建映射或改用另一个执行器的历史。"""
-    if runner == "dsh":
-        records = DshSessions.for_settings(dsh_settings())
-        mode = "agent" if context.state.get("_personal_scene") else "chat"
-        item = records._read()["owners"].get(records.owner(context, mode))
-        return item["local_id"] if item else ""
-    return snapshot["session_id"] or ""
+def scene_binding(context: RunContext, settings: DshSettings) -> dict | None:
+    """只读当前入口对应的 DSH 映射，不接管候选或启动宿主。"""
+    records = DshSessions.for_settings(settings)
+    mode = "agent" if context.state.get("_personal_scene") else "chat"
+    return records._read()["owners"].get(records.owner(context, mode))
 
 
 async def _run_dsh(
@@ -272,6 +292,9 @@ async def _run_dsh(
                     if reply in APPROVE_ALL:
                         context.state["_dsh_approve_all"] = True
                     allowed = reply in APPROVE_ONCE | APPROVE_ALL
+                    if allowed:
+                        PermissionUtils.ensure_current(context)
+                        allowed = await PermissionUtils.check_superuser(context)
         decision = (f"自动允许{how}" if how else "允许") if allowed else "拒绝"
         logger.info(
             f"dsh 请求使用 {tool}: {decision}",
@@ -645,7 +668,7 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
     参数:
         context: 运行上下文
         argument: 子命令与参数
-        current_mode: 普通会话命令使用群共享或私聊当前模式，否则管理个人 Agent
+        current_mode: 普通会话命令允许管理本群，专属命令只在私聊管理会话
 
     返回:
         str: 执行结果
@@ -659,12 +682,12 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
     records = DshSessions.for_settings(settings)
     group = context.get_group_id()
     if group and not current_mode and action not in {"", "status"}:
+        if action in {"model", "thinking", "mode"}:
+            raise ValueError(
+                "此群入口不能修改本群原生选择；/sid 可查看上次确认的群模型。"
+            )
         raise ValueError(AGENT_PRIVATE)
-    mode = (
-        "agent"
-        if not current_mode or (not group and context.state.get("_personal_scene"))
-        else "chat"
-    )
+    mode = "agent" if not group and context.state.get("_personal_scene") else "chat"
     if mode == "agent":
         await require_admin(context)
     owner = records.owner(context, mode)
@@ -680,7 +703,12 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
             "此 DSH 操作不接受名称、分页或额外目标；请使用完整会话 ID 切换。"
         )
     if action == "ls":
-        rows = await DshControl.list(settings, owner, mode=mode)
+        from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+
+        try:
+            rows = await DshControl.list(settings, owner, mode=mode)
+        except DshUnavailable:
+            return "暂不能读取 DSH 会话清单；请检查宿主连接。未创建或更改会话。"
         return (
             "\n".join(
                 f"{r['remote_id']} · {r['title']} · {r.get('model') or '继承'}"
@@ -690,18 +718,26 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
         )
     if action in {"new", "switch"}:
         if action == "switch" and not value:
-            raise ValueError("请提供 /ai dsh ls 中的完整会话 ID。")
+            raise ValueError("请提供当前场景 /ai ls 中的完整会话 ID。")
+
+        async def authorize_choice():
+            from ._sessions import Conversations
+
+            if agent_runner() != "dsh" or dsh_settings() != settings:
+                raise ValueError("执行器已变化，未切换会话。")
+            if not group and bool(
+                await Conversations.personal(context, context.state["_entry_scene"])
+            ) != (mode == "agent"):
+                raise ValueError("本人入口或超管资格已变化，未切换会话。")
+
         selected = await DshControl.choose(
-            context.run.caller,
+            records.mapping_caller(context, mode),
             settings,
             value if action == "switch" else None,
             current["revision"] if current else 0,
             mode=mode,
+            authorize=authorize_choice,
         )
-        if action == "new" and context.get_group_id():
-            from ._buffer import ChatBuffer
-
-            ChatBuffer.reset(context.get_bot().self_id, context.get_group_id())
         if action == "new" and group and current_mode:
             return "已新建本群共享对话。旧对话和长期记忆保留。"
         return (
@@ -711,9 +747,13 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
     if not current:
         raise ValueError("请先新建或选择 DSH 会话。")
     if action in {"reset", "archive"}:
-        await DshControl.release(settings, current, archive=action == "archive")
-        if action == "reset":
-            await AIChatManager.reset(current["local_id"])
+        await DshControl.release(
+            settings,
+            current,
+            archive=action == "archive",
+            clear_history=action == "reset",
+            caller=records.mapping_caller(context, mode),
+        )
         return "已解除关联；远端历史未删除。"
     if action in {"model", "thinking", "mode"}:
         return await DshControl.parameter(settings, current, action, value)

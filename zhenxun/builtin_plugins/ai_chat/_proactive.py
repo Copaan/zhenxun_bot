@@ -203,8 +203,8 @@ class Proactive:
             Settings | None: 生效的设置
         """
         setting, group = await group_config(group_id)
-        mode = group.mode or _cfg("PROACTIVE_MODE", "probability")
-        if mode not in ("probability", "listen"):
+        cfg = cls.effective(setting, group)
+        if cfg.mode == "off":
             return None
         from zhenxun.services.platform_identity import scoped_group_id
         from zhenxun.utils.platform import PlatformUtils
@@ -222,15 +222,19 @@ class Proactive:
             if scene
             else bool(setting and setting.disabled)
         )
-        if disabled:
-            return None
+        return None if disabled else cfg
+
+    @staticmethod
+    def effective(setting, group: ProactiveConfig) -> Settings:
+        """计算实际用于判断插话的模式、概率和限额，不改变配置。"""
+        mode = group.mode or _cfg("PROACTIVE_MODE", "probability")
         probability = (
             setting.active_probability
             if setting and setting.active_probability is not None
             else _cfg("ACTIVE_PROBABILITY", 0.0)
         )
         return Settings(
-            mode=mode,
+            mode=mode if mode in ("listen", "probability") else "off",
             probability=float(probability or 0),
             cooldown=group.cooldown
             if group.cooldown is not None
@@ -240,6 +244,92 @@ class Proactive:
             else int(_cfg("PROACTIVE_DAILY_COUNT", 0)),
             daily_tokens=group.daily_tokens or 0,
         )
+
+    @classmethod
+    async def configure(cls, group_id: str, patch: ProactiveConfig, *, enable=False):
+        """合并显式修改的群设置；关闭时保留可恢复模式，只在明确开启时补足概率。"""
+        from ._sessions import Conversations
+
+        async with Conversations.locked(f"proactive:{group_id}"):
+            setting, group = await group_config(group_id)
+            values = dict((setting.proactive if setting else None) or {})
+            changes = patch.model_dump(exclude_unset=True)
+            cfg = cls.effective(setting, group)
+            active = ("listen", "probability")
+            if enable:
+                modes = (
+                    cfg.mode,
+                    values.get("_resume_mode"),
+                    _cfg("PROACTIVE_MODE", "probability"),
+                )
+                changes["mode"] = next((m for m in modes if m in active), "probability")
+            fields = {}
+            if "mode" in changes:
+                selected = changes["mode"]
+                if selected == "off" and cfg.mode in active:
+                    values["_resume_mode"] = cfg.mode
+                elif selected != "off":
+                    values.pop("_resume_mode", None)
+                if (
+                    selected == "probability"
+                    and (enable or selected != group.mode)
+                    and cfg.probability <= 0
+                ):
+                    fields["active_probability"] = (
+                        None if float(_cfg("ACTIVE_PROBABILITY", 0) or 0) > 0 else 0.01
+                    )
+            for key, value in changes.items():
+                if value is None:
+                    values.pop(key, None)
+                else:
+                    values[key] = value
+            if fields or values != ((setting.proactive if setting else None) or {}):
+                await AIChatGroup.save_setting(
+                    group_id, proactive=values or None, **fields
+                )
+
+    @classmethod
+    async def describe(
+        cls, group_id: str, *, bot_id="", scope="", disabled=None, blockers=()
+    ) -> dict:
+        """说明群策略及当前可核验的阻断，不占用插话或消耗预算。"""
+        setting, group = await group_config(group_id)
+        cfg = cls.effective(setting, group)
+        mode_source = "本群" if group.mode else "全局"
+        probability_source = (
+            "本群" if setting and setting.active_probability is not None else "全局"
+        )
+        label = {"off": "关闭", "listen": "监听", "probability": "概率"}[cfg.mode]
+        reasons = list(blockers)
+        if disabled is None:
+            disabled = bool(setting and setting.disabled)
+        if disabled:
+            reasons.append("场景 AI 已关闭")
+        if cfg.mode == "probability" and cfg.probability <= 0:
+            reasons.append("触发概率为零")
+        if cfg.mode != "off":
+            if reason := await cls.blocked(bot_id, group_id, cfg, scope):
+                reasons.append(reason)
+        summary = f"本群主动对话：{label}（{mode_source}）"
+        if cfg.mode == "probability":
+            summary += (
+                f"；进入插话判断的概率 {cfg.probability * 100:g}%"
+                f"（{probability_source}，不保证发言）"
+            )
+        elif cfg.mode == "listen":
+            summary += "；监听判断不使用概率"
+        reasons = list(dict.fromkeys(reasons))
+        if reasons:
+            summary += "；当前限制：" + "、".join(reasons)
+        return {
+            "mode": cfg.mode,
+            "mode_source": mode_source,
+            "probability": cfg.probability,
+            "probability_source": probability_source,
+            "blockers": reasons,
+            "summary": summary,
+            "cooldown": cfg.cooldown,
+        }
 
     @classmethod
     async def _load_today(cls) -> None:
@@ -376,6 +466,17 @@ class Proactive:
             cls._states[key].unanswered = 0
 
     @classmethod
+    def reset_background(cls, bot: str, group: str) -> None:
+        """丢弃旧背景触发的待判断消息与插话占用，保留冷却和预算。"""
+        for (scope, bot_id, group_id), state in cls._states.items():
+            if (bot_id, group_id) == (bot, group):
+                state.pending = 0
+                claim = cls._inflight.get((scope, group))
+                if claim and claim.bot == bot:
+                    claim.yielded = True
+                    cls.release(claim)
+
+    @classmethod
     def current(cls, claim: Interjection) -> bool:
         """检查该轮是否仍拥有有效的群占用。"""
         return (
@@ -463,7 +564,7 @@ class Proactive:
             return "已达本群今日预算"
         if total and total_used >= total:
             return "已达全局今日预算"
-        st = cls.state(bot_id, group_id, scope)
+        st = cls._states.get((scope, bot_id, group_id)) or GroupState()
         now = time.monotonic()
         key = (scope, group_id)
         active = cls._inflight.get(key)
@@ -496,6 +597,9 @@ class Proactive:
         返回:
             Interjection | None: 已认领的插话或不插话
         """
+        epoch = ChatBuffer.boundary(bot.self_id, group_id)
+        if trigger and trigger.sequence and trigger.sequence <= epoch:
+            return None
         cfg = await cls.settings(group_id, bot)
         if cfg is None:
             return None
@@ -520,6 +624,8 @@ class Proactive:
         try:
             if reason := await cls.blocked(bot.self_id, group_id, cfg, scope):
                 logger.debug(f"跳过主动插话: {reason}", MODULE, group_id=group_id)
+                return None
+            if ChatBuffer.boundary(bot.self_id, group_id) != epoch:
                 return None
             key = (scope, group_id)
             claim = cls._inflight[key] = Interjection(

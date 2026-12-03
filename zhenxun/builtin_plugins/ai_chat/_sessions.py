@@ -12,6 +12,7 @@ from tortoise.transactions import in_transaction
 from zhenxun.models.ai_chat_conversation import AIChatConversation
 from zhenxun.models.ai_chat_scene import AIChatScene
 from zhenxun.models.ai_persona import AIPersona
+from zhenxun.services.ai.run import shared_agent
 
 
 def scene_key(session_id: str) -> str:
@@ -30,12 +31,12 @@ class Conversations:
     _changing: ClassVar[set[str]] = set()
 
     @staticmethod
-    def personal_scene(owner) -> str:
-        """按平台、Bot 和经验证的超管确定个人对话归属。"""
+    def entry_member(owner) -> str:
+        """按原平台、Bot、超管键识别入口成员，不作为对话归属。"""
         from zhenxun.services.ai.run.dsh import DshSessions
 
         return (
-            f"ai_chat:{owner.bot_id}:personal:{DshSessions.owner_key(owner, 'agent')}"
+            f"ai_chat:{owner.bot_id}:personal:{DshSessions.actor_key(owner, 'agent')}"
         )
 
     @classmethod
@@ -57,9 +58,12 @@ class Conversations:
     @classmethod
     async def owner_entry(cls, owner, entry, enabled=None):
         """读写可信所有者的入口设置，不变更当前对话。"""
-        scene = cls.personal_scene(owner)
+        console = entry.startswith("webui_entry:")
+        if console != (owner is None):
+            raise ValueError("不能为其他身份修改此入口。")
+        member = shared_agent.SCENE if console else cls.entry_member(owner)
         async with cls.locked(entry):
-            if entry.startswith("webui_entry:"):
+            if console or enabled is None:
                 row = await AIChatScene.get_or_none(scene_id=entry)
                 if not row and enabled:
                     row, _ = await AIChatScene.get_or_create(
@@ -71,17 +75,22 @@ class Conversations:
                 )
             settings = dict(row.settings or {}) if row else {}
             owners = set(settings.get("_personal_entries", []))
-            if enabled is not None and (scene in owners) != enabled:
+            active = bool(owners) if console else member in owners
+            if enabled is not None and active != enabled:
                 if enabled:
-                    owners.add(scene)
+                    owners.add(member)
+                elif console:
+                    owners.clear()
                 else:
-                    owners.discard(scene)
+                    owners.discard(member)
                 settings["_personal_entries"] = sorted(owners)
                 if not await AIChatScene.filter(
                     id=row.id, revision=row.revision
                 ).update(settings=settings, revision=row.revision + 1):
                     raise ConversationConflict("入口设置已变化，请重新读取。")
-        return scene if scene in owners else None
+        return (
+            shared_agent.SCENE if (enabled if enabled is not None else active) else None
+        )
 
     @classmethod
     async def inherit_group_stop(cls, scene: str, legacy: str, group: str) -> None:
@@ -139,7 +148,7 @@ class Conversations:
         return bool(setting and setting.disabled)
 
     @staticmethod
-    async def base(scene: str, owner=None) -> tuple[dict, dict]:
+    async def base(scene: str) -> tuple[dict, dict]:
         """读取群、用户绑定及全局默认，不修改共享配置。"""
         from zhenxun.models.ai_chat_group import AIChatGroup
         from zhenxun.services.ai.llm.manager import get_default_model
@@ -148,8 +157,8 @@ class Conversations:
         from ._runner import agent_runner
 
         _, group, user = parse_session(scene)
-        if owner is not None and scene == Conversations.personal_scene(owner):
-            user = owner.user_id
+        if scene == shared_agent.SCENE:
+            group = user = None
         setting = await AIChatGroup.get_setting(group) if group else None
         persona = await AIPersona.get_for_scene(group, user)
         values = {
@@ -184,11 +193,10 @@ class Conversations:
         snapshot: dict | None = None,
         *,
         inspect_policy: bool = False,
-        owner=None,
     ) -> dict:
         """返回覆盖、继承和有效值；停用保护由入口另行核验。"""
         snapshot = snapshot or await cls.snapshot(scene, create=False)
-        inherited, legacy = await cls.base(scene, owner)
+        inherited, legacy = await cls.base(scene)
         overrides = {
             key: value
             for key, value in snapshot["settings"].items()
@@ -232,7 +240,9 @@ class Conversations:
                 key: "scene" if key in overrides else "inherited" for key in inherited
             },
             "blockers": blockers,
-            "scope": "聊天、主动插话及目标场景的 AI 计划",
+            "scope": "实例共享 Agent 的定向请求，不含主动插话或 AI 计划"
+            if scene == shared_agent.SCENE
+            else "聊天、主动插话及目标场景的 AI 计划",
             "policy_note": "封禁、群插件授权和账号连接在实际执行时继续核验",
             "capabilities": {
                 "local_model_selection": effective["runner"] == "local",
@@ -335,18 +345,21 @@ class Conversations:
 
     @classmethod
     async def _current(cls, scene: str, *, create: bool, activate: bool = True):
+        from . import _shared_sessions
+
+        shared = scene == shared_agent.SCENE
         row = await AIChatScene.get_or_none(scene_id=scene)
         if row is None and create:
             async with in_transaction() as db:
                 row, fresh = await AIChatScene.get_or_create(
                     scene_id=scene,
                     defaults={
-                        "current_id": scene,
+                        "current_id": None if shared else scene,
                         "settings": {"_scope_version": 1, "_execution_revision": 0},
                     },
                     using_db=db,
                 )
-                if fresh:
+                if fresh and not shared:
                     await AIChatConversation.get_or_create(
                         session_id=scene, defaults={"scene_id": scene}, using_db=db
                     )
@@ -360,6 +373,8 @@ class Conversations:
             else None
         )
         if row.current_id and item is None:
+            if shared:
+                raise ConversationConflict("共享会话指向的历史不可核验，未替换对话。")
             # 当前对话已删除或归档时视为没有活跃对话
             changed = await AIChatScene.filter(id=row.id, revision=row.revision).update(
                 current_id=None, revision=row.revision + 1
@@ -383,10 +398,38 @@ class Conversations:
                     raise ConversationConflict("场景迁移期间发生变更，请重试。")
             row.settings, row.revision = settings, row.revision + 1
         if item is None and create and activate:
+            candidate = None
+            source = None
+            if shared:
+                if not row.settings.get("_shared_local_selected"):
+                    candidate = await _shared_sessions.newest()
+                elif await AIChatConversation.filter(
+                    scene_id__contains=":personal:"
+                ).exists():
+                    raise ConversationConflict(
+                        "没有当前共享对话，请选择已有对话或新建。"
+                    )
+                if candidate:
+                    source = await AIChatScene.get_or_none(scene_id=candidate.scene_id)
+                    await _shared_sessions.idle(candidate.session_id)
             async with in_transaction() as db:
-                item = await AIChatConversation.create(
+                if candidate:
+                    await _shared_sessions.transfer(db, candidate, source)
+                item = candidate or await AIChatConversation.create(
                     session_id=cls._new_id(scene), scene_id=scene, using_db=db
                 )
+                if shared:
+                    row.settings["_shared_local_selected"] = True
+                    if source:
+                        row.settings = {
+                            **{
+                                k: v
+                                for k, v in (source.settings or {}).items()
+                                if k
+                                in {"persona_id", "model", "tts", "stt", "disabled"}
+                            },
+                            **row.settings,
+                        }
                 changed = (
                     await AIChatScene.filter(
                         id=row.id, revision=row.revision, current_id=None
@@ -409,23 +452,44 @@ class Conversations:
         return row, item
 
     @classmethod
-    async def current(cls, scene: str, *, create: bool = True):
+    async def current(cls, scene: str, *, create: bool = True, activate: bool = True):
         async with cls.locked(scene):
-            return await cls._current(scene, create=create)
+            return await cls._current(scene, create=create, activate=activate)
 
     @classmethod
-    async def snapshot(cls, scene: str, *, create: bool = True) -> dict:
-        row, item = await cls.current(scene, create=create)
+    async def snapshot(
+        cls, scene: str, *, create: bool = True, activate: bool = True
+    ) -> dict:
+        row, item = await cls.current(scene, create=create, activate=activate)
         if row is None and not create:
             from zhenxun.models.ai_chat_message import AIChatMessage
 
             if await AIChatMessage.filter(session_id=scene).exists():
                 row, item = await cls.current(scene)
+        return cls._snapshot(scene, row, item)
+
+    @classmethod
+    async def inspect(cls, scene: str) -> dict:
+        """只读当前指向，不迁移旧场景、不接管候选、不修复失效记录。"""
+        async with cls.locked(scene):
+            row = await AIChatScene.get_or_none(scene_id=scene)
+            item = (
+                await AIChatConversation.get_or_none(
+                    scene_id=scene, session_id=row.current_id, archived=False
+                )
+                if row and row.current_id
+                else None
+            )
+        return cls._snapshot(scene, row, item)
+
+    @staticmethod
+    def _snapshot(scene, row, item) -> dict:
         return {
             "scene_id": scene,
             "session_id": item.session_id if item else None,
             "revision": row.revision if row else 0,
             "name": item.name if item else None,
+            "invalid_pointer": bool(row and row.current_id and item is None),
             "settings": dict(row.settings or {}) if row else {},
             "execution_revision": (row.settings or {}).get("_execution_revision", 0)
             if row
@@ -455,6 +519,8 @@ class Conversations:
             if persona is None:
                 raise ConversationConflict("本对话的人设已停用或删除，请重新选择。")
             return persona
+        if snapshot.get("scene_id") == shared_agent.SCENE:
+            group = user = None
         return await AIPersona.get_for_scene(group, user)
 
     @staticmethod
@@ -495,6 +561,7 @@ class Conversations:
         name: str | None = None,
         expected_revision: int | None = None,
         settings: dict | None = None,
+        authorize=None,
     ) -> dict:
         """比较场景修订后修改对话；删除仅移除短期数据，保留审计和长期记忆。"""
         if action not in {
@@ -510,16 +577,37 @@ class Conversations:
             raise ValueError("不支持的会话操作。")
         if settings is not None:
             await cls.validate(settings)
+        from . import _shared_sessions
+
+        shared = scene == shared_agent.SCENE
+        if _shared_sessions.LEGACY.fullmatch(scene):
+            raise ConversationConflict("请在共享 Agent 中选择旧会话后操作。")
         async with cls.locked(scene):
             try:
                 row, current = await cls._current(scene, create=True, activate=False)
                 if expected_revision is not None and row.revision != expected_revision:
                     raise ConversationConflict("对话已变化，请刷新后重试。")
                 item = current
+                source = None
                 if target is not None:
                     item = await AIChatConversation.get_or_none(
                         session_id=target, scene_id=scene
                     )
+                    if item is None and shared and action in {"switch", "unarchive"}:
+                        item = next(
+                            (
+                                i
+                                for i in await _shared_sessions.candidates(
+                                    archived=action == "unarchive"
+                                )
+                                if i.session_id == target
+                            ),
+                            None,
+                        )
+                        if item:
+                            source = await AIChatScene.get_or_none(
+                                scene_id=item.scene_id
+                            )
                     if item is None:
                         raise ConversationConflict("对话不存在或不属于当前场景。")
                 if item is None and action != "new" and action != "configure":
@@ -550,7 +638,13 @@ class Conversations:
                 )
                 if execution_change:
                     cls._changing.add(scene)
-                if current and (
+                if shared:
+                    await _shared_sessions.idle(
+                        *(i.session_id for i in (current, item) if i is not None)
+                    )
+                    if authorize:
+                        await authorize()
+                elif current and (
                     action in {"new", "switch", "configure"}
                     or (
                         item.session_id == row.current_id
@@ -566,6 +660,8 @@ class Conversations:
                     await AIChatManager.reset(item.session_id)
                 async with in_transaction() as db:
                     active = row.current_id
+                    if source:
+                        await _shared_sessions.transfer(db, item, source)
                     if action == "new":
                         item = await AIChatConversation.create(
                             scene_id=scene,
@@ -613,6 +709,8 @@ class Conversations:
                             }
                     if execution_change:
                         row.settings["_execution_revision"] += 1
+                    if shared and (action in {"new", "switch"} or source):
+                        row.settings["_shared_local_selected"] = True
                     changed = (
                         await AIChatScene.filter(id=row.id, revision=row.revision)
                         .using_db(db)
@@ -624,12 +722,16 @@ class Conversations:
                     )
                     if not changed:
                         raise ConversationConflict("对话已被另一操作修改，请刷新。")
-                if action == "new":
+                if not shared and (
+                    action == "new" or (action == "reset" and execution_change)
+                ):
                     from ._buffer import ChatBuffer
                     from ._data_source import parse_session
 
                     bot_id, group_id, _ = parse_session(scene)
                     if group_id:
+                        if not group_id.startswith("qq_api:") and ":group:" in group_id:
+                            group_id = group_id.split(":group:", 1)[1]
                         ChatBuffer.reset(bot_id, group_id)
                 return {
                     "scene_id": scene,

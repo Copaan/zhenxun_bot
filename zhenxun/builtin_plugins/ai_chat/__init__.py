@@ -6,7 +6,7 @@ from nonebot import on_message, on_notice
 from nonebot.adapters import Bot, Event
 from nonebot.plugin import PluginMetadata
 from nonebot.typing import T_State
-from nonebot_plugin_alconna import Alconna, Reply, UniMessage, UniMsg, on_alconna
+from nonebot_plugin_alconna import Reply, UniMessage, UniMsg
 from nonebot_plugin_alconna.uniseg import SerializeFailed
 from nonebot_plugin_apscheduler import scheduler
 
@@ -17,6 +17,7 @@ from zhenxun.models.ai_agent_run import AIAgentRun
 from zhenxun.models.ai_knowledge_base import AIKnowledgeBase
 from zhenxun.models.ai_token_usage import AITokenUsage
 from zhenxun.services.ai.context.memory.storage import HISTORY_RETAIN
+from zhenxun.services.ai.run.commands import LEGACY, classify_input
 from zhenxun.services.ai.run.context import NoneBotDeps
 from zhenxun.services.ai.run.dsh import DshRuntime
 from zhenxun.services.ai.utils.runtime import ChatAddress, ContextUtils
@@ -53,9 +54,10 @@ __plugin_meta__ = PluginMetadata(
     群聊中可按概率或由监听模型判断后主动插话，也能自动收集群里的表情包
     开启长期记忆后会把聊天整理成记忆，之后聊到相关内容时想起来
     指令:
-        停止对话 / /停止对话: 中止自己发起的对话
-        重置对话 / /重置对话: 清空当前群或私聊的对话记忆（群聊限群管理员）
-        /ai help: 查看会话、模型、人设、记忆、计划和 DSH 控制命令
+        /ai stop（简写 /stop，也可发“停止对话”）：只停本人从当前入口发起的运行
+        /ai reset（简写 /reset，也可发“重置对话”）：重置当前短期对话，保留长期记忆；
+            群里只重置本群普通对话，需要群管理员或超管
+        /ai help：查看当前可用的命令和分组；/ai sid 查看消息、会话命令和停止的范围
     """.strip(),
     extra=PluginExtraData(
         author="Copaan",
@@ -104,9 +106,10 @@ async def _with_reply(bot: Bot, event: Event, message: UniMessage) -> UniMessage
 
 async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) -> bool:
     """供模糊词条判断定向唤醒，不消费补问、不登记消息或触发插话。"""
-    from ._commands import command_text
-
     if not ChatAddress.resolve(bot, event):
+        return False
+    chat, command = classify_input(bot, event, message)
+    if not chat and not command:
         return False
     deps = NoneBotDeps(bot=bot, event=event)
     group = ContextUtils.extract_group_id(deps)
@@ -125,17 +128,15 @@ async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) ->
 
         if await _plugin_blocked(PLUGIN_MODULE, bot, SimpleNamespace(user_id=user)):
             return False
-    return command_text(
-        message.extract_plain_text()
-    ) is not None or await AIChatManager.should_reply(event, message, group, bot)
+    return command is not None or await AIChatManager.should_reply(
+        event, message, group, bot
+    )
 
 
 async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool:
     if not message or not (address := ChatAddress.resolve(bot, event)):
         return False
-    from ._commands import command_text
-
-    if command_text(message.extract_plain_text()) is not None:
+    if not classify_input(bot, event, message)[0]:
         return False
     message = state[MESSAGE_KEY] = await _with_reply(bot, event, message)
     deps = NoneBotDeps(bot=bot, event=event)
@@ -214,14 +215,15 @@ async def _withdraw(bot: Bot, state: T_State):
 _chat_matcher = on_message(rule=_rule, priority=999, block=False)
 
 
-async def _control_rule(message: UniMsg, state: T_State) -> bool:
-    from ._commands import command_text
-
-    value = command_text(message.extract_plain_text())
+async def _control_rule(
+    bot: Bot, event: Event, message: UniMsg, state: T_State
+) -> bool:
+    _, value = classify_input(bot, event, message)
     if value is None:
         return False
     state["ai_control_command"] = value
-    state["ai_control_quiet"] = True
+    head = message.extract_plain_text().strip().split(maxsplit=1)[0]
+    state["ai_control_quiet"] = head.removeprefix("/") not in LEGACY
     return True
 
 
@@ -257,14 +259,6 @@ async def _control(bot: Bot, event: Event, state: T_State):
     )
 
 
-_stop_matcher = on_alconna(
-    Alconna("停止对话"), aliases={"/停止对话"}, priority=5, block=True
-)
-_reset_matcher = on_alconna(
-    Alconna("重置对话"), aliases={"/重置对话"}, priority=5, block=True
-)
-
-
 @Bot.on_called_api
 async def _record_bot_send(
     bot: Bot, exception: Exception | None, api: str, data: dict[str, Any], result: Any
@@ -291,16 +285,6 @@ async def _(bot: Bot, event: Event, message: UniMsg, state: T_State):
         proactive=state.get(PROACTIVE_KEY),
         input_anchor=state.get("ai_chat_anchor"),
     )
-
-
-@_stop_matcher.handle()
-async def _(bot: Bot, event: Event):
-    await _control(bot, event, {"ai_control_command": "stop"})
-
-
-@_reset_matcher.handle()
-async def _(bot: Bot, event: Event):
-    await _control(bot, event, {"ai_control_command": "reset"})
 
 
 register_task_job()

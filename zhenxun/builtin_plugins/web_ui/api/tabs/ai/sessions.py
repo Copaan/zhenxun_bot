@@ -55,12 +55,7 @@ async def scene_settings(scene_id: str) -> Result:
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
     _require_scene(scene_id)
-    owner = None
-    if scene_id.split(":", 2)[-1].startswith("personal:"):
-        from .console import verified_personal_targets
-
-        owner = (await verified_personal_targets()).get(scene_id.rsplit(":", 1)[1])
-    state = await Conversations.resolve(scene_id, inspect_policy=True, owner=owner)
+    state = await Conversations.resolve(scene_id, inspect_policy=True)
     state["models"] = {
         task: Conversations.models(task) for task in ("chat", "tts", "stt")
     }
@@ -93,9 +88,7 @@ async def update_scene_settings(scene_id: str, payload: SceneSettingsUpdate) -> 
     except (ValueError, LLMException) as error:
         raise HTTPException(422, detail={"message": str(error)}) from error
     result = await scene_settings(scene_id)
-    result.info = (
-        "已保存此账号场景设置；切换历史不会改变配置，目标场景的 AI 计划共同使用。"
-    )
+    result.info = "已保存场景设置，切换历史不改变配置。"
     return result
 
 
@@ -111,6 +104,7 @@ def _parse_session(session_id: str) -> dict[str, Any]:
     from zhenxun.builtin_plugins.ai_chat._data_source import parse_session
 
     if session_id.startswith("ai_chat:dsh:"):
+        from zhenxun.services.ai.run import shared_agent
         from zhenxun.services.ai.run.dsh import DshSessions, SdkSessions
 
         records = [source._read() for source in (DshSessions, SdkSessions)]
@@ -125,6 +119,7 @@ def _parse_session(session_id: str) -> dict[str, Any]:
         )
         return {
             **item.get("identity", {}),
+            "shared": item.get("owner") == shared_agent.OWNER,
             "dsh": {
                 key: item.get(key)
                 for key in (
@@ -226,9 +221,11 @@ async def list_sessions(
     page_size: int = Query(default=20, ge=1, le=100),
 ) -> Result:
     from zhenxun.builtin_plugins.ai_chat._sessions import scene_key
+    from zhenxun.builtin_plugins.ai_chat._shared_sessions import LEGACY
     from zhenxun.models.ai_chat_conversation import AIChatConversation
     from zhenxun.models.ai_chat_message import AIChatMessage
     from zhenxun.models.ai_chat_scene import AIChatScene
+    from zhenxun.services.ai.run import shared_agent
 
     rows = await _session_page(keyword.strip(), page, page_size)
     items = {}
@@ -250,15 +247,23 @@ async def list_sessions(
     scenes = {
         row.scene_id: row
         for row in await AIChatScene.filter(
-            scene_id__in={item.scene_id for item in conversations}
+            scene_id__in={
+                shared_agent.SCENE,
+                *(item.scene_id for item in conversations),
+            }
         )
     }
     for item in conversations:
         row = items[item.session_id]
         scene = scenes.get(item.scene_id)
+        legacy = bool(LEGACY.fullmatch(item.scene_id))
+        if legacy:
+            scene = scenes.get(shared_agent.SCENE)
         row.update(
             name=item.name,
-            scene_id=item.scene_id,
+            shared=bool(scene and scene.scene_id == shared_agent.SCENE) or legacy,
+            scene_id=shared_agent.SCENE if legacy else item.scene_id,
+            legacy_agent=legacy,
             archived=item.archived,
             active=bool(scene and scene.current_id == item.session_id),
             revision=scene.revision if scene else 0,
@@ -389,7 +394,7 @@ async def reset_session(
         ):
             raise HTTPException(409, detail={"code": "dsh_session_changed"})
         if item.get("mode") == "agent" and expected_revision is None:
-            raise HTTPException(409, detail={"message": "请先刷新个人 Agent 会话。"})
+            raise HTTPException(409, detail={"message": "请先刷新 Agent 会话。"})
         from zhenxun.services.ai.run.dsh_control import DshControl
         from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
@@ -410,12 +415,10 @@ async def reset_session(
                     {"archived": False, "history_deleted": False},
                     info="已选择新会话；旧历史保留，旧任务不会重跑。",
                 )
-            archive = settings.transport == "desktop" and (
-                action == "archive" or not item.get("native")
+            archive = settings.transport == "desktop" and action == "archive"
+            await DshControl.release(
+                settings, item, archive=archive, clear_history=action == "reset"
             )
-            await DshControl.release(settings, item, archive=archive)
-            if action == "reset":
-                await AIChatManager.reset(session_id)
         except (DshUnavailable, RunInterrupted) as exc:
             raise HTTPException(409, detail={"message": str(exc)}) from exc
         return Result.ok(
@@ -431,15 +434,17 @@ async def reset_session(
         await AIChatManager.reset(session_id)
     else:
         from zhenxun.builtin_plugins.ai_chat._sessions import Conversations, scene_key
+        from zhenxun.models.ai_chat_conversation import AIChatConversation
+        from zhenxun.services.ai.run import shared_agent
 
-        if (
-            scene_key(session_id).split(":", 2)[-1].startswith("personal:")
-            and expected_revision is None
-        ):
-            raise HTTPException(409, detail={"message": "请先刷新个人 Agent 会话。"})
+        item = await AIChatConversation.get_or_none(session_id=session_id)
+        scene = item.scene_id if item else scene_key(session_id)
+
+        if scene == shared_agent.SCENE and expected_revision is None:
+            raise HTTPException(409, detail={"message": "请先刷新共享 Agent 会话。"})
         try:
             await Conversations.change(
-                scene_key(session_id),
+                scene,
                 action,
                 target=session_id,
                 expected_revision=expected_revision,

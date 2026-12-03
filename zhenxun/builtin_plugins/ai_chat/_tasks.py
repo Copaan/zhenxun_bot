@@ -24,6 +24,7 @@ from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
 from zhenxun.services.ai.tools.models import ToolOptions, ToolResult
 from zhenxun.services.ai.utils.runtime import PermissionUtils
+from zhenxun.services.platform_identity import native_id
 from zhenxun.services.scheduler import ScheduleContext, Trigger, scheduler_manager
 from zhenxun.services.scheduler.types import (
     BaseTrigger,
@@ -58,6 +59,7 @@ class TaskParams(BaseModel):
 
     prompt: str
     creator: str
+    platform: str | None = None
     target_subject: str | None = None
     group_id: str | None = None
     user_id: str | None = None
@@ -287,26 +289,62 @@ class AITasks:
         return await ScheduledJob.filter(plugin_name=TASK_PLUGIN).order_by("id")
 
     @classmethod
-    async def visible(cls, context: RunContext) -> list[ScheduledJob]:
-        """对话中可以查看和取消的主动任务：超级用户为全部，群管理员为本群的任务
-        与自己创建的任务，其他用户为自己创建的任务
-
-        参数:
-            context: 运行上下文
-
-        返回:
-            list[ScheduledJob]: 主动任务
-        """
-        jobs = await cls.all()
-        if await PermissionUtils.check_superuser(context):
-            return jobs
-        user_id, group_id = context.get_user_id(), context.get_group_id()
+    async def visible(
+        cls, context: RunContext, task_id: int | None = None
+    ) -> list[ScheduledJob]:
+        """先按本轮投递地址限制可见范围，再检查创建者和管理权限。"""
+        caller = context.run.caller
+        if not caller:
+            return []
+        privileged = await PermissionUtils.check_superuser(context)
+        group_id = caller.group_id
+        query = ScheduledJob.filter(plugin_name=TASK_PLUGIN)
+        if task_id is not None:
+            if not 0 < task_id <= 2**31 - 1:
+                return []
+            query = query.filter(id=task_id)
+        if not group_id and caller.source in {"qq", "webui"} and privileged:
+            return await query.order_by("id")
+        bot = context.get_bot()
+        if (
+            not bot
+            or str(bot.self_id) != caller.bot_id
+            or PlatformUtils.get_platform_scope(bot) != caller.platform
+        ):
+            return []
+        group = native_id(group_id, caller.platform, group=True, bot_id=caller.bot_id)
+        if (group_id and group is None) or (not group_id and caller.source != "qq"):
+            return []
+        jobs = await query.filter(bot_id=caller.bot_id).order_by("id")
         admin = bool(group_id) and await PermissionUtils.check_admin_level(context, 1)
         result = []
         for job in jobs:
             kwargs = job.job_kwargs if isinstance(job.job_kwargs, dict) else {}
-            if kwargs.get("creator") == user_id or (
-                admin and kwargs.get("group_id") == group_id
+            platform = kwargs.get("platform")
+            if not platform:
+                # 只有带官方账号命名空间的旧目标可证明平台；其他旧计划保留在管理入口。
+                target = str(
+                    kwargs.get("group_id") or kwargs.get("target_subject") or ""
+                )
+                if target.startswith(f"qq_api:{caller.bot_id}:"):
+                    platform = "qq_api"
+            if platform != caller.platform or (
+                group_id
+                and native_id(
+                    kwargs.get("group_id"),
+                    caller.platform,
+                    group=True,
+                    bot_id=caller.bot_id,
+                )
+                != group
+            ):
+                continue
+            if not privileged and kwargs.get("management_subject"):
+                continue
+            if (
+                privileged
+                or admin
+                or (caller.user_id and kwargs.get("creator") == caller.user_id)
             ):
                 result.append(job)
         return result
@@ -406,6 +444,17 @@ class AITasks:
             raise ValueError("任务说明不能为空。")
         if not (params.group_id or params.user_id):
             raise ValueError("需要指定目标群或私聊对象。")
+        if params.group_id and params.platform:
+            target_group = native_id(
+                params.group_id, params.platform, group=True, bot_id=bot_id
+            )
+            if not target_group:
+                raise ValueError("目标群不属于此 Bot 或平台。")
+            params.group_id = (
+                f"qq_api:{bot_id}:group:{target_group}"
+                if params.platform == "qq_api"
+                else target_group
+            )
         limit = int(Config.get_config(MODULE, "TASK_LIMIT") or 20)
         if (
             sum(
@@ -527,6 +576,8 @@ class AITasks:
         setting = await AIChatGroup.get_setting(group_id) if group_id else None
         target = SimpleNamespace(group_id=group_id, user_id=user_id)
         platform = PlatformUtils.get_platform_scope(bot)
+        if params.platform is not None and params.platform != platform:
+            return TaskOutcome(status="SKIPPED", reason="任务所属平台与执行账号不一致")
         management_check = None
         if params.source == "management":
             from zhenxun.builtin_plugins.web_ui.security import management_subject_valid
@@ -792,6 +843,7 @@ class TaskToolkit(BaseToolkit):
         params = TaskParams(
             prompt=prompt,
             creator=creator,
+            platform=PlatformUtils.get_platform_scope(bot),
             group_id=group_id,
             user_id=None if group_id else private.native_user if private else creator,
             target_subject=private.user if private else None,
@@ -828,7 +880,7 @@ class TaskToolkit(BaseToolkit):
     async def cancel_scheduled_task(
         self, context: RunContext, task_id: int
     ) -> ToolResult:
-        if all(job.id != task_id for job in await AITasks.visible(context)):
+        if not await AITasks.visible(context, task_id):
             return ToolResult(
                 output=f"没有主动任务 #{task_id}，或你无权取消它。"
             ).as_error(False)

@@ -65,33 +65,67 @@ async def proactive_state(
 ) -> Result:
     from zhenxun.builtin_plugins.ai_chat._proactive import Proactive
     from zhenxun.builtin_plugins.ai_chat._steal import Steal
+    from zhenxun.models.ai_chat_scene import AIChatScene
+    from zhenxun.services.platform_identity import scoped_group_id
 
     selected = set(group_ids) if group_ids is not None else None
     _, total = await Proactive.used_tokens("")
     _, judges = await Steal.today("")
     states = []
     summaries = {}
-    for (scope, bot_id, group_id), st in list(Proactive._states.items()):
-        if selected is not None and group_id not in selected:
-            continue
+    observed = {
+        key: st
+        for key, st in list(Proactive._states.items())
+        if selected is None or key[2] in selected
+    }
+    scenes = {
+        key: f"ai_chat:{key[1]}:{scoped_group_id(key[2], key[0])}" for key in observed
+    }
+    overrides = (
+        dict(
+            await AIChatScene.filter(scene_id__in=list(scenes.values())).values_list(
+                "scene_id", "settings"
+            )
+        )
+        if scenes
+        else {}
+    )
+    policies = {
+        gid: await Proactive.describe(gid)
+        for gid in (selected if selected is not None else {key[2] for key in observed})
+    }
+    for (scope, bot_id, group_id), st in observed.items():
         if group_id not in summaries:
-            cfg = await Proactive.settings(group_id)
             group_used, _ = await Proactive.used_tokens(group_id)
             stolen, _ = await Steal.today(group_id)
             count = await Proactive.count_today(group_id)
-            summaries[group_id] = cfg, group_used, stolen, count
-        cfg, group_used, stolen, count = summaries[group_id]
-        item = _state_item(scope, bot_id, group_id, st, cfg.cooldown if cfg else 0)
+            summaries[group_id] = group_used, stolen, count
+        group_used, stolen, count = summaries[group_id]
+        scene_settings = overrides.get(scenes[(scope, bot_id, group_id)]) or {}
+        policy = await Proactive.describe(
+            group_id,
+            bot_id=bot_id,
+            scope=scope,
+            disabled=scene_settings.get("disabled"),
+        )
+        item = _state_item(scope, bot_id, group_id, st, policy["cooldown"])
         states.append(
             {
                 **item,
-                "mode": cfg.mode if cfg else "off",
+                **policy,
                 "used_tokens": group_used,
                 "count": count,
                 "stolen": stolen,
             }
         )
-    return Result.ok({"used_tokens": total, "steal_judges": judges, "groups": states})
+    return Result.ok(
+        {
+            "used_tokens": total,
+            "steal_judges": judges,
+            "groups": states,
+            "policies": policies,
+        }
+    )
 
 
 @router.put(
@@ -100,17 +134,16 @@ async def proactive_state(
     response_model=Result,
 )
 async def update_group_proactive(group_id: str, payload: dict[str, Any]) -> Result:
-    from zhenxun.builtin_plugins.ai_chat._proactive import ProactiveConfig
-    from zhenxun.models.ai_chat_group import AIChatGroup
+    from zhenxun.builtin_plugins.ai_chat._proactive import Proactive, ProactiveConfig
 
     try:
         config = ProactiveConfig.model_validate(payload)
     except ValueError as e:
         raise HTTPException(422, detail=str(e)) from e
-    data = config.model_dump(exclude_none=True)
-    await AIChatGroup.save_setting(group_id, proactive=data or None)
+    await Proactive.configure(group_id, config)
+    policy = await Proactive.describe(group_id)
     logger.info(f"WebUI 修改了群 {group_id} 的主动对话设置", "WebUi")
-    return Result.ok(info="主动对话设置已保存。")
+    return Result.ok(policy, info=policy["summary"])
 
 
 def _task_error(error: ValueError) -> HTTPException:
@@ -162,11 +195,13 @@ async def list_tasks() -> Result:
 @router.post("/chat/tasks", dependencies=[authentication()], response_model=Result)
 async def create_task(payload: TaskPayload, request: Request) -> Result:
     from zhenxun.builtin_plugins.ai_chat._tasks import AITasks, TaskParams
+    from zhenxun.utils.platform import PlatformUtils
 
     bot_id = payload.bot_id or next(iter(nonebot.get_bots()), None)
-    if not bot_id:
+    if not bot_id or not (bot := nonebot.get_bots().get(bot_id)):
         raise HTTPException(
-            422, detail={"code": "no_bot", "message": "没有在线的 Bot。"}
+            422,
+            detail={"code": "no_bot", "message": "目标 Bot 不在线，无法核验任务平台。"},
         )
     from ....security import decode_access_token_status
 
@@ -179,6 +214,7 @@ async def create_task(payload: TaskPayload, request: Request) -> Result:
     params = TaskParams(
         prompt=payload.prompt.strip(),
         creator=f"webui:{subject}",
+        platform=PlatformUtils.get_platform_scope(bot),
         source="management",
         management_subject=subject,
         group_id=(payload.group_id or "").strip() or None,

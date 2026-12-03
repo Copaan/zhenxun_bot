@@ -6,11 +6,13 @@ from typing import ClassVar
 import uuid
 
 from nonebot.adapters import Bot, Event
+from nonebot_plugin_alconna import UniMsg
 from nonebot_plugin_waiter import waiter
 
 from zhenxun.services.ai.core.exceptions import AbortException, ToolFatalError
 from zhenxun.services.ai.utils.logger import log_agent as logger
 
+from .commands import classify_input
 from .context import RunContext, pause_deadline
 
 CANCEL_WORDS = {"取消", "cancel", "0", "退出", "quit"}
@@ -66,7 +68,7 @@ class HITLController:
         orig_group_id = self.context.get_group_id()
 
         @waiter(waits=["message"], keep_session=False)
-        async def event_waiter(event_bot: Bot, e: Event):
+        async def event_waiter(event_bot: Bot, e: Event, message: UniMsg):
             from .context import NoneBotDeps
 
             if (
@@ -90,6 +92,8 @@ class HITLController:
             if strict_user and current.get_user_id() != orig_user_id:
                 return None
 
+            if not classify_input(event_bot, e, message)[0]:
+                return None
             if custom_checker and not custom_checker(e):
                 return None
 
@@ -113,6 +117,12 @@ class HITLController:
         """
         with pause_deadline(self.context):
             user_input = await self._ask_text(prompt_msg, timeout)
+        if self.context.state.get("_personal_scene"):
+            from zhenxun.services.ai.utils.runtime import PermissionUtils
+
+            PermissionUtils.ensure_current(self.context)
+            if not await PermissionUtils.check_superuser(self.context):
+                raise ToolFatalError("发起人的 Agent 权限已失效，未接受回答。")
         if user_input.lower() in CANCEL_WORDS:
             raise AbortException(reason="用户主动取消了操作")
 
@@ -137,9 +147,6 @@ class HITLController:
                 f"也可使用 /ai answer {question_id} <回答>",
                 timeout=timeout,
                 strict_user=True,
-                custom_checker=lambda event: not event.get_plaintext()
-                .strip()
-                .startswith("/ai "),
             )
         )
         try:
@@ -205,5 +212,11 @@ class HITLController:
             raise ValueError("问题已失效、不属于你，或回答为空。")
         owner, future, _ = entries[ident]
         PermissionUtils.ensure_current(owner)
+        if owner.state.get(
+            "_personal_scene"
+        ) and not await PermissionUtils.check_superuser(context):
+            raise ValueError("当前账号不再有权限回答此 Agent 请求。")
+        if future.done() or cls.pending.get(ident, (None, None))[1] is not future:
+            raise ValueError("问题已失效。")
         future.set_result(answer.strip())
         return "已提交本次回答。"

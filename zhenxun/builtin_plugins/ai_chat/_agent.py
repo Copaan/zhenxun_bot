@@ -297,8 +297,7 @@ class _Resolved:
 
 
 class AgentCapability(AbstractCapability):
-    """超级用户在 WebUI 开启 Agent 后，为其提供 HTTP 请求、沙箱、MCP 与提问工具及
-    提示词，这些工具调用直接执行并记录"""
+    """为从已开启入口接入共享 Agent 的超管或管理控制台提供工具与提示词。"""
 
     async def active(self, context: RunContext) -> bool:
         """当前对话是否启用 Agent
@@ -309,7 +308,11 @@ class AgentCapability(AbstractCapability):
         返回:
             bool: 已开启 Agent 且对话者是超级用户时为 True
         """
-        if not context.state.get("_personal_scene"):
+        if (
+            not context.state.get("_personal_scene")
+            or not context.run.caller
+            or (context.run.caller.source not in {"qq", "webui"})
+        ):
             return False
         if context.state.get(AGENT_ACTIVE_KEY) is False:
             return False
@@ -470,7 +473,6 @@ def _transfer(persona_id: int):
         child.run.caller = context.run.caller
         for key in (
             "_personal_scene",
-            "_personal_owner",
             "_entry_scene",
             "_chat_address",
         ):

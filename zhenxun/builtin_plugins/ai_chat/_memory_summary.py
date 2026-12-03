@@ -48,6 +48,18 @@ async def summarize(
     from ._safety import Safety
 
     scope = session_scope(session_id)
+    from ._sessions import scene_key
+    from ._shared_sessions import LEGACY
+
+    if LEGACY.fullmatch(scene_key(session_id)):
+        from zhenxun.models.ai_chat_conversation import AIChatConversation
+        from zhenxun.services.ai.run import shared_agent
+
+        if not await AIChatConversation.filter(
+            session_id=session_id, scene_id=shared_agent.SCENE
+        ).exists():
+            return None
+        scope = (None, shared_agent.SCENE.split(":", 2)[2])
     lock = cls._locks.setdefault(session_id, asyncio.Lock())
     if scope is None or lock.locked() or memory_mode() == "off":
         return None

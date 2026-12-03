@@ -344,10 +344,18 @@ class ChatBuffer:
             bot_id: Bot id
             group_id: 群号
         """
-        cls._cursors[(bot_id, group_id)] = cls._sequence
         key = (bot_id, group_id)
+        cls._sequence += 1
+        cls._epochs[key] = cls._cursors[key] = cls._sequence
         cls._confirmed.pop(key, None)
-        cls._epochs[key] = cls._epochs.get(key, 0) + 1
+        from ._proactive import Proactive
+
+        Proactive.reset_background(bot_id, group_id)
+
+    @classmethod
+    def boundary(cls, bot: str, group: str) -> int:
+        """本群最近一次重置的序号，不随普通聊天消费背景而改变。"""
+        return cls._epochs.get((bot, group), 0)
 
     @staticmethod
     def _format(lines: list[ChatLine]) -> str:
@@ -383,10 +391,15 @@ class ChatBuffer:
     @classmethod
     def recent(cls, bot: str, group: str, size: int) -> list[ChatLine]:
         """取得监听模型可见的群记录，保留结构化引用和稳定序号。"""
+        if size <= 0:
+            return []
+        boundary = cls.boundary(bot, group)
         return [
             line
             for line in cls._lines.get((bot, group), ())
-            if not line.cancelled_input and not line.withdrawn
+            if line.sequence > boundary
+            and not line.cancelled_input
+            and not line.withdrawn
         ][-size:]
 
     @classmethod
@@ -420,10 +433,8 @@ class ChatBuffer:
         """
         lines = [
             line
-            for line in cls._lines.get((bot_id, group_id), ())
+            for line in cls.recent(bot_id, group_id, cls.MAX_LINES)
             if (not exclude_id or line.message_id != exclude_id)
-            and not line.cancelled_input
-            and not line.withdrawn
             and (anchor is None or line.sequence < anchor)
         ][-size:]
         if size <= 0 or not lines:
