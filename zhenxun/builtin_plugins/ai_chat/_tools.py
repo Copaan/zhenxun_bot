@@ -192,11 +192,22 @@ class GroupHistory:
         """
         try:
             rows = (
-                await ChatHistory.filter(
-                    group_id=group_id, bot_id=PlatformUtils.get_storage_bot_id(bot)
+                await ChatHistory.session_rows(
+                    PlatformUtils.get_storage_bot_id(bot),
+                    group_id,
+                    PlatformUtils.get_platform_scope(bot),
                 )
                 .order_by("-id")
                 .limit(limit)
+                .only(
+                    "id",
+                    "user_id",
+                    "message_id",
+                    "is_bot",
+                    "plain_text",
+                    "segments",
+                    "create_time",
+                )
             )[::-1]
         except Exception as e:
             logger.debug(f"读取聊天记录失败: {e}", MODULE)
@@ -270,14 +281,11 @@ class GroupHistory:
             if line.message_id == message_id:
                 return line
         try:
-            return (
-                await ChatHistory.filter(
-                    group_id=group_id,
-                    message_id=message_id,
-                    bot_id=PlatformUtils.get_storage_bot_id(bot),
-                )
-                .order_by("-id")
-                .first()
+            return await ChatHistory.message_by_id(
+                PlatformUtils.get_storage_bot_id(bot),
+                group_id,
+                PlatformUtils.get_platform_scope(bot),
+                message_id,
             )
         except Exception:
             return None

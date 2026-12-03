@@ -111,44 +111,50 @@ async def check_inactive_groups():
                 continue
             if not group_list:
                 run["empty_directories"] += 1
-            for group in group_list:
-                run["examined"] += 1
-                group_id = str(group.group_id)
-                channel_id = getattr(group, "channel_id", None)
+            for start in range(0, len(group_list), 200):
+                groups = group_list[start : start + 200]
                 try:
-                    connection_epochs.observe_group(bot, scope, group_id, channel_id)
-                    last_message = await (
-                        ChatHistory.scoped_query(
-                            scope, group_id=group_id, bot_id=bot_id, is_bot=False
-                        )
-                        .order_by("-create_time")
-                        .first()
+                    latest = await ChatHistory.latest_group_activity(
+                        bot_id, scope, [str(g.group_id) for g in groups]
                     )
-                    if last_message is None:
-                        run["no_history"] += 1
-                        continue
-                    guard = _inactive_guard(
-                        bot, scope, group_id, last_message.create_time, channel_id
-                    )
-                    if guard is None:
-                        run["not_eligible"] += 1
-                        continue
-                    if await bot_group_policy_service.pause_inactive_tasks(
-                        bot_id,
-                        scope,
-                        group_id,
-                        modules,
-                        channel_id=channel_id,
-                        guard=guard,
-                    ):
-                        run["processed"] += 1
-                        logger.info(
-                            "群组48小时无成员发言，已暂停被动；再次发言后恢复原状态",
-                            "Chat检测",
-                            target=group_id,
-                        )
                 except Exception as error:
-                    run["failed"] += 1
-                    logger.error(
-                        "检测群组发言时间失败", "Chat检测", target=group_id, e=error
-                    )
+                    run["failed"] += len(groups)
+                    logger.warning("读取群最近发言时间失败", "Chat检测", e=error)
+                    continue
+                for group in groups:
+                    run["examined"] += 1
+                    group_id = str(group.group_id)
+                    channel_id = getattr(group, "channel_id", None)
+                    try:
+                        connection_epochs.observe_group(
+                            bot, scope, group_id, channel_id
+                        )
+                        last_at = latest.get(group_id)
+                        if last_at is None:
+                            run["no_history"] += 1
+                            continue
+                        guard = _inactive_guard(
+                            bot, scope, group_id, last_at, channel_id
+                        )
+                        if guard is None:
+                            run["not_eligible"] += 1
+                            continue
+                        if await bot_group_policy_service.pause_inactive_tasks(
+                            bot_id,
+                            scope,
+                            group_id,
+                            modules,
+                            channel_id=channel_id,
+                            guard=guard,
+                        ):
+                            run["processed"] += 1
+                            logger.info(
+                                "群组48小时无成员发言，已暂停被动；再次发言后恢复原状态",
+                                "Chat检测",
+                                target=group_id,
+                            )
+                    except Exception as error:
+                        run["failed"] += 1
+                        logger.error(
+                            "检测群组发言时间失败", "Chat检测", target=group_id, e=error
+                        )

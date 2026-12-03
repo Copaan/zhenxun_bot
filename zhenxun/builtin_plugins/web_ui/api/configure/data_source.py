@@ -23,7 +23,7 @@ from zhenxun.configs.database import (
 )
 from zhenxun.configs.webui_tls import current_webui_scheme
 from zhenxun.services.log import logger
-from zhenxun.utils.network import local_access_urls, private_ipv4_addresses
+from zhenxun.utils.network import local_access_urls
 
 from .model import CacheConfig, DatabaseConfig, NetworkConfig, ProbeResult
 
@@ -294,6 +294,10 @@ async def probe_network(
     config: NetworkConfig,
     current_listener: tuple[str, int] | None = None,
 ) -> ProbeResult:
+    return await asyncio.to_thread(_probe_network, config, current_listener)
+
+
+def _probe_network(config, current_listener):
     started_at = time.perf_counter()
     host = resolve_network_host(config)
     if not host:
@@ -306,7 +310,7 @@ async def probe_network(
         )
 
     if host not in {"0.0.0.0", "::", "127.0.0.1", "::1", "localhost"}:
-        local_addresses = set(private_ipv4_addresses())
+        local_addresses = set()
         for addresses in psutil.net_if_addrs().values():
             for address in addresses:
                 if address.family in {socket.AF_INET, socket.AF_INET6}:

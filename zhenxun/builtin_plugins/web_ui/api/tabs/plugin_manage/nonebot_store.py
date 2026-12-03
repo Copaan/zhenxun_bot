@@ -69,7 +69,7 @@ from zhenxun.services.plugin_store.operation_journal import record_operation
 
 from ....apply_result import update_pending_restart
 from ....base_model import Result
-from ....restart_service import restart_status_data
+from ....restart_service import current_access_status
 from ....utils import authentication
 from .store import (
     PreviewStore,
@@ -733,13 +733,13 @@ def _target_manifest(analysis: dict[str, Any]) -> dict[str, Any]:
     return target
 
 
-def _operation_result(
+async def _operation_result(
     mode: str, reason_codes: list[str], **extra: Any
 ) -> dict[str, Any]:
     source = "webui.nonebot-store"
     restart_required = mode == "restart_pending"
     update_pending_restart(source, reason_codes if restart_required else [])
-    status = restart_status_data()
+    status = await asyncio.to_thread(current_access_status)
     return {
         "apply_mode": mode,
         "restart_required": restart_required,
@@ -885,7 +885,7 @@ async def _apply_hot(
     finalize_pending_transaction()
     old_generation = previous_manifest.get("active_generation")
     try:
-        return _operation_result(
+        return await _operation_result(
             "hot_reloaded",
             [],
             generation=build["generation"],
@@ -1111,7 +1111,7 @@ async def _perform_environment_repair(
             stage_generation(transaction, build)
             _REPAIR_PREVIEWS.pop(payload.preview_id)
             return Result.ok(
-                _operation_result(
+                await _operation_result(
                     "restart_pending",
                     ["dependency_environment_repair"],
                     status="pending",
@@ -1146,7 +1146,7 @@ async def _perform_environment_repair(
         }
     )
     return Result.ok(
-        _operation_result(
+        await _operation_result(
             "restart_pending",
             ["dependency_environment_repair"],
             status="pending",
@@ -1590,7 +1590,7 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                     analysis,
                     operation_id,
                     binding,
-                    _operation_result("rolled_back", ["transaction_canceled"]),
+                    await _operation_result("rolled_back", ["transaction_canceled"]),
                     "待应用插件变更已相互抵消",
                 )
             transaction = draft_transaction(
@@ -1621,7 +1621,9 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                     analysis,
                     operation_id,
                     binding,
-                    _operation_result("restart_pending", ["source_build_required"]),
+                    await _operation_result(
+                        "restart_pending", ["source_build_required"]
+                    ),
                     "依赖事务已保存，重启后构建并生效",
                 )
             hot_candidate = _hot_candidate(action, plugin, plan, latest_pending)
@@ -1670,7 +1672,7 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 )
             stage_generation(transaction, build)
             staged = True
-            result = _operation_result(
+            result = await _operation_result(
                 "restart_pending",
                 _restart_reasons(analysis, source_runtime, native_changed),
             )
@@ -1758,7 +1760,7 @@ def _cancelable(transaction: dict[str, Any]) -> bool:
     )
 
 
-def _clear_transaction(transaction: dict[str, Any]) -> Result[dict]:
+async def _clear_transaction(transaction: dict[str, Any]) -> Result[dict]:
     """撤销整个待处理事务
 
     参数:
@@ -1773,7 +1775,7 @@ def _clear_transaction(transaction: dict[str, Any]) -> Result[dict]:
     record_manual_operations(transaction, "rolled_back", "rolled_back")
     failed = transaction.get("state") == "failed"
     return Result.ok(
-        _operation_result(
+        await _operation_result(
             "rolled_back",
             ["failed_transaction_cleared" if failed else "transaction_canceled"],
         ),
@@ -1781,10 +1783,10 @@ def _clear_transaction(transaction: dict[str, Any]) -> Result[dict]:
     )
 
 
-def _cancel_prepared_repair(sync: dict) -> Result[dict]:
+async def _cancel_prepared_repair(sync: dict) -> Result[dict]:
     save_dependency_sync_status({**sync, "status": "canceled"})
     return Result.ok(
-        _operation_result(
+        await _operation_result(
             "rolled_back",
             ["transaction_canceled"],
             operation_id=sync.get("operation_id"),
@@ -1812,7 +1814,7 @@ async def cancel_pending_operation(operation_id: str) -> Result[dict]:
                 sync.get("operation_id") == operation_id
                 and sync.get("status") == "prepared"
             ):
-                return _cancel_prepared_repair(sync)
+                return await _cancel_prepared_repair(sync)
             transaction = pending_transaction()
             if transaction is None or not _cancelable(transaction):
                 return Result.fail("nonebot_transaction_not_cancelable", code=409)
@@ -1831,7 +1833,7 @@ async def cancel_pending_operation(operation_id: str) -> Result[dict]:
             removed = operations[index:]
             old_generation = transaction.get("generation")
             if not remaining:
-                return _clear_transaction(transaction)
+                return await _clear_transaction(transaction)
             transaction = draft_transaction(
                 transaction,
                 remaining[-1]["target_manifest"],
@@ -1847,7 +1849,7 @@ async def cancel_pending_operation(operation_id: str) -> Result[dict]:
                 {"operations": removed}, "rolled_back", "rolled_back"
             )
             return Result.ok(
-                _operation_result("restart_pending", ["plugin_restart_required"]),
+                await _operation_result("restart_pending", ["plugin_restart_required"]),
                 info="已撤销所选操作及其后的依赖操作",
             )
     except StoreOperationBusyError:
@@ -1869,13 +1871,13 @@ async def cancel_transaction() -> Result[dict]:
         ):
             sync = dependency_sync_status()
             if sync.get("status") == "prepared":
-                return _cancel_prepared_repair(sync)
+                return await _cancel_prepared_repair(sync)
             transaction = pending_transaction()
             if transaction is None:
                 return Result.fail("nonebot_transaction_not_found", code=404)
             if not _cancelable(transaction):
                 return Result.fail("nonebot_transaction_not_cancelable", code=409)
-            return _clear_transaction(transaction)
+            return await _clear_transaction(transaction)
     except StoreOperationBusyError:
         return Result.fail("plugin_operation_in_progress", code=409)
     except Exception as error:

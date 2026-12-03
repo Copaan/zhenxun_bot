@@ -174,10 +174,19 @@ def apply_configuration(setting: ApplyRequest) -> dict[str, Any]:
             env_text, "REDIS_PASSWORD", _quote_env(setting.cache.password)
         )
 
+    display_files = []
+    if setting.display is not None:
+        from zhenxun.utils.network import InterfaceSnapshot
+
+        display_files.append(
+            setting.display.normalized(host, InterfaceSnapshot()).document()
+        )
+
     # config.yaml is the commit point and is replaced last.
     _write_transaction(
         [
             (PLUGIN_CONFIG, plugin_bytes),
+            *display_files,
             (environment_target(source), env_text.encode("utf-8")),
             (SIMPLE_CONFIG, simple_bytes),
         ]

@@ -41,6 +41,10 @@ RECENT_MINUTES = 30
 """最近这么多分钟内发过的表情不列入提醒"""
 MARKER = re.compile(r"[\[【]\s*表情\s*[:：]\s*#?(\d+)\s*[\]】]")
 """回复中的表情标记 [表情:#id]"""
+TAIL_MARKER = re.compile(
+    r"[\[【][ \t]*表情[ \t]*[:：]?[ \t]*#[ \t]*([0-9]{1,18})(?![0-9])"
+    r"[^\[\]【】\r\n`]{0,80}[\]】][ \t]*\Z"
+)
 FIELD_WEIGHTS = (3.0, 2.0, 1.0)
 """搜索时备注、标签、适用场合的权重"""
 DESCRIBE_PROMPT = (
@@ -495,7 +499,10 @@ class Stickers:
         from ._send import deliver_tool_message
 
         result = await deliver_tool_message(
-            context, UniMessage(segments), f"[表情 #{sticker.id} {sticker.remark}]"
+            context,
+            UniMessage(segments),
+            f"[表情 #{sticker.id} {sticker.remark}]",
+            media_key=("sticker", sticker.id, sticker.md5),
         )
         if result.status != "sent":
             if not result.attempted:
@@ -629,12 +636,17 @@ def split_sticker(text: str) -> tuple[str, int | None]:
     from ._reply import _INLINE_CODE, _segments
 
     result, sticker_id = [], None
-    for code, block in _segments(text):
+    blocks = _segments(text.rstrip())
+    for index, (code, block) in enumerate(blocks):
         if code:
             result.append(block)
             continue
-        for i, part in enumerate(_INLINE_CODE.split(block)):
+        parts = _INLINE_CODE.split(block)
+        for i, part in enumerate(parts):
             if not i % 2:
+                if index == len(blocks) - 1 and i == len(parts) - 1:
+                    if tail := TAIL_MARKER.search(part):
+                        part = part[: tail.start()] + f"[表情:#{tail[1]}]"
                 match = MARKER.search(part)
                 if match and sticker_id is None:
                     sticker_id = int(match.group(1))

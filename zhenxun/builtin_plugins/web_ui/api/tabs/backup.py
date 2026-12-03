@@ -14,8 +14,8 @@ from zhenxun.services.migration import backup, restore
 from ...base_model import Result
 from ...restart_service import (
     preferred_access_urls,
+    read_restart_status,
     request_webui_restart,
-    restart_status_data,
 )
 from ...utils import authentication
 from ..configure.data_source import build_database_url
@@ -209,11 +209,11 @@ class _Restart:
 
             request = load(self.operation_id) or {}
             self.username = (request.get("setup_account") or {}).get("username")
-        self.data = restart_status_data()
+        self.data = await read_restart_status()
         access = None
         if "configuration" in self.categories:
-            access = _restored_access(
-                await asyncio.to_thread(restore.configuration_preview)
+            access = await asyncio.to_thread(
+                _restored_access, await asyncio.to_thread(restore.configuration_preview)
             )
         if self.username:
             access = {**(access or {}), "username": self.username, "password_set": True}
@@ -377,8 +377,8 @@ async def _(payload: InspectPayload) -> Result[dict]:
         )
     except backup.BackupError as error:
         return Result.fail(str(error), 400)
-    summary["restored_access"] = _restored_access(
-        summary.pop("configuration_preview", None)
+    summary["restored_access"] = await asyncio.to_thread(
+        _restored_access, summary.pop("configuration_preview", None)
     )
     return Result.ok(summary)
 

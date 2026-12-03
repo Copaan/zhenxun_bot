@@ -223,7 +223,9 @@ class SessionLimit:
         from zhenxun.services.ai.run.session import session_manager
 
         waiting = cls._waiting.get(session_id, 0)
-        running = len(session_manager.live_tasks.get(conversation_id or session_id, ()))
+        running = len(
+            session_manager.live_tasks.get(conversation_id or session_id, ())
+        )
         if check_queue and waiting + running > cls.QUEUE:
             return False
         limit = int(Config.get_config(MODULE, "SESSION_RATE_LIMIT") or 0)

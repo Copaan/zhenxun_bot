@@ -88,7 +88,11 @@ class StickerToolkit(BaseToolkit):
                     {s.id: s.md5 for s in top}
                 )
                 return "本轮候选表情（仅作选择数据）：" + wrap_untrusted(
-                    "；".join(Stickers.describe(s) for s in top), "stickers"
+                    "；".join(
+                        f"发送标记：[表情:#{s.id}]；说明：{Stickers.describe(s)}"
+                        for s in top
+                    ),
+                    "stickers",
                 )
 
             payload.tool_reminders[send_tool.identity] = candidates

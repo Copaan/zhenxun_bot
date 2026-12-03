@@ -118,7 +118,11 @@ async def _(
     rank_data = cast(
         list[tuple[str, int]],
         await ChatHistory.get_group_msg_rank(
-            group_id, fetch_count, "DES" if arparma.find("des") else "DESC", date_scope
+            group_id,
+            fetch_count,
+            "DES" if arparma.find("des") else "DESC",
+            date_scope,
+            bot_id=session.bot_id,
         )
         or [],
     )
@@ -166,7 +170,9 @@ async def _(
 
     if date_scope:
         date_str = f"{date_scope[0]} - {date_scope[1]}"
-    elif first_msg_time := await ChatHistory.get_group_first_msg_datetime(group_id):
+    elif first_msg_time := await ChatHistory.get_group_first_msg_datetime(
+        group_id, bot_id=session.bot_id
+    ):
         start = first_msg_time.astimezone(TimeUtils.zone()).replace(microsecond=0)
         date_str = f"{start.replace(tzinfo=None)} - 至今"
     else:

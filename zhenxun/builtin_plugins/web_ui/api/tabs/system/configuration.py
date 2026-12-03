@@ -1027,7 +1027,7 @@ async def configuration_summary() -> Result:
             },
             "simple": simple,
             "launcher_managed": bool(os.getenv("ZHENXUN_LAUNCHER_PID")),
-            "network": network_configuration_status(),
+            "network": await asyncio.to_thread(network_configuration_status),
         }
     )
 
@@ -1192,7 +1192,8 @@ async def update_configuration_file(
             port = int(values.get("PORT") or 8080)
         except (TypeError, ValueError):
             port = 8080
-        access_urls = preferred_access_urls(
+        access_urls = await asyncio.to_thread(
+            preferred_access_urls,
             str(values.get("HOST") or "0.0.0.0"),
             port,
             settings=settings_from_values(values),

@@ -652,6 +652,7 @@ class AIChatManager:
             json.dumps(signature, sort_keys=True, default=str).encode()
         ).hexdigest()
         context.state["_configuration"] = selected
+        context.state["_voice_reply_mode"] = setting.voice_reply if setting else None
 
     @classmethod
     async def prepare_background(cls, context: RunContext, prompt: Any):
@@ -889,6 +890,9 @@ class AIChatManager:
             return
         cls._admitted.add(asyncio.current_task())  # pyright: ignore [reportArgumentType]
         message, message_id = admitted
+        from zhenxun.services.ai.message_segments import is_voice
+
+        context.state["_voice_input"] = any(is_voice(seg) for seg in message)
         if group_id:
             context.state["_input_anchor"] = ChatBuffer.anchor(
                 bot.self_id, group_id, message_id, context.state.get("_input_anchor")

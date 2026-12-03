@@ -212,7 +212,9 @@ class BotGroupPolicyService:
             return
         if marks == self._stale_marks.get(key, 0):
             self._accept_inactive_snapshot(key, snapshot is not None)
-        self._accept_row(key, row, clear_stale=marks == self._stale_marks.get(key, 0))
+        self._accept_row(
+            key, row, clear_stale=marks == self._stale_marks.get(key, 0)
+        )
 
     async def ensure_fresh(self, bot_id, scope, group_id, channel_id=None):
         if group_id and not _valid_group_id(scope, group_id):

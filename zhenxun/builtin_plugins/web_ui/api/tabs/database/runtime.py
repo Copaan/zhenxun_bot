@@ -31,7 +31,7 @@ from ....apply_result import (
     apply_result_data,
 )
 from ....base_model import Result
-from ....restart_service import restart_status_data
+from ....restart_service import current_access_status
 from ....utils import authentication
 from ...configure.data_source import (
     build_database_url,
@@ -362,7 +362,7 @@ async def update_database_configuration(
     reasons = operation.reason_codes if operation else []
     if restart_required and os.getenv("ZHENXUN_LAUNCHER_PID"):
         issue_restart_ticket("webui.settings", ttl_seconds=10 * 60)
-    status = restart_status_data()
+    status = await asyncio.to_thread(current_access_status)
     apply_mode = operation.apply_mode if operation else "no_change"
     return Result.ok(
         apply_result_data(

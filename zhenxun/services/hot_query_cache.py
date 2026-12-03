@@ -579,7 +579,15 @@ def _date_scope_key(date_scope: tuple[datetime, datetime] | None) -> str:
     if not date_scope:
         return ""
     end_bucket = int(date_scope[1].timestamp() // 20)
-    return f"{_datetime_key(date_scope[0])}..bucket:{end_bucket}"
+    return f"{int(date_scope[0].timestamp() // 20)}..bucket:{end_bucket}"
+
+
+async def invalidate_chat_history() -> None:
+    """清除依赖现存聊天明细的排行与首条时间。"""
+    global _revision
+    _revision += 1
+    await _CHAT_RANK_CACHE.clear()
+    await _CHAT_FIRST_MSG_CACHE.clear()
 
 
 @guarded_read
@@ -589,8 +597,10 @@ async def get_chat_history_rank_cached(
     limit: int = 10,
     order: str = "DESC",
     date_scope: tuple[datetime, datetime] | None = None,
+    *,
+    bot_id: str | None = None,
 ) -> list[tuple[str, int]]:
-    key = f"{gid or '*'}:{limit}:{order}:{_date_scope_key(date_scope)}"
+    key = f"{bot_id or '*'}:{gid or '*'}:{limit}:{order}:{_date_scope_key(date_scope)}"
     cached = await _CHAT_RANK_CACHE.get(key)
     if cached is not None:
         return list(cached)
@@ -605,6 +615,8 @@ async def get_chat_history_rank_cached(
             raise CacheUnavailable("hot_query_database_unavailable")
         order_prefix = "-" if order == "DESC" else ""
         query: Any = model.filter(is_bot=False)
+        if bot_id:
+            query = query.filter(bot_id=bot_id)
         if gid:
             query = query.filter(group_id=gid)
         if date_scope:
@@ -631,8 +643,10 @@ async def get_chat_history_rank_cached(
 async def get_chat_history_first_msg_datetime_cached(
     model: Any,
     group_id: str | None,
+    *,
+    bot_id: str | None = None,
 ) -> datetime | None:
-    key = group_id or "*"
+    key = f"{bot_id or '*'}:{group_id or '*'}"
     cached = await _CHAT_FIRST_MSG_CACHE.get(key)
     if cached is not None:
         return cached[0]
@@ -646,10 +660,12 @@ async def get_chat_history_first_msg_datetime_cached(
         if is_db_unhealthy():
             raise CacheUnavailable("hot_query_database_unavailable")
         query: Any = model.filter(is_bot=False)
+        if bot_id:
+            query = query.filter(bot_id=bot_id)
         if group_id:
             query = query.filter(group_id=group_id)
         message = await _read_authoritative(
-            query.order_by("create_time").first(),
+            query.order_by("create_time").only("create_time").first(),
             timeout=_AGGREGATE_DB_TIMEOUT,
             operation="hot_query_cache.get_chat_history_first_msg",
         )

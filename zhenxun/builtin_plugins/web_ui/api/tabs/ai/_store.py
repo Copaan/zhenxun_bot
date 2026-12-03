@@ -42,7 +42,7 @@ from ....apply_result import (
     update_pending_restart,
 )
 from ....config_validation import _yaml_parser
-from ....restart_service import restart_status_data
+from ....restart_service import current_access_status
 from ...configure.persistence import _write_transaction
 
 CONFIG_FILE = Path("data/config.yaml")
@@ -454,7 +454,7 @@ def mark_saved_models_skipped(before: LLMConfig, after: LLMConfig) -> None:
                 record_observation(provider, model, skipped=True)
 
 
-def apply_response(
+async def apply_response(
     config: LLMConfig,
     revision: str,
     operation: RuntimeOperation | None,
@@ -493,7 +493,7 @@ def apply_response(
         consumers=operation.changed if operation else [],
     ):
         issue_restart_ticket("webui.settings", ttl_seconds=10 * 60)
-    status = restart_status_data()
+    status = await asyncio.to_thread(current_access_status)
     return apply_result_data(
         restart_source=pending_source,
         apply_mode=mode,

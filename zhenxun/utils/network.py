@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 import ipaddress
 import socket
 import sys
@@ -87,49 +88,82 @@ def public_client_address(host: str | None, headers: Mapping[str, str]) -> str |
     return None
 
 
+class InterfaceSnapshot:
+    """按需读取一次活动网卡地址，仅在本次计算中复用。"""
+
+    @cached_property
+    def entries(self) -> list[tuple[str, int, str]]:
+        try:
+            stats = psutil.net_if_stats()
+            interfaces = psutil.net_if_addrs()
+        except (OSError, psutil.Error):
+            return []
+        entries = set()
+        for name, addresses in interfaces.items():
+            if name not in stats or not stats[name].isup:
+                continue
+            for item in addresses:
+                if item.family not in {socket.AF_INET, socket.AF_INET6}:
+                    continue
+                try:
+                    ip = ipaddress.ip_address(item.address.split("%", 1)[0])
+                except ValueError:
+                    continue
+                if not (ip.is_unspecified or ip.is_multicast or ip.is_link_local):
+                    entries.add((name, ip.version, str(ip)))
+        return sorted(entries)
+
+    def covered(self, host):
+        host = host.strip("[]")
+        return [
+            (name, family, addr)
+            for name, family, addr in self.entries
+            if host == ("::" if family == 6 else "0.0.0.0") or host == addr
+        ]
+
+    @cached_property
+    def addresses(self) -> tuple[list[str], list[str]]:
+        ips = {ipaddress.ip_address(addr) for _, _, addr in self.entries}
+        return (
+            list(
+                map(
+                    str,
+                    sorted(
+                        ip
+                        for ip in ips
+                        if isinstance(ip, ipaddress.IPv4Address)
+                        and _is_private_ipv4(ip)
+                    ),
+                )
+            ),
+            list(
+                map(
+                    str,
+                    sorted(
+                        ip
+                        for ip in ips
+                        if isinstance(ip, ipaddress.IPv6Address)
+                        and ip in _IPV6_PRIVATE_NETWORK
+                    ),
+                )
+            ),
+        )
+
+
 def private_ipv4_addresses() -> list[str]:
-    """List active RFC1918 addresses without exposing wildcard or link-local IPs."""
-    stats = psutil.net_if_stats()
-    result: set[str] = set()
-    for interface, addresses in psutil.net_if_addrs().items():
-        interface_stats = stats.get(interface)
-        if interface_stats is not None and not interface_stats.isup:
-            continue
-        for address in addresses:
-            if address.family != socket.AF_INET:
-                continue
-            try:
-                ip = ipaddress.IPv4Address(address.address)
-            except ipaddress.AddressValueError:
-                continue
-            if _is_private_ipv4(ip):
-                result.add(str(ip))
-    return sorted(result, key=lambda value: int(ipaddress.IPv4Address(value)))
+    return InterfaceSnapshot().addresses[0]
 
 
 def private_ipv6_addresses() -> list[str]:
-    """List active unique-local IPv6 addresses suitable for browser URLs."""
-    stats = psutil.net_if_stats()
-    result: set[str] = set()
-    for interface, addresses in psutil.net_if_addrs().items():
-        interface_stats = stats.get(interface)
-        if interface_stats is not None and not interface_stats.isup:
-            continue
-        for address in addresses:
-            if address.family != socket.AF_INET6:
-                continue
-            raw_address = address.address.split("%", 1)[0]
-            try:
-                ip = ipaddress.IPv6Address(raw_address)
-            except ipaddress.AddressValueError:
-                continue
-            if ip in _IPV6_PRIVATE_NETWORK:
-                result.add(str(ip))
-    return sorted(result, key=lambda value: int(ipaddress.IPv6Address(value)))
+    return InterfaceSnapshot().addresses[1]
 
 
 def local_access_urls(
-    bind_host: str, port: int, scheme: str = "http"
+    bind_host: str,
+    port: int,
+    scheme: str = "http",
+    *,
+    snapshot: InterfaceSnapshot | None = None,
 ) -> list[AccessUrl]:
     """Build user-facing URLs for the addresses covered by one listening socket."""
     normalized = bind_host.strip().strip("[]")
@@ -139,22 +173,27 @@ def local_access_urls(
     if normalized == "0.0.0.0":
         urls.extend(
             AccessUrl("Network", f"{scheme}://{address}:{port}")
-            for address in private_ipv4_addresses()
+            for address in (
+                snapshot.addresses[0] if snapshot else private_ipv4_addresses()
+            )
         )
     elif normalized == "::":
         urls.extend(
             AccessUrl("Network", f"{scheme}://[{address}]:{port}")
-            for address in private_ipv6_addresses()
+            for address in (
+                snapshot.addresses[1] if snapshot else private_ipv6_addresses()
+            )
         )
     else:
         try:
             ip = ipaddress.ip_address(normalized)
         except ValueError:
             ip = None
-        if isinstance(ip, ipaddress.IPv4Address) and _is_private_ipv4(ip):
-            urls.append(AccessUrl("Network", f"{scheme}://{ip}:{port}"))
-        elif isinstance(ip, ipaddress.IPv6Address) and ip in _IPV6_PRIVATE_NETWORK:
-            urls.append(AccessUrl("Network", f"{scheme}://[{ip}]:{port}"))
+        if ip and not (
+            ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local
+        ):
+            authority = f"[{ip}]" if ip.version == 6 else str(ip)
+            urls.append(AccessUrl("Network", f"{scheme}://{authority}:{port}"))
     return list(dict.fromkeys(urls))
 
 
@@ -176,11 +215,21 @@ def emit_webui_console_banner(
     username: str | None = None,
     scheme: str = "http",
     http_compatibility_port: int | None = None,
+    display=None,
 ) -> None:
     """Write the startup-only WebUI recovery links outside application logs."""
-    urls = local_access_urls(bind_host, port, scheme)
+    snapshot = (
+        InterfaceSnapshot()
+        if display or (scheme == "https" and http_compatibility_port is not None)
+        else None
+    )
+    urls = local_access_urls(bind_host, port, scheme, snapshot=snapshot)
     if scheme == "https" and http_compatibility_port is not None:
-        urls.extend(local_access_urls(bind_host, http_compatibility_port, "http"))
+        urls.extend(
+            local_access_urls(
+                bind_host, http_compatibility_port, "http", snapshot=snapshot
+            )
+        )
     if not urls:
         urls = [AccessUrl("Local", f"{scheme}://{bind_host}:{port}")]
     display_urls = list(urls)
@@ -192,17 +241,28 @@ def emit_webui_console_banner(
         lines.append("  临时管理：打开下面带连接码的链接即可直接登录")
     else:
         lines.append("  首次配置：必须打开下面带连接码的链接")
-    for item in display_urls:
-        label = "本机" if item.label == "Local" else "局域网"
+    if display:
+        external = display.resolve(bind_host, port, scheme, snapshot)
         lines.append(
-            f"  -> {label}连接链接: {item.url}/#/connect?code={connection_code}"
+            f"  -> 对外访问: {external or '所选入口不可用，请在网络配置中重新选择'}"
         )
+    for item in display_urls:
+        if not item.url.startswith(("http://localhost:", "https://localhost:")):
+            lines.append(f"  -> 监听入口: {item.url}")
+            continue
+        lines.append(f"  -> 本机连接链接: {item.url}/#/connect?code={connection_code}")
+    if not any(
+        item.url.startswith(("http://localhost:", "https://localhost:"))
+        for item in display_urls
+    ):
+        lines.append(f"  -> 本机控制台连接路径: /#/connect?code={connection_code}")
     preferred_login = next(
         (item.url for item in display_urls if item.label == "Network"),
         display_urls[0].url,
     )
     login_label = "普通登录" if state == "configured" else "普通登录（配置完成后）"
-    lines.append(f"  -> {login_label}: {preferred_login}")
+    if not display:
+        lines.append(f"  -> {login_label}: {preferred_login}")
     if state == "configured":
         lines.append(f"  -> 管理员账号: {safe_username or '已配置'}")
         lines.append("  -> 提示: 连接链接无需输入账号密码，忘记密码时也可用它登录")
@@ -225,6 +285,7 @@ def emit_webui_console_banner(
 
 __all__ = [
     "AccessUrl",
+    "InterfaceSnapshot",
     "emit_webui_console_banner",
     "format_access_url_banner",
     "internal_connect_host",

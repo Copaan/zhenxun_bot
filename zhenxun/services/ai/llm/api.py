@@ -727,6 +727,7 @@ async def create_speech(
     *,
     model: str | None = None,
     config: TTSConfig | None = None,
+    source: Literal["auto", "model", "deepseek"] = "auto",
 ) -> AudioResponse:
     """
     通用文本转语音便捷函数。
@@ -736,6 +737,7 @@ async def create_speech(
         voice: 音色，为空时使用模型的默认音色。
         model: 语音模型全名或路由组名。
         config: 语音合成配置。
+        source: auto 遵循默认配置，model 仅使用模型线路，deepseek 使用官方工具。
 
     示例:
         res = await create_speech("你好，世界", voice="alloy", model="OpenAI/tts-1")
@@ -744,8 +746,9 @@ async def create_speech(
     if not text:
         raise LLMException("TTS 输入文本不能为空")
     try:
-        if (
-            not model
+        if source == "deepseek" or (
+            source == "auto"
+            and not model
             and not get_default_model("tts")
             and get_llm_config().deepseek_tools.tts_enabled
         ):

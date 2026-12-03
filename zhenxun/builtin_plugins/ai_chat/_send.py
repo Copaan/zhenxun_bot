@@ -1,3 +1,4 @@
+import asyncio
 from collections import deque
 import os
 import time
@@ -281,7 +282,9 @@ def reply_completion(context: RunContext) -> ReplyCompletion:
     return context.run.reply_control
 
 
-async def deliver_tool_message(context: RunContext, message: UniMessage, label: str):
+async def deliver_tool_message(
+    context: RunContext, message: UniMessage, label: str, *, media_key=None
+):
     """媒体工具使用同一投递队列和收据账本，不发送说明文字。"""
     from ._reply import DeliveryResult, _deliver, delivery_target, send_to_turn
 
@@ -303,8 +306,46 @@ async def deliver_tool_message(context: RunContext, message: UniMessage, label: 
         origin="tool",
         chunks=[(message, label)],
         target=delivery_target(scene.bot, scene.group_id, scene.user_id),
-        request_key=(control.epoch, "media", label),
+        request_key=(control.epoch, "media", media_key or label),
     )
+
+
+async def can_speak(context) -> bool:
+    """仅向具有可用语音路由的定向 QQ 会话提供朗读。"""
+    from zhenxun.services.ai.core.exceptions import ConfigurationException
+    from zhenxun.services.ai.llm.deepseek_tools import api_key
+    from zhenxun.services.ai.llm.manager import resolve_routes
+    from zhenxun.utils.platform import PlatformUtils
+
+    from ._reply import voice_route
+
+    if not (
+        context
+        and context.run.source == "qq"
+        and not context.run.parent_run_id
+        and Config.get_config(MODULE, "SEND_TOOLS", True)
+        and Config.get_config(MODULE, "SPEAK_ENABLED", True)
+        and PlatformUtils.get_platform_scope(context.get_bot())
+        in {"qq_api", "qq_client"}
+    ):
+        return False
+    model, deepseek = voice_route(context)
+    try:
+        if not (api_key() if deepseek else model and resolve_routes(model, "tts")):
+            return False
+    except ConfigurationException:
+        return False
+    bot = context.get_bot()
+    if PlatformUtils.get_platform_scope(bot) == "qq_client":
+        if "_can_send_record" not in context.state:
+            try:
+                answer = await asyncio.wait_for(bot.call_api("can_send_record"), 1.5)
+                supported = isinstance(answer, dict) and answer.get("yes") is True
+            except Exception:
+                supported = False
+            context.state["_can_send_record"] = supported
+        return context.state["_can_send_record"]
+    return True
 
 
 class QQSendToolkit(BaseToolkit):
@@ -327,7 +368,74 @@ class QQSendToolkit(BaseToolkit):
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
         if not Config.get_config(MODULE, "SEND_TOOLS", True):
             return ResolvedToolPayload()
-        return await super().resolve(context)
+        payload = await super().resolve(context)
+        # 朗读是可选工具，不能影响其余发送工具原有的说明。
+        required = {t.name for t in payload.tools if t.name != "speak"}
+        instructions = self.get_instructions()
+        payload.instruction_builders = [
+            lambda names: [instructions] if instructions and required <= names else []
+        ]
+        if not await can_speak(context):
+            payload.tools = [t for t in payload.tools if t.name != "speak"]
+        else:
+            payload.instruction_builders.append(
+                lambda names: [
+                    "用户想听朗读或语音答复时用 speak(text)；指定原文则照读。"
+                    "仅讨论语音或要求文字时不用。"
+                ]
+                if "speak" in names
+                else []
+            )
+        return payload
+
+    @tool(
+        name="speak",
+        description="用户要求语音时，将最多 200 字的正文朗读为当前会话的最终答复。",
+        rules=ToolOptions(metadata={"reply_action": "finish"}),
+    )
+    async def speak(self, context: RunContext, text: str) -> ToolResult:
+        from ._reply import VOICE_MAX_CHARS, voice_segment
+
+        control = reply_completion(context)
+        scene = Scene.of(context)
+        if not scene or not await can_speak(context) or control.closed:
+            return ToolResult(output="当前会话不能按需朗读。").as_error(False)
+        if reason := control.check(context):
+            return ToolResult(output=reason).as_error(False)
+        text = text.strip()
+        if not text or len(text) > VOICE_MAX_CHARS:
+            return ToolResult(
+                output=f"请提供 1 到 {VOICE_MAX_CHARS} 字的朗读正文。"
+            ).as_error()
+        safe, blocked = Safety.filter_output(text)
+        if blocked or not safe.strip():
+            return ToolResult(output="正文未通过输出检查。").as_error(False)
+        if reason := SendQuota.take(scene.key):
+            return ToolResult(output=reason).as_error(False)
+        sending = False
+        try:
+            if check := context.state.get("_chat_delivery_check"):
+                await check()
+            voice = await voice_segment(
+                safe, False, "always", scene.bot, context=context, explicit=True
+            )
+            if voice is None:
+                return ToolResult(output="未能生成语音，不要声称已经发送。").as_error(
+                    False
+                )
+            sending = True
+            result = await deliver_tool_message(
+                context, UniMessage(voice), safe, media_key=("voice", safe)
+            )
+            sending = bool(result.attempted and not result.reused)
+            if result.status != "sent":
+                return ToolResult(output="语音未确认送达。").as_error(
+                    False, uncertain=result.uncertain
+                )
+            return control.finish(context)
+        finally:
+            if not sending:
+                SendQuota.refund(scene.key, 1)
 
     @tool(
         name="send_message",
@@ -365,7 +473,8 @@ class QQSendToolkit(BaseToolkit):
 
         texts, sticker_id = [], None
         for m in messages:
-            text, marked = split_sticker(clean_markdown(clean_output(m or "")).strip())
+            text, marked = split_sticker(clean_output(m or ""))
+            text = clean_markdown(text).strip()
             if sticker_id is None:
                 sticker_id = marked
             if text:
@@ -424,6 +533,9 @@ class QQSendToolkit(BaseToolkit):
                     "\n".join(texts),
                     scene.bot,
                     send,
+                    voice_input=context.state.get("_voice_input", False),
+                    voice_mode=context.state.get("_voice_reply_mode"),
+                    voice_chunks=purpose == "final" and not (at or reply_to),
                     result=result,
                     context=context,
                     origin="tool",

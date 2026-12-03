@@ -2,6 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from zhenxun.configs.webui_display import DisplayAddress
 from zhenxun.services.cache.config import normalize_cache_mode
 from zhenxun.utils.pydantic_compat import model_validator
 
@@ -67,6 +68,7 @@ class ApplyRequest(BaseModel):
     database: DatabaseConfig
     cache: CacheConfig = Field(default_factory=CacheConfig)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
+    display: DisplayAddress | None = None
     accept_warnings: bool = False
 
 

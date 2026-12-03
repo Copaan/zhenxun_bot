@@ -179,7 +179,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
             if plan["source_build_required"] and not payload.confirm_source_build:
                 return Result.fail("source_build_confirmation_required", code=400)
             if plan["no_change"]:
-                result = _operation_result(
+                result = await _operation_result(
                     "no_change",
                     [],
                     operation_id=identity,
@@ -198,7 +198,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                     }
                 )
                 target = deepcopy(plan["target_manifest"])
-                result = _operation_result(
+                result = await _operation_result(
                     "applied",
                     ["declaration_updated"],
                     operation_id=identity,
@@ -273,7 +273,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 "webui.nonebot-store",
                 ["manual_dependencies_changed"],
             )
-            result = _operation_result(
+            result = await _operation_result(
                 "restart_pending",
                 ["manual_dependencies_changed"],
                 operation_id=identity,

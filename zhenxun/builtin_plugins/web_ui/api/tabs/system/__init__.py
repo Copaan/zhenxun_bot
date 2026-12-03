@@ -16,9 +16,12 @@ from fastapi.responses import JSONResponse
 
 from zhenxun.configs.environment import environment_file
 from zhenxun.configs.path_config import DATA_PATH
+from zhenxun.configs.webui_display import DisplayAddress, display_status
+from zhenxun.configs.webui_tls import runtime_webui_settings
 from zhenxun.services.lifecycle import lifecycle_kernel
 from zhenxun.services.startup import startup_coordinator
 from zhenxun.utils._build_image import BuildImage
+from zhenxun.utils.network import InterfaceSnapshot
 
 from ....base_model import Result
 from ....restart_service import (
@@ -32,6 +35,7 @@ from ....utils import (
     validate_filename,
     validate_path,
 )
+from ...configure.persistence import _write_transaction
 from .configuration import router as configuration_router
 from .model import (
     AddFile,
@@ -58,6 +62,28 @@ TLS_ENV_KEYS = (
     "QQ_WEBHOOK_TLS_CERTFILE",
     "QQ_WEBHOOK_TLS_KEYFILE",
 )
+
+
+@router.get("/display-address", dependencies=[authentication()])
+async def get_display_address() -> Result:
+    return Result.ok(await asyncio.to_thread(display_status, runtime_webui_settings()))
+
+
+@router.post("/display-address", dependencies=[authentication()])
+async def save_display_address(payload: DisplayAddress) -> Result:
+    settings = runtime_webui_settings()
+
+    def save():
+        snapshot = InterfaceSnapshot()
+        pref = payload.normalized(settings.host, snapshot)
+        status = display_status(settings, pref, snapshot=snapshot)
+        _write_transaction([pref.document()])
+        return status
+
+    try:
+        return Result.ok(await asyncio.to_thread(save))
+    except ValueError as error:
+        return Result.fail(str(error), code=422)
 
 
 def _with_http_compat_degradation(value: dict[str, Any]) -> dict[str, Any]:
@@ -131,7 +157,7 @@ async def get_lifecycle_status() -> Result[LifecycleStatus]:
         {
             **lifecycle_kernel.status(),
             "plugin_runtime": plugin_host.status(),
-            "network": network_configuration_status(),
+            "network": await asyncio.to_thread(network_configuration_status),
         }
     )
 

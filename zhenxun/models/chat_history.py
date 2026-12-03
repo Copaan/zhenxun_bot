@@ -2,16 +2,22 @@ import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta
 import os
+from pathlib import PureWindowsPath
+import time
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from typing_extensions import Self
+import uuid
 
 from tortoise import Tortoise, fields
 from tortoise.expressions import Q
+from tortoise.functions import Max
+from tortoise.indexes import Index
 from tortoise.transactions import in_transaction
 
 from zhenxun.services.db_context import Model
 from zhenxun.services.db_context.schema_ops import (
     AlterColumnType,
+    CreateIndex,
     RenameColumn,
     SchemaOpRisk,
     SetColumnNullable,
@@ -125,7 +131,30 @@ async def ensure_chat_history_nullable_columns() -> None:
         raise
 
 
+class ChatHistoryMaintenance(Model):
+    """记录最近一次自动和手动维护；批次进度与所处理记录同事务提交。"""
+
+    slot = fields.CharField(16, pk=True)
+    run_id = fields.CharField(32)
+    boot = fields.CharField(32)
+    operator = fields.CharField(255)
+    selection = fields.JSONField(default=dict)
+    status = fields.CharField(32)
+    cleared = fields.IntField(default=0)
+    deleted = fields.IntField(default=0)
+    scanned = fields.IntField(default=0)
+    batches = fields.IntField(default=0)
+    updated = fields.DatetimeField(auto_now=True)
+    last_success = fields.DatetimeField(null=True)
+
+    class Meta:
+        table = "chat_history_maintenance"
+
+
 class ChatHistory(Model):
+    maintenance_lock: ClassVar = asyncio.Lock()
+    maintenance_boot: ClassVar = uuid.uuid4().hex
+
     id = fields.IntField(pk=True, generated=True, auto_increment=True)
     """自增id"""
     user_id = fields.CharField(255)
@@ -153,6 +182,8 @@ class ChatHistory(Model):
         table = "chat_history"
         table_description = "聊天记录数据表"
         indexes: ClassVar = [
+            Index(fields=["create_time", "id"], name="zx_chat_time_id"),
+            Index(fields=["bot_id", "group_id", "message_id"], name="zx_chat_message"),
             ("user_id", "create_time"),
             ("group_id", "create_time"),
             ("user_id", "group_id"),
@@ -171,108 +202,167 @@ class ChatHistory(Model):
         返回:
             list[dict[str, Any]]: 消息段
         """
-        segments = []
-        for seg in message.dump():
-            if not isinstance(seg, dict):
-                continue
-            item = {}
-            for key, value in seg.items():
-                if key in ("raw", "path") or value is None:
-                    continue
-                if isinstance(value, str):
-                    if value.startswith(("base64://", "file://")):
-                        continue
-                    value = value.replace("\x00", "")
-                item[key] = value
-            segments.append(item)
-        return segments
+
+        def clean(value, key=""):
+            if isinstance(value, dict):
+                return {
+                    k: item
+                    for k, v in value.items()
+                    if k not in {"raw", "path", "base64"}
+                    and (item := clean(v, k)) is not None
+                }
+            if isinstance(value, list):
+                return [item for v in value if (item := clean(v)) is not None]
+            if isinstance(value, str):
+                if key in {"file", "url", "src", "id"} and (
+                    value.lower().startswith(("base64://", "file://", "data:", "/"))
+                    or PureWindowsPath(value).is_absolute()
+                ):
+                    return None
+                return value.replace("\x00", "")
+            return value if isinstance(value, int | float | bool) else None
+
+        return clean(message.dump(media_save_dir=False))
 
     @classmethod
-    async def cleanup(
-        cls, segment_days: int, retention_days: int, *, progress: dict | None = None
-    ) -> CleanupResult:
-        """按主键分批清理过期记录和消息段，数据库繁忙或关闭时暂停。
-
-        参数:
-            segment_days: 结构化消息段保留天数
-            retention_days: 记录保留天数
-            progress: 每批提交确认后更新的计数映射
-
-        返回:
-            CleanupResult: 清空数、删除数及暂停原因、批次和扫描数
-        """
+    async def prune(cls, operations, high, job, *, stop=None, budget=30):
+        """按到期时间取下一批候选；已提交的记录不再满足筛选条件。"""
+        from zhenxun.services.hot_query_cache import invalidate_chat_history
         from zhenxun.services.lifecycle import lifecycle_kernel
         from zhenxun.services.message_load import should_pause_db_tasks
+        from zhenxun.utils.time_utils import TimeUtils
 
-        now = datetime.now()
+        deadline = time.monotonic() + budget
         cleared = deleted = batches = scanned = 0
-        if progress is not None:
-            progress.update(processed=0, cleared=0, deleted=0, batches=0, scanned=0)
-        pause_reason = ""
-        if segment_days <= 0 and retention_days <= 0:
-            return CleanupResult(0, 0, "disabled", 0, 0)
-        if lifecycle_kernel.shutdown_requested:
-            return CleanupResult(0, 0, "shutdown", 0, 0)
-        if should_pause_db_tasks():
-            return CleanupResult(0, 0, "db_pressure", 0, 0)
-        last = await cls.all().order_by("-id").limit(1).values_list("id", flat=True)
-        high_water = last[0] if last else 0
-        cursor = 0
-        delete_cutoff = now - timedelta(days=retention_days)
-        segment_cutoff = now - timedelta(days=segment_days)
-        while cursor < high_water:
-            if lifecycle_kernel.shutdown_requested:
-                pause_reason = "shutdown"
-                break
-            if should_pause_db_tasks():
-                pause_reason = "db_pressure"
-                break
-            ids = (
-                await cls.filter(id__gt=cursor, id__lte=high_water)
-                .order_by("id")
-                .limit(500)
-                .values_list("id", flat=True)
-            )
-            if not ids:
-                break
-            if lifecycle_kernel.shutdown_requested:
-                pause_reason = "shutdown"
-                break
-            if should_pause_db_tasks():
-                pause_reason = "db_pressure"
-                break
-            async with in_transaction(
-                connection_name=cls._meta.default_connection
-            ) as tx:
-                if retention_days > 0:
-                    deleted += (
-                        await cls.filter(id__in=ids, create_time__lt=delete_cutoff)
-                        .using_db(tx)
-                        .delete()
-                    )
-                if segment_days > 0:
-                    cleared += (
-                        await cls.filter(
-                            id__in=ids,
-                            create_time__lt=segment_cutoff,
-                            segments__isnull=False,
+        state = "completed"
+        try:
+            for kind, selection in operations:
+                query = selection.filter(id__lte=high)
+                if kind == "segments":
+                    query = query.filter(segments__isnull=False)
+                page = query
+                while True:
+                    if lifecycle_kernel.shutdown_requested or (stop and stop.is_set()):
+                        state = "interrupted"
+                        break
+                    if should_pause_db_tasks() or time.monotonic() >= deadline:
+                        state = "db_pressure" if should_pause_db_tasks() else "budget"
+                        break
+                    async with in_transaction(
+                        connection_name=cls._meta.default_connection
+                    ) as tx:
+                        rows = (
+                            await page.using_db(tx)
+                            .order_by("create_time", "id")
+                            .limit(500)
+                            .values_list("create_time", "id")
                         )
-                        .using_db(tx)
-                        .update(segments=None)
+                        if not rows:
+                            break
+                        ids = [row[1] for row in rows]
+                        batch = query.using_db(tx).filter(id__in=ids)
+                        if kind == "segments":
+                            cleared += await batch.update(segments=None)
+                        else:
+                            deleted += await batch.delete()
+                        batches += 1
+                        scanned += len(ids)
+                        await (
+                            ChatHistoryMaintenance.filter(run_id=job.run_id)
+                            .using_db(tx)
+                            .update(
+                                cleared=cleared,
+                                deleted=deleted,
+                                batches=batches,
+                                scanned=scanned,
+                                updated=TimeUtils.now(),
+                            )
+                        )
+                    stamp, pk = rows[-1]
+                    page = query.filter(
+                        Q(create_time__gt=stamp) | Q(create_time=stamp, id__gt=pk)
                     )
-            cursor = ids[-1]
-            scanned += len(ids)
-            batches += 1
+                    await asyncio.sleep(0.01)
+                if state != "completed":
+                    break
+        except asyncio.CancelledError:
+            state = "interrupted"
+            raise
+        except Exception:
+            state = "failed"
+            raise
+        finally:
+            changes = {"last_success": TimeUtils.now()} if state == "completed" else {}
+            await ChatHistoryMaintenance.filter(run_id=job.run_id).update(
+                status=state, updated=TimeUtils.now(), **changes
+            )
+            if deleted:
+                await invalidate_chat_history()
+        return CleanupResult(
+            cleared, deleted, "" if state == "completed" else state, batches, scanned
+        )
+
+    @classmethod
+    async def maintenance_job(cls, slot, operator, selection):
+        """在持有维护锁时登记运行，不复播旧清理。"""
+        job, _ = await ChatHistoryMaintenance.update_or_create(
+            slot=slot,
+            defaults={
+                "run_id": uuid.uuid4().hex,
+                "boot": cls.maintenance_boot,
+                "operator": operator,
+                "selection": selection,
+                "status": "running",
+                "cleared": 0,
+                "deleted": 0,
+                "batches": 0,
+                "scanned": 0,
+            },
+        )
+        return job
+
+    @classmethod
+    async def high_water(cls):
+        """获取当前可见的最大记录编号。"""
+        ids = await cls.all().order_by("-id").limit(1).values_list("id", flat=True)
+        return ids[0] if ids else 0
+
+    @classmethod
+    async def cleanup(cls, segment_days: int, retention_days: int, *, progress=None):
+        """限时清理已到期的消息和结构化段；压力解除后可继续。"""
+        from zhenxun.utils.time_utils import TimeUtils
+
+        if cls.maintenance_lock.locked() or max(segment_days, retention_days) <= 0:
+            return CleanupResult(
+                0, 0, "busy" if cls.maintenance_lock.locked() else "disabled", 0, 0
+            )
+        async with cls.maintenance_lock:
+            now = TimeUtils.now()
+            ops = [
+                (kind, cls.filter(create_time__lt=now - timedelta(days=days)))
+                for kind, days in [("rows", retention_days), ("segments", segment_days)]
+                if days > 0
+            ]
+            high = await cls.high_water()
+            job = await cls.maintenance_job(
+                "auto",
+                "scheduler",
+                {
+                    "segment_days": segment_days,
+                    "retention_days": retention_days,
+                    "high": high,
+                },
+            )
+            result = await cls.prune(ops, high, job)
             if progress is not None:
                 progress.update(
-                    processed=cleared + deleted,
-                    cleared=cleared,
-                    deleted=deleted,
-                    batches=batches,
-                    scanned=scanned,
+                    cleared=result[0],
+                    deleted=result[1],
+                    batches=result.batches,
+                    scanned=result.scanned,
+                    processed=sum(result),
                 )
-            await asyncio.sleep(0)
-        return CleanupResult(cleared, deleted, pause_reason, batches, scanned)
+            return result
 
     @classmethod
     def _platform_from_scope(cls, platform_scope: str | None) -> str | None:
@@ -285,6 +375,10 @@ class ChatHistory(Model):
         if "onebot" in scope:
             return "qq"
         return scope
+
+    @classmethod
+    def _includes_legacy_platform(cls, platform_scope: str | None) -> bool:
+        return (platform_scope or "").lower() in {"qq", "qq_client"}
 
     @classmethod
     def scoped_query(cls, platform_scope: str | None = None, **filters: Any):
@@ -303,11 +397,92 @@ class ChatHistory(Model):
         platform = cls._platform_from_scope(platform_scope)
         if not platform:
             return query
-        if platform == "qq" and str(platform_scope).lower() in {"qq", "qq_client"}:
+        if cls._includes_legacy_platform(platform_scope):
             return query.filter(
                 Q(platform=platform) | Q(platform__isnull=True) | Q(platform="")
             )
         return query.filter(platform=platform)
+
+    @classmethod
+    async def latest_group_activity(
+        cls, bot_id: str, platform_scope: str, group_ids: list[str]
+    ) -> dict[str, datetime]:
+        """一次查询本批各群最后一条成员发言，无历史的群不返回。"""
+        groups = list(dict.fromkeys(group_ids))
+        if not groups:
+            return {}
+        db = cls._meta.db
+        dialect = db.capabilities.dialect
+        if dialect == "mysql":
+            return dict(
+                await cls.scoped_query(
+                    platform_scope, bot_id=bot_id, group_id__in=groups, is_bot=False
+                )
+                .annotate(last_at=Max("create_time"))
+                .group_by("group_id")
+                .values_list("group_id", "last_at")
+            )
+        params = []
+
+        def bind(value: str) -> str:
+            params.append(value)
+            if dialect == "postgres":
+                return f"${len(params)}"
+            return "?"
+
+        targets = " UNION ALL ".join(f"SELECT {bind(g)} AS gid" for g in groups)
+        criteria = f"group_id = targets.gid AND bot_id = {bind(bot_id)} AND NOT is_bot"
+        if platform := cls._platform_from_scope(platform_scope):
+            match = f"platform = {bind(platform)}"
+            if cls._includes_legacy_platform(platform_scope):
+                match += " OR platform IS NULL OR platform = ''"
+            criteria += f" AND ({match})"
+        rows = await db.execute_query_dict(
+            f"WITH targets AS ({targets}) SELECT gid, "
+            f"(SELECT create_time FROM chat_history WHERE {criteria} "
+            "ORDER BY create_time DESC LIMIT 1) AS last_at FROM targets",
+            params,
+        )
+        timestamp = cls._meta.fields_map["create_time"]
+        return {
+            row["gid"]: timestamp.to_python_value(row["last_at"])
+            for row in rows
+            if row["last_at"] is not None
+        }
+
+    @classmethod
+    def session_rows(cls, bot_id: str, group_id: str, platform_scope: str):
+        """取得本 Bot 在指定平台与群的明细查询。"""
+        return cls.scoped_query(platform_scope, bot_id=bot_id, group_id=group_id)
+
+    @classmethod
+    async def message_by_id(
+        cls, bot_id: str, group_id: str, platform_scope: str, message_id: str
+    ):
+        """按平台消息编号读取本群最新一条匹配明细。"""
+        return (
+            await cls.session_rows(bot_id, group_id, platform_scope)
+            .filter(message_id=message_id)
+            .order_by("-id")
+            .first()
+        )
+
+    @classmethod
+    async def plain_text_batches(cls, query, size=1000):
+        """在同一高水位内只读文本，按主键推进，不加载消息段。"""
+        high = await query.order_by("-id").limit(1).values_list("id", flat=True)
+        cursor = 0
+        while high and cursor < high[0]:
+            rows = (
+                await query.filter(id__gt=cursor, id__lte=high[0])
+                .order_by("id")
+                .limit(max(1, min(size, 1000)))
+                .values_list("id", "plain_text")
+            )
+            if not rows:
+                break
+            cursor = rows[-1][0]
+            yield [text for _, text in rows if text]
 
     @classmethod
     async def get_group_msg_rank(
@@ -316,6 +491,8 @@ class ChatHistory(Model):
         limit: int = 10,
         order: str = "DESC",
         date_scope: tuple[datetime, datetime] | None = None,
+        *,
+        bot_id: str | None = None,
     ) -> list[tuple[str, int]]:
         """获取排行数据
 
@@ -327,11 +504,13 @@ class ChatHistory(Model):
         """
         from zhenxun.services.hot_query_cache import get_chat_history_rank_cached
 
-        return await get_chat_history_rank_cached(cls, gid, limit, order, date_scope)
+        return await get_chat_history_rank_cached(
+            cls, gid, limit, order, date_scope, bot_id=bot_id
+        )
 
     @classmethod
     async def get_group_first_msg_datetime(
-        cls, group_id: str | None
+        cls, group_id: str | None, *, bot_id: str | None = None
     ) -> datetime | None:
         """获取群第一条记录消息时间
 
@@ -342,7 +521,9 @@ class ChatHistory(Model):
             get_chat_history_first_msg_datetime_cached,
         )
 
-        return await get_chat_history_first_msg_datetime_cached(cls, group_id)
+        return await get_chat_history_first_msg_datetime_cached(
+            cls, group_id, bot_id=bot_id
+        )
 
     @classmethod
     async def get_message(
@@ -388,6 +569,12 @@ class ChatHistory(Model):
     @classmethod
     async def _run_script(cls):
         return [
+            CreateIndex("chat_history", ["create_time", "id"], name="zx_chat_time_id"),
+            CreateIndex(
+                "chat_history",
+                ["bot_id", "group_id", "message_id"],
+                name="zx_chat_message",
+            ),
             AlterColumnType(
                 "chat_history",
                 "message_id",

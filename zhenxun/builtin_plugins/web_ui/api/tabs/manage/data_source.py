@@ -49,7 +49,17 @@ class ApiDataSource:
                 group_id=group_id,
             )
             .order_by("-create_time", "-id")
-            .limit(limit + 1),
+            .limit(limit + 1)
+            .only(
+                "id",
+                "message_id",
+                "user_id",
+                "create_time",
+                "segments",
+                "text",
+                "plain_text",
+                "is_bot",
+            ),
             "Manage.recent_messages",
         )
         has_more = len(rows) > limit

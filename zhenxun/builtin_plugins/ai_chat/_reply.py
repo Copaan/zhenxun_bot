@@ -446,16 +446,18 @@ def _receipt_ids(receipt) -> list[str]:
         return []
     ids = []
     for index, value in enumerate(values):
-        if hasattr(receipt, "get_reply"):
+        if isinstance(value, dict):
+            value = value.get("message_id", value.get("id"))
+        else:
+            value = getattr(value, "id", value)
+        if not isinstance(value, str | int) and hasattr(receipt, "get_reply"):
             try:
                 reply = receipt.get_reply(index)
                 if reply is not None:
                     value = reply.id
             except Exception:
                 pass
-        if isinstance(value, dict):
-            value = value.get("message_id", value.get("id"))
-        if isinstance(value, str | int) and not isinstance(value, bool):
+        if isinstance(value, str | int) and not isinstance(value, bool) and str(value):
             ids.append(str(value))
     return ids
 
@@ -519,6 +521,7 @@ async def _deliver(
     chunks=None,
     origin="final",
     request_key=None,
+    voice_chunks=False,
 ):
     """同一投递目标的分段回复依次发送，等待结束后释放队列。"""
     key = target or (getattr(bot, "self_id", ""), "current")
@@ -583,6 +586,7 @@ async def _deliver(
                     result,
                     context=context,
                     chunks=chunks,
+                    voice_chunks=voice_chunks,
                     claim=claim,
                     draft=draft,
                 )
@@ -627,6 +631,7 @@ async def _deliver_unlocked(
     *,
     context=None,
     chunks=None,
+    voice_chunks=False,
     claim=None,
     draft="",
 ) -> DeliveryResult:
@@ -666,6 +671,12 @@ async def _deliver_unlocked(
         for index, (message, visible) in enumerate(chunks):
             if index and (delay := split_delay()):
                 await asyncio.sleep(delay)
+            if voice_chunks and len(text) <= VOICE_MAX_CHARS and "```" not in text:
+                segment = await voice_segment(
+                    visible, voice_input, voice_mode, bot, context=context
+                )
+                if segment is not None:
+                    message = UniMessage(segment)
             if context:
                 from zhenxun.services.ai.utils.runtime import PermissionUtils
 
@@ -920,6 +931,22 @@ def parse_silent(text: str) -> str | None:
     return "".join(pieces).strip() or None
 
 
+def voice_route(context=None):
+    """按场景与全局配置选择语音来源。"""
+    from zhenxun.services.ai.config import get_llm_config
+
+    model = (
+        context.state.get("_scene_configuration", {}).get("effective", {}).get("tts")
+        if context
+        else None
+    ) or get_default_model("tts")
+    source = Config.get_config(MODULE, "VOICE_SOURCE") or "auto"
+    deepseek_tts = source == "deepseek" or (
+        source == "auto" and not model and get_llm_config().deepseek_tools.tts_enabled
+    )
+    return model, deepseek_tts
+
+
 async def voice_segment(
     text: str,
     voice_input: bool,
@@ -927,6 +954,7 @@ async def voice_segment(
     bot: Bot | None = None,
     *,
     context=None,
+    explicit: bool = False,
 ) -> Voice | None:
     """按语音回复方式和场景 TTS 选择合成回复，QQ 官方编码为 silk
 
@@ -943,22 +971,20 @@ async def voice_segment(
     if mode != "always" and not (mode == "voice" and voice_input):
         return None
     text = text.strip()
-    from zhenxun.services.ai.config import get_llm_config
-
-    model = (
-        context.state.get("_scene_configuration", {}).get("effective", {}).get("tts")
-        if context
-        else None
-    ) or get_default_model("tts")
-    deepseek_tts = not model and get_llm_config().deepseek_tools.tts_enabled
-    if len(text) > VOICE_MAX_CHARS or "```" in text or not (model or deepseek_tts):
+    model, deepseek_tts = voice_route(context)
+    if (
+        len(text) > VOICE_MAX_CHARS
+        or (not explicit and "```" in text)
+        or not (model or deepseek_tts)
+    ):
         return None
     bot = bot or current_bot.get()
     qq_api = PlatformUtils.get_platform_scope(bot) == "qq_api"
     try:
         speech = await create_speech(
             text,
-            model=model,
+            model=None if deepseek_tts else model,
+            source="deepseek" if deepseek_tts else "model",
             config=TTSConfig(
                 response_format="wav" if qq_api or deepseek_tts else "mp3"
             ),

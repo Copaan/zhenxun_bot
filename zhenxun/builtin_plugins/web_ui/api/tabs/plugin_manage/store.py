@@ -32,7 +32,7 @@ from zhenxun.utils.repo_utils.utils import redact_git_output
 
 from ....apply_result import update_pending_restart
 from ....base_model import Result
-from ....restart_service import restart_status_data
+from ....restart_service import current_access_status
 from ....utils import authentication
 from .model import PluginIr, PluginReloadPayload
 
@@ -303,7 +303,7 @@ def _log_store_operation(action: str, plugin_name: str, operation: dict) -> str:
     return info
 
 
-def _decorate_operation(operation: dict, store_key: str) -> dict:
+async def _decorate_operation(operation: dict, store_key: str) -> dict:
     mode = str(operation.get("apply_mode") or "failed")
     reason = str(operation.get("reason") or "").strip()
     source = f"webui.plugin:{store_key}"
@@ -319,7 +319,7 @@ def _decorate_operation(operation: dict, store_key: str) -> dict:
             issue_restart_ticket("webui.settings", ttl_seconds=10 * 60)
     elif mode != "failed" or operation.get("rolled_back"):
         update_pending_restart(source, [])
-    status = restart_status_data()
+    status = await asyncio.to_thread(current_access_status)
     operation.update(
         {
             "restart_required": restart_required,
@@ -379,7 +379,7 @@ def _replayed_operation(
     return result if isinstance(result, dict) else None
 
 
-def _finish_operation(
+async def _finish_operation(
     operation: dict, store_key: str, action: str, plugin_name: str
 ) -> Result:
     """登记操作结果并生成响应
@@ -393,7 +393,7 @@ def _finish_operation(
     返回:
         Result: 响应
     """
-    operation = _decorate_operation(operation, store_key)
+    operation = await _decorate_operation(operation, store_key)
     return Result.ok(
         operation, info=_log_store_operation(action, plugin_name, operation)
     )
@@ -576,7 +576,9 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                 )
         operation.setdefault("operation_id", journal_operation_id)
         operation["download_source"] = param.download_source
-        return _finish_operation(operation, journal_store_key, label, plugin_info.name)
+        return await _finish_operation(
+            operation, journal_store_key, label, plugin_info.name
+        )
     except HTTPException:
         raise
     except StoreOperationBusyError:
@@ -659,7 +661,7 @@ async def _(param: PluginIr) -> Result:
                 operation = cancel_operation(str(pending_install["operation_id"]))
                 operation["status"] = "completed"
                 operation["reason"] = "transaction_canceled"
-                operation = _decorate_operation(operation, param.store_key)
+                operation = await _decorate_operation(operation, param.store_key)
                 return Result.ok(operation, info="待安装插件操作已撤销")
             plugin_info, is_external = await StoreManager.get_plugin_by_value(
                 request_value, is_remove=True
@@ -675,7 +677,9 @@ async def _(param: PluginIr) -> Result:
                 plugin_info, is_external, operation_id=journal_operation_id
             )
         operation.setdefault("operation_id", journal_operation_id)
-        return _finish_operation(operation, journal_store_key, "卸载", plugin_info.name)
+        return await _finish_operation(
+            operation, journal_store_key, "卸载", plugin_info.name
+        )
     except HTTPException:
         raise
     except StoreOperationBusyError:
@@ -729,7 +733,9 @@ async def _(param: PluginReloadPayload) -> Result:
             operation = await plugin_host.reload_plugin(module)
             operation_data = operation.public_dict()
             operation_data.setdefault("operation_id", journal_operation_id)
-            operation_data = _decorate_operation(operation_data, journal_store_key)
+            operation_data = await _decorate_operation(
+                operation_data, journal_store_key
+            )
         return Result.ok(
             operation_data,
             info=_log_store_operation("热重载", module, operation_data),

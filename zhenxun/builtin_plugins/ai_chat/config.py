@@ -188,9 +188,29 @@ CONFIGS = [
         "VOICE_REPLY",
         "off",
         str,
-        "语音回复",
-        "用语音合成默认模型把回复转成语音发送",
+        "自动语音回复",
+        "符合条件的短回复合成为语音；按群设置可覆盖此发送方式",
         options=_options(off="关闭", voice="用户发语音时", always="总是"),
+    ),
+    _config(
+        "回复",
+        "SPEAK_ENABLED",
+        True,
+        bool,
+        "允许按需朗读",
+        "允许定向聊天由模型按用户意图调用 speak 工具发送语音，与自动语音回复独立。",
+    ),
+    _config(
+        "回复",
+        "VOICE_SOURCE",
+        "auto",
+        str,
+        "语音合成来源",
+        "自动优先使用场景或默认 TTS 模型，没有模型时遵循 DeepSeek 工具开关。"
+        "显式选择 DeepSeek 会直接使用已配置的官方服务商和音色，不需要清空 TTS 模型。",
+        options=_options(
+            auto="自动", model="自己的 TTS 模型", deepseek="DeepSeek 官方 TTS"
+        ),
     ),
     _config(
         "回复",

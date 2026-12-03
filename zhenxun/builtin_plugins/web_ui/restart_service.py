@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from zhenxun.services.webui_http import http_compat_state
 from zhenxun.utils._restart_utils import (
     request_restart,
 )
-from zhenxun.utils.network import AccessUrl, local_access_urls
+from zhenxun.utils.network import AccessUrl, InterfaceSnapshot, local_access_urls
 
 from .console_access import console_access
 from .restart_evidence import CONFIGURATION_SOURCES, reconcile_configuration_restarts
@@ -27,9 +28,11 @@ def preferred_access_targets(
     *,
     settings: WebUITLSSettings | None = None,
     http_available: bool | None = None,
+    snapshot: InterfaceSnapshot | None = None,
 ) -> list[AccessUrl]:
     tls = settings or runtime_webui_settings()
-    urls = local_access_urls(host, port, tls.scheme)
+    snapshot = snapshot or InterfaceSnapshot()
+    urls = local_access_urls(host, port, tls.scheme, snapshot=snapshot)
     if http_available is None:
         state = http_compat_state()
         http_available = (
@@ -38,7 +41,9 @@ def preferred_access_targets(
             and state.get("mode") == tls.effective_http_mode
         )
     if tls.http_compat_enabled and http_available:
-        urls.extend(local_access_urls(host, tls.redirect_port, "http"))
+        urls.extend(
+            local_access_urls(host, tls.redirect_port, "http", snapshot=snapshot)
+        )
     if host.strip().strip("[]") in {"0.0.0.0", "::"}:
         urls.sort(key=lambda item: item.label != "Network")
     return list(dict.fromkeys(urls))
@@ -50,6 +55,7 @@ def preferred_access_urls(
     *,
     settings: WebUITLSSettings | None = None,
     http_available: bool | None = None,
+    snapshot: InterfaceSnapshot | None = None,
 ) -> list[str]:
     return [
         item.url
@@ -58,6 +64,7 @@ def preferred_access_urls(
             port,
             settings=settings,
             http_available=http_available,
+            snapshot=snapshot,
         )
     ]
 
@@ -72,9 +79,15 @@ def _target_kind(url: str) -> str:
     return "network"
 
 
-def _current_access_urls() -> list[str]:
+def current_access_status() -> dict[str, Any]:
+    """仅生成当前入口信息，供管理操作回执使用。"""
     tls = runtime_webui_settings()
-    return preferred_access_urls(tls.host, tls.port)
+    urls = preferred_access_urls(tls.host, tls.port, settings=tls)
+    return {
+        "access_urls": urls,
+        "access_targets": access_targets(urls),
+        "launcher_managed": bool(os.getenv("ZHENXUN_LAUNCHER_PID")),
+    }
 
 
 def transaction_verification_status() -> dict[str, Any]:
@@ -115,6 +128,12 @@ def transaction_verification_status() -> dict[str, Any]:
 def network_configuration_status() -> dict[str, Any]:
     tls = runtime_webui_settings()
     desired = load_webui_tls_settings()
+    return _network_configuration_status(
+        tls, desired, preferred_access_urls(tls.host, tls.port, settings=tls)
+    )
+
+
+def _network_configuration_status(tls, desired, urls):
     http = http_compat_state() if tls.http_compat_enabled else {}
     return {
         "network_runtime": {
@@ -137,7 +156,7 @@ def network_configuration_status() -> dict[str, Any]:
             else None,
             "pending_restart": desired != tls,
         },
-        "access_urls": _current_access_urls(),
+        "access_urls": urls,
     }
 
 
@@ -188,17 +207,31 @@ def _transaction_state(transaction: dict[str, Any]) -> str:
     }.get(transaction.get("state"), "unknown")
 
 
-def restart_changes() -> tuple[list[dict[str, Any]], bool]:
-    """汇总变更真实状态，读取失败保留待核验提示。"""
+def _restart_records() -> dict | None:
     from zhenxun.utils.restart_state import _PENDING_RESTARTS_KEY, read_restart_state
 
-    changes = []
-    known = True
     try:
-        records = read_restart_state().get(_PENDING_RESTARTS_KEY, {})
+        return read_restart_state().get(_PENDING_RESTARTS_KEY, {})
     except Exception:
+        return None
+
+
+def _configuration_receipts(records: dict | None) -> dict:
+    """仅对存在的配置标记执行核销。"""
+    if records and CONFIGURATION_SOURCES.intersection(records):
+        try:
+            return reconcile_configuration_restarts()
+        except Exception:
+            pass
+    return {}
+
+
+def _restart_changes(records, configuration) -> tuple[list[dict[str, Any]], bool]:
+    """汇总变更真实状态，读取失败保留待核验提示。"""
+    changes = []
+    known = records is not None
+    if records is None:
         records = {}
-        known = False
         changes.append(
             {
                 "source": "restart.state",
@@ -207,11 +240,6 @@ def restart_changes() -> tuple[list[dict[str, Any]], bool]:
                 "reasons": [],
             }
         )
-    try:
-        configuration = reconcile_configuration_restarts() if records else {}
-    except Exception:
-        configuration = {}
-        known = False
     for source, record in records.items():
         if source in CONFIGURATION_SOURCES:
             item = configuration.get(
@@ -406,10 +434,11 @@ def restart_changes() -> tuple[list[dict[str, Any]], bool]:
     return list(unique.values()), known
 
 
-def restart_status_data(*, access_urls: list[str] | None = None) -> dict[str, Any]:
+def _restart_status_data(records, configuration, access_urls) -> dict[str, Any]:
     tls = runtime_webui_settings()
     desired = load_webui_tls_settings()
-    urls = _current_access_urls()
+    snapshot = InterfaceSnapshot()
+    urls = preferred_access_urls(tls.host, tls.port, settings=tls, snapshot=snapshot)
     target_urls = list(
         dict.fromkeys(
             [
@@ -419,12 +448,13 @@ def restart_status_data(*, access_urls: list[str] | None = None) -> dict[str, An
                     getattr(desired, "port", 8080),
                     settings=desired,
                     http_available=True,
+                    snapshot=snapshot,
                 ),
             ]
         )
     )
     targets = access_targets(urls)
-    changes, status_known = restart_changes()
+    changes, status_known = _restart_changes(records, configuration)
     pending_items = [item for item in changes if item["state"] == "restart_pending"]
     pending_reasons = {
         str(reason) for item in pending_items for reason in item.get("reasons", [])
@@ -440,7 +470,7 @@ def restart_status_data(*, access_urls: list[str] | None = None) -> dict[str, An
         "https_enabled": tls.enabled,
         "http_mode": tls.effective_http_mode,
         "http_port": tls.redirect_port if tls.http_compat_enabled else None,
-        **network_configuration_status(),
+        **_network_configuration_status(tls, desired, urls),
         "target_access_urls": target_urls,
         "target_access_targets": access_targets(target_urls),
         "pending_restart": bool(pending_items),
@@ -456,13 +486,29 @@ def restart_status_data(*, access_urls: list[str] | None = None) -> dict[str, An
     }
 
 
+def restart_status_data(*, access_urls: list[str] | None = None) -> dict[str, Any]:
+    records = _restart_records()
+    return _restart_status_data(records, _configuration_receipts(records), access_urls)
+
+
+async def read_restart_status(
+    *, access_urls: list[str] | None = None
+) -> dict[str, Any]:
+    """在线程中收集状态与文件收据，不阻塞 WebUI 请求。"""
+    records = await asyncio.to_thread(_restart_records)
+    configuration = _configuration_receipts(records)
+    return await asyncio.to_thread(
+        _restart_status_data, records, configuration, access_urls
+    )
+
+
 async def request_webui_restart(
     source: str,
     *,
     require_ticket: str | None = None,
     access_urls: list[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    status = restart_status_data(access_urls=access_urls)
+    status = await read_restart_status(access_urls=access_urls)
     # A restart reply describes where the next worker will listen. Polling status
     # continues to expose only the current worker's effective addresses.
     status["access_urls"] = status["target_access_urls"]
@@ -518,8 +564,10 @@ async def request_webui_restart(
 
 __all__ = [
     "access_targets",
+    "current_access_status",
     "preferred_access_targets",
     "preferred_access_urls",
+    "read_restart_status",
     "request_webui_restart",
     "restart_status_data",
     "transaction_verification_status",

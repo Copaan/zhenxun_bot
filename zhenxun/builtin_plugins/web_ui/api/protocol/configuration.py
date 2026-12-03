@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from io import StringIO
 import json
@@ -47,7 +48,7 @@ from ...config_validation import (
     validate_dotenv,
     validation_detail,
 )
-from ...restart_service import restart_status_data
+from ...restart_service import current_access_status
 from ...utils import authentication
 from ..configure.persistence import _write_transaction
 
@@ -528,7 +529,7 @@ async def save_protocol_configuration(
     launcher_managed = update_pending_restart("webui.protocol", reasons)
     if restart_required and launcher_managed:
         issue_restart_ticket("webui.settings", ttl_seconds=10 * 60)
-    status = restart_status_data()
+    status = await asyncio.to_thread(current_access_status)
     from zhenxun.services.onebot_endpoint import configured_reverse_ws_endpoint
 
     saved_values = dict(dotenv_values(stream=StringIO(updated)))
@@ -638,7 +639,7 @@ async def delete_qq_bot(
     launcher_managed = update_pending_restart("webui.protocol", reasons)
     if restart_required and launcher_managed:
         issue_restart_ticket("webui.settings", ttl_seconds=10 * 60)
-    restart = restart_status_data()
+    restart = await asyncio.to_thread(current_access_status)
     logger.info(
         f"QQ Bot已从本地配置移除 remaining={len(remaining)}",
         "QQOfficialConfiguration",

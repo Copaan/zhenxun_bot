@@ -170,13 +170,22 @@ async def _(context):
                     )
 
                     finalize_applied_update()
+                from zhenxun.configs.webui_display import read_display
                 from zhenxun.configs.webui_tls import runtime_webui_settings
                 from zhenxun.services.webui_http import http_compat_state
 
                 tls_settings = runtime_webui_settings()
-                emit_webui_console_banner(
+
+                try:
+                    display = await asyncio.to_thread(read_display)
+                except (OSError, ValueError):
+                    logger.warning("对外地址配置不可读，仅显示监听入口", "WebUi")
+                    display = None
+                await asyncio.to_thread(
+                    emit_webui_console_banner,
                     str(driver.config.host),
                     int(driver.config.port),
+                    display=display,
                     connection_code=connection_code,
                     state=setup_access.state(),
                     username=str(gConfig.get_config("web-ui", "username", "")),

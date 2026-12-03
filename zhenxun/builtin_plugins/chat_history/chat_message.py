@@ -27,7 +27,7 @@ from zhenxun.utils.utils import get_entity_ids
 
 __plugin_meta__ = PluginMetadata(
     name="消息存储",
-    description="消息存储，被动存储群消息与 Bot 发出的群消息",
+    description="消息存储，存储收到的群聊、私聊消息及 OneBot 群发送记录",
     usage="",
     extra=PluginExtraData(
         author="HibiKier",
@@ -38,7 +38,7 @@ __plugin_meta__ = PluginMetadata(
                 module="chat_history",
                 key="FLAG",
                 value=True,
-                help="是否开启消息自从存储",
+                help="记录收到的私聊与群聊，以及 OneBot 群内发送",
                 default_value=True,
                 type=bool,
             ),
@@ -224,3 +224,17 @@ async def _cleanup_chat_history():
                 status="partial" if run["processed"] else "skipped",
                 reason=result.pause_reason,
             )
+
+
+@scheduler.scheduled_job("cron", minute="*/15", max_instances=1, coalesce=True)
+async def _continue_chat_cleanup():
+    """只接续达到预算或遇到压力的自动维护，不接续手动删除。"""
+    from zhenxun.models.chat_history import ChatHistoryMaintenance
+    from zhenxun.services.message_load import should_pause_db_tasks
+
+    if should_pause_db_tasks() or ChatHistory.maintenance_lock.locked():
+        return
+    if await ChatHistoryMaintenance.filter(
+        slot="auto", status__in=["budget", "db_pressure"]
+    ).exists():
+        await _cleanup_chat_history()

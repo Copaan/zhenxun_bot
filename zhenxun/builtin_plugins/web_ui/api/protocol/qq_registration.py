@@ -38,7 +38,7 @@ from ...apply_result import (
     update_pending_restart,
 )
 from ...base_model import Result
-from ...restart_service import restart_status_data
+from ...restart_service import current_access_status
 from ...security import decode_access_token_status
 from ...utils import authentication
 from ..configure.persistence import _write_transaction
@@ -477,6 +477,7 @@ async def poll_qq_registration(registration_id: str, request: Request) -> Result
                 retryable=bool(public_detail.get("retryable", False)),
             ) from exc
 
+        restart = await asyncio.to_thread(current_access_status)
         _require_pending(session)
         session.saving = True
         try:
@@ -492,7 +493,6 @@ async def poll_qq_registration(registration_id: str, request: Request) -> Result
         finally:
             session.saving = False
 
-        restart = restart_status_data()
         restart_required = bool(saved.get("restart_required", True))
         changed_keys = saved.get("changed_keys") or ["QQ_ADAPTER_LOAD", "QQ_BOTS"]
         reason_codes = saved.get("reason_codes") or [

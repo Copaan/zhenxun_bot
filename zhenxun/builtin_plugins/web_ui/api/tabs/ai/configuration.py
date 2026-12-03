@@ -337,7 +337,7 @@ async def create_provider(payload: ProviderSettingsUpdate) -> Result:
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation),
+        await apply_response(config, revision, operation),
         info="AI 服务商已保存并热加载。",
     )
 
@@ -367,7 +367,7 @@ async def update_provider(
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation),
+        await apply_response(config, revision, operation),
         info="AI 服务商已保存并热加载。",
     )
 
@@ -385,7 +385,7 @@ async def delete_provider(provider_name: str, expected_revision: str) -> Result:
 
     revision, config, operation = await persist(expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation),
+        await apply_response(config, revision, operation),
         info="AI 服务商已删除并热加载。",
     )
 
@@ -406,7 +406,7 @@ async def update_models(provider_name: str, payload: ProviderModelsUpdate) -> Re
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation),
+        await apply_response(config, revision, operation),
         info="模型列表已保存并热加载。",
     )
 
@@ -459,7 +459,7 @@ async def update_section(section: str, payload: SectionUpdate) -> Result:
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation), info="AI 配置已保存。"
+        await apply_response(config, revision, operation), info="AI 配置已保存。"
     )
 
 
@@ -500,7 +500,8 @@ async def update_routing(payload: RoutingUpdate) -> Result:
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation), info="模型路由与默认模型已保存。"
+        await apply_response(config, revision, operation),
+        info="模型路由与默认模型已保存。",
     )
 
 
@@ -591,6 +592,6 @@ async def apply_reference_repair(payload: ReferenceRepairRequest) -> Result:
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
-        apply_response(config, revision, operation),
+        await apply_response(config, revision, operation),
         info="失效引用已修复，服务商和密钥保持不变。",
     )

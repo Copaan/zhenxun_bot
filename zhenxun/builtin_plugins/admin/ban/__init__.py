@@ -273,9 +273,9 @@ async def _(
     elif is_superuser:
         _group_id = group_id.result if group_id.available else None
         if not user_id and not _group_id:
-            await MessageUtils.build_message("请指定要封禁的用户或群组捏...").finish(
-                reply_to=True
-            )
+            await MessageUtils.build_message(
+                "请指定要封禁的用户或群组捏..."
+            ).finish(reply_to=True)
         await BanManage.ban(user_id, _group_id, ban_reason, _duration, session, True)
         logger.info(
             "超级用户Ban",
@@ -311,9 +311,9 @@ async def _(
     await _check_ids(user_id, group_id)
     if gid := session.id3 or session.id2:
         if not user_id and not group_id.available and _idx is None:
-            await MessageUtils.build_message("请指定要解除封禁的用户捏...").finish(
-                reply_to=True
-            )
+            await MessageUtils.build_message(
+                "请指定要解除封禁的用户捏..."
+            ).finish(reply_to=True)
         if group_id.available:
             if not is_superuser:
                 await MessageUtils.build_message("权限不足捏...").finish(reply_to=True)

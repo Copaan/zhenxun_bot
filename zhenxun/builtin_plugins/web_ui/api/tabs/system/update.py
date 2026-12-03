@@ -16,7 +16,7 @@ from zhenxun.services.update.update_service import (
 )
 
 from ....base_model import Result
-from ....restart_service import restart_status_data
+from ....restart_service import read_restart_status
 from ....utils import authentication
 
 router = APIRouter(prefix="/update")
@@ -132,7 +132,7 @@ async def apply_update_job(job_id: str) -> Result:
         ok, message, job = await request_update_apply(job_id)
     except UpdateServiceError as error:
         raise _service_error(error) from error
-    restart = restart_status_data()
+    restart = await read_restart_status()
     data = {
         **job,
         **restart,
