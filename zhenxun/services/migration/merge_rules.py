@@ -32,6 +32,9 @@ KEYS = {
     "GroupTag": ("name",),
     "GroupTagLink": ("tag_id", "group_id"),
     "AIKnowledgeBase": ("name",),
+    "AIKnowledgeSource": ("kb_id", "key"),
+    "AIKnowledgeEntry": ("kb_id", "source_id", "key"),
+    "AIKnowledgeUpload": ("kb_id", "key"),
     "AIKnowledgeDoc": ("kb_id", "filename"),
     "AIKnowledgeChunk": ("doc_id", "seq"),
     "AIPersona": ("name",),
@@ -71,6 +74,13 @@ HISTORY = {
 
 
 REFERENCES = {
+    "AIKnowledgeSource": {"kb_id": "AIKnowledgeBase"},
+    "AIKnowledgeEntry": {
+        "kb_id": "AIKnowledgeBase",
+        "source_id": "AIKnowledgeSource",
+        "doc_id": "AIKnowledgeDoc",
+    },
+    "AIKnowledgeUpload": {"kb_id": "AIKnowledgeBase", "doc_id": "AIKnowledgeDoc"},
     "AIKnowledgeDoc": {"kb_id": "AIKnowledgeBase"},
     "AIKnowledgeChunk": {"kb_id": "AIKnowledgeBase", "doc_id": "AIKnowledgeDoc"},
     "AIMemoryCursor": {"message_id": "AIChatMessage"},

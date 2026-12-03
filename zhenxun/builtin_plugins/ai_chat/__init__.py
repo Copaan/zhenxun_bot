@@ -370,6 +370,28 @@ async def _():
                 )
 
 
+@PriorityLifecycle.on_startup(
+    priority=91,
+    stage="warmup",
+    component_id="warmup:ai_knowledge_sources",
+    depends_on=("management:database",),
+    failure_policy="degrade",
+)
+async def _start_knowledge_sources():
+    from . import _kb_sources
+
+    await _kb_sources.start()
+
+
+@PriorityLifecycle.on_shutdown(
+    priority=59, timeout=15, component_id="warmup:ai_knowledge_sources"
+)
+async def _stop_knowledge_sources():
+    from . import _kb_sources
+
+    await _kb_sources.stop()
+
+
 @scheduler.scheduled_job("cron", hour=4, minute=50, id="ai_chat_token_cleanup")
 async def _():
     from zhenxun.services.scheduler.lifecycle import core_task_run
@@ -397,3 +419,13 @@ async def _():
 async def _memory_tick():
     """补处理空闲尾段和需要重试的记忆区段。"""
     await Memory.tick()
+
+
+@scheduler.scheduled_job(
+    "interval", minutes=1, id="ai_knowledge_sync", max_instances=1, coalesce=True
+)
+async def _knowledge_tick():
+    """在资料预算内唤起到期来源。"""
+    from ._kb_sources import tick
+
+    await tick()

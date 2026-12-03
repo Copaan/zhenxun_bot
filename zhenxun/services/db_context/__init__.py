@@ -114,6 +114,7 @@ async def init():
         import zhenxun.models.ai_knowledge_base
         import zhenxun.models.ai_knowledge_chunk
         import zhenxun.models.ai_knowledge_doc
+        import zhenxun.models.ai_knowledge_source
         import zhenxun.models.ai_memory
         import zhenxun.models.ai_memory_cursor
         import zhenxun.models.ai_model_stat

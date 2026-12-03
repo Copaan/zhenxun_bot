@@ -216,7 +216,11 @@ class _Index:
         return hit / total if total > 0 else hit
 
     def search(
-        self, query: np.ndarray | None, words: list[str], k: int
+        self,
+        query: np.ndarray | None,
+        words: list[str],
+        k: int,
+        automatic: bool = False,
     ) -> list[tuple[int, float]]:
         """检索
 
@@ -236,6 +240,8 @@ class _Index:
             return []
         cosine, bm25 = self.scores(query, words)
         score = cosine + BM25_WEIGHT * bm25
+        if automatic:
+            score = np.where((self.coverage(words) >= 0.5) | (cosine >= 0.65), score, 0)
         k = min(k, n)
         top = np.argpartition(-score, k - 1)[:k]
         top = top[np.argsort(-score[top])]
