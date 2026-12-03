@@ -35,6 +35,7 @@ class Selection(BaseModel):
     scope: Literal["all", "bot", "groups", "privates", "group", "private"]
     bot: str = Field(default="", max_length=255)
     platform: str = Field(default="", max_length=255)
+    legacy_platform: bool = Field(default=False, strict=True)
     target: str = Field(default="", max_length=255)
     sender: Literal["all", "user", "bot"] = "all"
     start: date | None = None
@@ -42,11 +43,16 @@ class Selection(BaseModel):
     before: date | None = None
 
     def query(self, destructive=False):
-        """限定存储身份，日期上界统一转换为不包含的本地午夜。"""
-        if (self.scope != "all") != bool(self.bot) or (self.scope != "all") != bool(
-            self.platform
-        ):
-            raise HTTPException(422, "非全库范围必须指定存储 Bot ID 和平台")
+        """按存储 Bot 和所选平台限定记录；日期上界为不包含的本地午夜。"""
+        if self.scope == "all":
+            if self.bot or self.platform or self.legacy_platform:
+                raise HTTPException(422, "全库范围不能指定 Bot 或平台")
+        elif not self.bot:
+            raise HTTPException(422, "非全库范围必须指定存储 Bot ID")
+        elif bool(self.platform) == self.legacy_platform:
+            raise HTTPException(
+                422, "请填写记录平台，或选择「仅未标记平台」，二者只能选一项"
+            )
         if (self.scope in {"group", "private"}) != bool(self.target):
             raise HTTPException(422, "单会话操作必须指定对应群或用户 ID")
         if self.before and (self.start or self.end):
@@ -57,7 +63,12 @@ class Selection(BaseModel):
             raise HTTPException(422, "清理必须指定有效日期范围")
         q = ChatHistory.all()
         if self.bot:
-            q = ChatHistory.filter(platform=self.platform, bot_id=self.bot)
+            platform_filter = (
+                Q(platform__isnull=True) | Q(platform="")
+                if self.legacy_platform
+                else Q(platform=self.platform)
+            )
+            q = q.filter(platform_filter, bot_id=self.bot)
         if self.scope in {"groups", "group"}:
             q = q.filter(group_id__isnull=False)
         if self.scope in {"privates", "private"}:
