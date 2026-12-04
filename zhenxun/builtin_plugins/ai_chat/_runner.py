@@ -10,7 +10,11 @@ from typing import Any
 
 from zhenxun.configs.config import Config
 from zhenxun.models.ai_persona import AIPersona
-from zhenxun.services.ai.core.exceptions import LLMException, ToolFatalError
+from zhenxun.services.ai.core.exceptions import (
+    LLMException,
+    RunInterrupted,
+    ToolFatalError,
+)
 from zhenxun.services.ai.core.messages import TextPart, UsageInfo
 from zhenxun.services.ai.core.models import CancellationToken
 from zhenxun.services.ai.run.context import (
@@ -130,7 +134,7 @@ async def recovery_history(backend, session_id, binding, new, current_id):
         if (
             msg.role == "user"
             and isinstance(key, list)
-            and len(key) == 3
+            and len(key) in (3, 5)
             and all(isinstance(v, str) or v is None for v in key)
         ):
             if tuple(key) in seen:
@@ -222,6 +226,22 @@ async def select_dsh_session(context: RunContext, persona: AIPersona | None) -> 
 
         return await DshControl.route_agent(context, settings, key, authorize)
     return DshSessions.for_settings(settings).route(context, mode, key)
+
+
+def admission_issue(error: BaseException) -> str:
+    """生成仅供管理端查看的会话准入原因，不包含请求正文或协议载荷。"""
+    from ._safety import Safety
+    from ._sessions import ConversationConflict
+
+    if isinstance(error, LLMException):
+        reason = error.message
+    elif isinstance(error, RunInterrupted):
+        reason = error.stage
+    elif isinstance(error, ConversationConflict):
+        reason = str(error)
+    else:
+        return "会话或权限已变化，请刷新后重试。"
+    return Safety.filter_output(f"会话准入失败：{reason}"[:500])[0]
 
 
 def scene_binding(context: RunContext, settings: DshSettings) -> dict | None:

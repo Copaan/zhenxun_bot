@@ -166,16 +166,28 @@ class SdkClient:
                 )
                 writer.write(frame)
                 await writer.drain()
-                result = json.loads(await reader.readline())
-                if result.get("boot") != self.endpoint["boot"]:
+                line = await reader.readline()
+                if not line:
+                    raise ConnectionError
+                result = json.loads(line)
+                if not isinstance(result, dict) or not isinstance(
+                    result.get("boot"), str
+                ):
+                    raise ValueError
+                if result["boot"] != self.endpoint["boot"]:
                     raise DshUnavailable("SDK 宿主代际已变化；不会恢复原运行。")
-                if result.get("error"):
-                    raise DshUnavailable(result["error"])
+                if "error" in result:
+                    error = result["error"]
+                    if not isinstance(error, str) or not error or "result" in result:
+                        raise ValueError
+                    raise DshUnavailable(error)
                 return result["result"]
 
             return await asyncio.wait_for(request(), timeout)
-        except (OSError, asyncio.TimeoutError, ValueError, KeyError) as exc:
-            raise RunInterrupted("SDK 宿主通信") from exc
+        except (OSError, asyncio.TimeoutError) as exc:
+            raise RunInterrupted("SDK 宿主通信中断") from exc
+        except (ValueError, KeyError) as exc:
+            raise RunInterrupted("SDK 宿主返回的协议字段无效") from exc
         finally:
             if writer:
                 writer.close()
@@ -695,21 +707,22 @@ class SdkClient:
         DshControl.verify_home(binding, client)
         turn = _Turn(context, binding, client, approve, ask)
         turn.proof = {"transport": "sdk", "contract": 1}
-        info = context.run.operations.setdefault("dsh", {})
-        info["submission"] = "not_submitted"
         state = await client.rpc("session/state", {"sessionId": binding["remote_id"]})
         activity = Foreground.read("sdk", state)
         if activity is Foreground.BUSY:
             raise DshUnavailable("此 SDK 会话仍在运行，请等待或显式停止。")
-        reason = binding.get("quarantined") or (
-            "previous_run_unknown" if binding.get("inflight") else None
-        )
+        reason = None
+        if binding["mode"] != "agent":
+            reason = binding.get("quarantined") or (
+                "previous_run_unknown" if binding.get("inflight") else None
+            )
         if not reason and binding["created"]:
             receipt = await client.call(
                 "resume",
                 {
                     "session_id": binding["remote_id"],
                     "search": context.state.get("_dsh_search_source") == "native",
+                    "unloaded": activity is Foreground.UNLOADED,
                 },
             )
             if (
@@ -732,6 +745,7 @@ class SdkClient:
             binding,
             sdk_home=home,
             home_identity=DshControl.home_identity(client),
+            quarantined=None,
             inflight=turn.inflight(),
         )
         client.context = context

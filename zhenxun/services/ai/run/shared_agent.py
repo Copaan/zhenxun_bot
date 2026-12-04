@@ -72,11 +72,13 @@ def check_live(*ids: str, shared: bool = True, context=None) -> None:
             raise ValueError("共享 Agent 仍有运行或排队输入，请等待本轮结束。")
 
 
-async def check_receipts(*ids: str, context=None) -> None:
-    """检查留下的未决收据，不能把没有本地任务当成已送达。"""
+async def check_receipts(*ids: str, context=None, protect_history=False) -> None:
+    """接续只核验在途运行；破坏性管理操作另外保护未决的历史结果。"""
     from zhenxun.models.ai_agent_run import AIAgentRun
 
-    rows = AIAgentRun.filter(session_id__in=[value for value in ids if value])
+    if not any(ids):
+        return
+    rows = AIAgentRun.filter(session_id__in={value for value in ids if value})
     if context is not None:
         rows = rows.exclude(run_id=context.run.run_id)
     if await rows.filter(
@@ -86,12 +88,16 @@ async def check_receipts(*ids: str, context=None) -> None:
             "delivering",
             "settling",
             "stopping",
-            "unknown",
         ]
-    ).exists() or any(
-        (details or {}).get("external_result") == "unknown"
-        for details in await rows.filter(status="interrupted").values_list(
-            "details", flat=True
+    ).exists():
+        raise ValueError("共享 Agent 有排队、执行或投递中的运行，请稍后再试。")
+    if protect_history and (
+        await rows.filter(status="unknown").exists()
+        or any(
+            (details or {}).get("external_result") == "unknown"
+            for details in await rows.filter(status="interrupted").values_list(
+                "details", flat=True
+            )
         )
     ):
         raise ValueError("会话还有未核验的运行收据，未切换或重放。")

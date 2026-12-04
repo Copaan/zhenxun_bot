@@ -14,7 +14,7 @@ from zhenxun.models.ai_persona import AIPersona
 from zhenxun.models.ai_token_usage import AITokenUsage
 from zhenxun.models.user_console import UserConsole
 from zhenxun.services.ai.context.memory.engine import chat_backend
-from zhenxun.services.ai.core.exceptions import LLMException
+from zhenxun.services.ai.core.exceptions import LLMException, RunInterrupted
 from zhenxun.services.ai.core.messages import LLMMessage, TextPart
 from zhenxun.services.ai.core.models import CancellationToken
 from zhenxun.services.ai.flow.agent.agent import Agent
@@ -776,7 +776,6 @@ class AIChatManager:
         input_anchor: int | None = None,
     ) -> None:
         """在来源绑定的生命周期内处理准入、媒体转换、执行和结算。"""
-        from zhenxun.services.ai.core.exceptions import RunInterrupted
         from zhenxun.services.ai.run.context import set_run_context
 
         from ._agent import bind_source
@@ -879,7 +878,7 @@ class AIChatManager:
         from ._memory import Memory, context_scope
         from ._proactive import Proactive
         from ._reply import quote_reply, reply_to_event
-        from ._runner import run_dsh, select_dsh_session
+        from ._runner import admission_issue, run_dsh, select_dsh_session
         from ._safety import INPUT_NOTICE, Safety
         from ._sessions import Conversations
         from ._turn import ChatTurn
@@ -958,12 +957,14 @@ class AIChatManager:
             )
             try:
                 await select_dsh_session(context, persona)
-            except Exception as exc:
+            except (Exception, RunInterrupted) as exc:
                 from ._agent import record_run, start_run
 
                 start_run(context)
-                context.run.outcome = "failed"
-                context.run.user_notice = "会话准入失败，请检查执行器和会话映射。"
+                context.run.outcome = (
+                    "interrupted" if isinstance(exc, RunInterrupted) else "failed"
+                )
+                context.run.user_notice = admission_issue(exc)
                 await record_run(
                     context,
                     context.run.source or "qq",

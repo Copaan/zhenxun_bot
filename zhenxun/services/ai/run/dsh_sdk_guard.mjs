@@ -110,7 +110,7 @@ export async function apply(ctx, config) {
       model:agent?.model.current() ?? null, last_used_model:values.modelSelection?.lastUsed ?? null,
       preset:config.mode === 'chat' ? 'zhenxun-chat' : 'sdk-native', native:config.mode === 'agent',
       running:agent?.status === 'running', loaded:Boolean(agent), subagent:stored.header.origin === 'subagent',
-      format:stored.formatStatus || 'current', revision:String(stored.revision), plan:values.plan ?? null,
+      format:stored.formatStatus ?? 'current', revision:stored.revision, plan:values.plan ?? null,
       detail_readable:agent ? true : null, toolCount:agent ? ctx.tools.definitions(agent).length : null }
   }
   async function describe(id) {
@@ -122,7 +122,7 @@ export async function apply(ctx, config) {
     try {
       const {events} = await handle.read()
       const {values} = ctx.sessionProjections.restore({}, events, 0, handle.header, handle.inheritedEventCount).snapshot
-      if (String((await ctx.sessionPersistence.stat(id))?.revision) !== row.revision) throw new Error('Session changed')
+      if ((await ctx.sessionPersistence.stat(id))?.revision !== row.revision) throw new Error('Session changed')
       return {...row, title:values.title || id, cwd:values.workingDirectory ?? null, model:values.modelSelection?.next ?? null,
         last_used_model:values.modelSelection?.lastUsed ?? null, plan:values.plan ?? null, detail_readable:true}
     } finally { await handle.close() }
@@ -162,7 +162,7 @@ export async function apply(ctx, config) {
     if (method === 'targetCurrent') {
       const stored = await ctx.sessionPersistence.stat(args.sessionId)
       const agent = ctx.agents.get(args.sessionId)
-      return {current:!!stored && String(stored.revision) === args.revision && (!agent ||
+      return {current:!!stored && typeof args.revision === 'string' && !!args.revision && stored.revision === args.revision && (!agent ||
         (agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length))}
     }
     if (method === 'describe') return describe(args.sessionId)
@@ -171,10 +171,10 @@ export async function apply(ctx, config) {
       try {
         handle = await ctx.sessionPersistence.open(args.sessionId, 'read')
         await handle.read()
-        return { history: 'readable' }
+        return { sessionId:args.sessionId, history: 'readable' }
       } catch (error) {
-        if (error.name === 'SessionPersistenceNotFoundError') return { history: 'missing' }
-        if (['SessionFormatUnsupportedError', 'SessionPersistenceCorruptionError'].includes(error.name)) return { history: 'unreadable' }
+        if (error.name === 'SessionPersistenceNotFoundError') return { sessionId:args.sessionId, history: 'missing' }
+        if (['SessionFormatUnsupportedError', 'SessionPersistenceCorruptionError'].includes(error.name)) return { sessionId:args.sessionId, history: 'unreadable' }
         throw error
       } finally { if (handle) await handle.close() }
     }

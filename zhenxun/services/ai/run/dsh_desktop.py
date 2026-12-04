@@ -2,10 +2,12 @@
 
 import asyncio
 import base64
+from dataclasses import dataclass
 import hashlib
 import hmac
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -91,15 +93,65 @@ def loopback_url(value: str) -> str:
         raise DshUnavailable("桌面地址必须是本机回环 HTTP 地址和端口。") from exc
 
 
-def desktop_endpoints() -> dict[int, tuple[int, float]]:
-    """从桌面进程监听套接字读取端口与进程启动身份。"""
-    endpoints = {}
+_DESKTOP_EXE = "DeepSeek Harness.exe"
+
+
+def _installed(exe: Path) -> bool:
+    return (
+        exe.name.casefold() == _DESKTOP_EXE.casefold()
+        and exe.is_file()
+        and (exe.parent / "resources" / "app.asar").is_file()
+    )
+
+
+def _local_path(value: str) -> Path:
+    if value.startswith(("\\\\", "//")):
+        raise DshUnavailable("请填写 Bot 所在机器上的本地路径，不支持网络路径。")
+    return Path(value).expanduser()
+
+
+def _install_path(value: str) -> Path:
+    path = _local_path(value)
+    if not path.is_absolute():
+        raise DshUnavailable("请填写 DSH 桌面的绝对安装路径。")
+    exe = path / _DESKTOP_EXE if path.is_dir() else path
+    if not _installed(exe):
+        raise DshUnavailable(
+            "指定位置未找到完整的 DSH 桌面，请选择安装目录或桌面 EXE。"
+        )
+    return exe.resolve()
+
+
+def _default_installs() -> list[Path]:
+    bases = (
+        (os.getenv("LOCALAPPDATA"), "Programs"),
+        (os.getenv("ProgramFiles"), ""),
+        (os.getenv("ProgramFiles(x86)"), ""),
+    )
+    return [
+        exe
+        for base, sub in bases
+        if base
+        if _installed(exe := Path(base) / sub / "DeepSeek Harness" / _DESKTOP_EXE)
+    ]
+
+
+@dataclass(frozen=True)
+class DesktopEndpoint:
+    url: str
+    executable: Path
+    identity: tuple[int, float]
+
+
+def desktop_endpoints() -> list[DesktopEndpoint]:
+    """从实际监听的桌面进程发现回环地址、安装位置与启动身份。"""
+    endpoints = []
     for process in psutil.process_iter(["name", "exe", "create_time"]):
         try:
-            if (process.info["name"] or "").lower() != "deepseek harness.exe":
+            if (process.info["name"] or "").casefold() != _DESKTOP_EXE.casefold():
                 continue
             executable = Path(process.info["exe"] or "")
-            if not (executable.parent / "resources" / "app.asar").is_file():
+            if not _installed(executable):
                 continue
             for connection in process.net_connections(kind="tcp"):
                 if (
@@ -107,13 +159,83 @@ def desktop_endpoints() -> dict[int, tuple[int, float]]:
                     and connection.laddr
                     and ipaddress.ip_address(connection.laddr.ip).is_loopback
                 ):
-                    endpoints[connection.laddr.port] = (
-                        process.pid,
-                        process.info["create_time"],
+                    host, port = connection.laddr.ip, connection.laddr.port
+                    authority = f"[{host}]" if ":" in host else host
+                    endpoints.append(
+                        DesktopEndpoint(
+                            f"http://{authority}:{port}",
+                            executable.resolve(),
+                            (process.pid, process.info["create_time"]),
+                        )
                     )
         except (psutil.Error, OSError, ValueError):
             continue
     return endpoints
+
+
+def _desktop_home(target: DesktopEndpoint, home: str) -> Path:
+    """按桌面进程的 DSH_HOME 或用户目录定位数据，不从安装目录推算。"""
+    explicit = _local_path(home) if home else None
+    try:
+        proc = psutil.Process(target.identity[0])
+        if proc.create_time() != target.identity[1]:
+            raise DshUnavailable("桌面进程已变化，请刷新。")
+        env = proc.environ()
+        user = env.get("USERPROFILE") or env.get("HOME")
+        configured = (env.get("DSH_HOME") or "").strip()
+        if configured and Path(configured).parts[:1] == ("~",) and user:
+            actual = _local_path(user).joinpath(*Path(configured).parts[1:])
+        elif configured:
+            actual = _local_path(configured)
+            if not actual.is_absolute():
+                actual = Path(proc.cwd()) / actual
+        else:
+            actual = _local_path(user) / ".dsh" if user else None
+    except psutil.AccessDenied:
+        actual = None
+    except psutil.Error as exc:
+        raise DshUnavailable("桌面进程已退出，请重新打开桌面。") from exc
+    if explicit and actual and explicit.resolve() != actual.resolve():
+        raise DshUnavailable("所填数据目录与运行中的桌面不一致；可留空自动发现。")
+    if explicit:
+        return explicit
+    if not actual:
+        raise DshUnavailable("无法识别桌面的数据目录，请在高级设置填写实际 DSH home。")
+    return actual
+
+
+def discover_desktop(
+    address: str, home: str, install: str
+) -> tuple[DesktopEndpoint, Path]:
+    """选择唯一匹配的运行中桌面；未运行时只检查安装，不猜测数据归属。"""
+    exe = _install_path(install.strip()) if install.strip() else None
+    url = loopback_url(address.strip()) if address.strip() else None
+    running = desktop_endpoints()
+    matches = [e for e in running if not exe or e.executable == exe]
+    if not matches:
+        installed = [exe] if exe else _default_installs()
+        if len(installed) == 1:
+            raise DshUnavailable(
+                "已找到 DSH 桌面，但该安装没有就绪的监听端口。请打开桌面后重新连接。",
+                details={"executable": str(installed[0])},
+            )
+        if installed:
+            raise DshUnavailable("找到多个桌面安装，请填写要连接的安装路径并启动桌面。")
+        raise DshUnavailable(
+            "未发现运行中的 DSH 桌面。请先启动，或填写非默认安装路径。"
+        )
+    if url:
+        matches = [e for e in matches if e.url == url]
+        if not matches:
+            raise DshUnavailable(
+                "该回环地址不属于所选 DSH 桌面，请留空自动发现或核对地址。"
+            )
+    if len({(e.identity, urlsplit(e.url).port) for e in matches}) != 1:
+        raise DshUnavailable("发现多个桌面监听地址，请指定安装路径或桌面回环地址。")
+    target = next(
+        (e for e in matches if urlsplit(e.url).hostname == "127.0.0.1"), matches[0]
+    )
+    return target, _desktop_home(target, home.strip())
 
 
 def _b64(value: bytes) -> str:
@@ -196,18 +318,16 @@ class DesktopClient:
         )
 
     @classmethod
-    async def open(cls, address: str, home: str) -> "DesktopClient":
-        endpoints = await asyncio.to_thread(desktop_endpoints)
-        if address.strip():
-            endpoint = loopback_url(address.strip())
-            port = urlsplit(endpoint).port
-        else:
-            if len(endpoints) != 1:
-                raise DshUnavailable("无法唯一识别 DSH 桌面端口，请填写 desktop_url。")
-            port = next(iter(endpoints))
-            endpoint = f"http://127.0.0.1:{port}"
-        if port not in endpoints:
-            raise DshUnavailable("该端口不属于可确认的 DSH 桌面进程。")
+    async def open(cls, address: str, home: str, install: str = "") -> "DesktopClient":
+        target, directory = await asyncio.to_thread(
+            discover_desktop, address, home, install
+        )
+        return await cls.connect(target, directory)
+
+    @classmethod
+    async def connect(cls, target: DesktopEndpoint, directory: Path) -> "DesktopClient":
+        """验证已发现的监听进程及本机授权，不启动桌面。"""
+        endpoint = target.url
         async with httpx.AsyncClient(
             trust_env=False, follow_redirects=False, timeout=5
         ) as probe:
@@ -228,11 +348,7 @@ class DesktopClient:
                         raise ValueError
                 except (ValueError, AttributeError) as exc:
                     raise DshUnavailable("监听端口没有返回 DSH 桌面协议。") from exc
-        client = cls(
-            endpoint,
-            Path(home).expanduser() if home else Path.home() / ".dsh",
-            endpoints[port],
-        )
+        client = await asyncio.to_thread(cls, endpoint, directory, target.identity)
         try:
             await client.rpc("settings/describe", args={})
         except BaseException:
@@ -306,10 +422,12 @@ class DesktopClient:
         def check():
             try:
                 process = psutil.Process(self.identity[0])
+                endpoint = urlsplit(self.endpoint)
                 return process.create_time() == self.identity[1] and any(
                     item.status == psutil.CONN_LISTEN
                     and item.laddr
-                    and item.laddr.port == urlsplit(self.endpoint).port
+                    and item.laddr.port == endpoint.port
+                    and item.laddr.ip == endpoint.hostname
                     for item in process.net_connections(kind="tcp")
                 )
             except psutil.Error:

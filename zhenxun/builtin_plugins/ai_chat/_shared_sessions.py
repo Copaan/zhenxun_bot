@@ -83,6 +83,9 @@ async def newest():
             ):
                 raise ConversationConflict("旧 Agent 的当前指向不可核验，未新建。")
         return None
+    if len(items) == 1:
+        await idle(items[0].session_id)
+        return items[0]
     ranked = [
         (await shared_agent.last_activity(item.session_id), item.session_id, item)
         for item in items
@@ -93,16 +96,16 @@ async def newest():
         except ConversationConflict:
             continue
         return item
-    raise ConversationConflict("旧 Agent 均有运行、整理或未决收据，未切换。")
+    raise ConversationConflict("旧 Agent 均在运行或整理记忆，未切换。")
 
 
-async def idle(*ids):
+async def idle(*ids, protect_history=False):
     """核验待切换的本地历史、整理任务和实际运行。"""
     from ._memory import Memory
     from ._sessions import ConversationConflict
 
     try:
-        await shared_agent.check_receipts(*ids)
+        await shared_agent.check_receipts(*ids, protect_history=protect_history)
         shared_agent.check_live(*ids)
     except ValueError as exc:
         raise ConversationConflict(str(exc)) from exc

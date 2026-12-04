@@ -245,11 +245,43 @@ class DshAuthorization(BaseModel):
 @router.get("/dsh/status", dependencies=[authentication()], response_model=Result)
 async def desktop_status() -> Result:
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+
+    settings = dsh_settings()
+    return await _with_sessions(
+        settings, await DshRuntime.status(settings, inspect_profile=True)
+    )
+
+
+class DesktopConfigure(BaseModel):
+    model_config = {"extra": "forbid"}
+    expected_settings: DshSettings
+
+
+@router.post(
+    "/dsh/desktop/configure", dependencies=[authentication()], response_model=Result
+)
+async def configure_desktop(payload: DesktopConfigure) -> Result:
+    """为所选桌面配置当前真寻接入项，并读取真实加载状态，不启动或重启桌面。"""
+    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+
+    settings = dsh_settings()
+    if settings.transport != "desktop" or payload.expected_settings != settings:
+        raise HTTPException(
+            409, detail={"message": "桌面连接配置已变化，请刷新后重试。"}
+        )
+    status = await DshRuntime.desktop_connection(settings, "configure")
+    profile = status.get("desktop_profile") or {}
+    if profile.get("state") != "current":
+        raise HTTPException(
+            409, detail={"message": profile.get("reason") or status["reason"]}
+        )
+    return await _with_sessions(settings, status)
+
+
+async def _with_sessions(settings: DshSettings, status: dict) -> Result:
     from zhenxun.services.ai.run import shared_agent
     from zhenxun.services.ai.run.dsh_control import DshControl
 
-    settings = dsh_settings()
-    status = await DshRuntime.status(settings)
     clients = {}
     try:
         status["sessions"] = list(

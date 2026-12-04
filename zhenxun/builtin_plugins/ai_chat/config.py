@@ -730,8 +730,9 @@ CONFIGS = [
         dict,
         "DeepSeek Harness 设置",
         "transport：desktop 或 sdk，不自动互相回退。"
-        "desktop_url：桌面回环 HTTP 地址，留空自动识别；home：DSH home，"
-        "留空使用当前用户 .dsh，每轮时限使用整轮时限；"
+        "desktop_install：桌面安装目录或 EXE；desktop_url：桌面回环 HTTP 地址；"
+        "home：桌面数据目录。留空按运行中的桌面自动发现。"
+        "在 WebUI 的 DSH 设置中配置并连接，可备份、补齐并核验桌面接入项；"
         "permission：Agent 权限，sandbox 在沙箱内执行，越权操作需超管批准，"
         "可回复“全部允许”批准本轮后续请求；full 不使用沙箱且不再询问；"
         "allow_tools：允许当前超管和管理控制台从已开启的入口使用 DSH 原生 Agent，"

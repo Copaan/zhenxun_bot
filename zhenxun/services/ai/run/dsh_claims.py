@@ -50,10 +50,19 @@ def verified(records, row):
 
 
 def blocked(row):
-    """是否有不能随会话转移的运行或副作用。"""
-    return any(
-        row.get(key)
-        for key in ("inflight", "unresolved_run", "quarantined", "overflow_input")
+    """区分仍挂在映射上的请求和已结束轮次的投递标记。"""
+    return bool(
+        row.get("inflight")
+        or row.get("unresolved_run")
+        or row.get("quarantined")
+        not in (None, "interrupted", "delivery_or_filter_changed", "context_overflow")
+    )
+
+
+def replaceable(row):
+    """仅有明确托管来源且没有在途收据的 Agent 可以自动换新。"""
+    return (
+        row.get("origin") == "managed" and not row.get("inherited") and not blocked(row)
     )
 
 
@@ -87,7 +96,7 @@ async def candidates(records, data):
     # 显式解除映射不应在下一次提问时被自动撤销。
     if any(row["owner"] == shared_agent.OWNER for row in agents):
         raise DshUnavailable("共享 Agent 已解除关联，请选择会话或显式新建。")
-    ranked = []
+    eligible = []
     for rid in dict.fromkeys(row["remote_id"] for row in agents):
         rows = records_for(data, rid)
         try:
@@ -100,9 +109,19 @@ async def candidates(records, data):
             or item.get("created") is not True
         ):
             continue
-        ranked.append((await shared_agent.last_activity(item["local_id"]), rid, rows))
-    if not ranked:
+        eligible.append(rows)
+    if not eligible:
         raise DshUnavailable("有旧 Agent 会话，但无法安全接管，请在会话管理中选择。")
+    if len(eligible) == 1:
+        return eligible
+    ranked = [
+        (
+            await shared_agent.last_activity(rows[-1]["local_id"]),
+            rows[-1]["remote_id"],
+            rows,
+        )
+        for rows in eligible
+    ]
     return [
         rows for _, _, rows in sorted(ranked, key=lambda row: row[:2], reverse=True)
     ]

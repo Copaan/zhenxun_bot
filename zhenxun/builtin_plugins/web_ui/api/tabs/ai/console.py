@@ -270,13 +270,14 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     )
     from zhenxun.builtin_plugins.ai_chat._data_source import AIChatManager
     from zhenxun.builtin_plugins.ai_chat._runner import (
+        admission_issue,
         agent_runner,
         run_dsh,
         select_dsh_session,
     )
     from zhenxun.builtin_plugins.ai_chat._safety import Safety, SessionLimit
     from zhenxun.builtin_plugins.ai_chat._turn import FAILED_NOTICE, ChatTurn
-    from zhenxun.services.ai.core.exceptions import ControlFlowExit
+    from zhenxun.services.ai.core.exceptions import ControlFlowExit, RunInterrupted
     from zhenxun.services.ai.run.context import RunContext, ScheduledDeps
     from zhenxun.services.ai.run.session import session_manager
 
@@ -357,12 +358,14 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
                 raise ValueError("DSH 会话已变化")
         if payload.session_id and payload.session_id != context.session_id:
             raise ValueError("会话已变化")
-    except Exception:
+    except (Exception, RunInterrupted) as exc:
         await queue.put(
             {
                 "type": "done",
-                "error": "会话或权限已变化，请刷新后重试。",
-                "outcome": "failed",
+                "error": admission_issue(exc),
+                "outcome": "interrupted"
+                if isinstance(exc, RunInterrupted)
+                else "failed",
             }
         )
         return

@@ -640,7 +640,8 @@ class Conversations:
                     cls._changing.add(scene)
                 if shared:
                     await _shared_sessions.idle(
-                        *(i.session_id for i in (current, item) if i is not None)
+                        *(i.session_id for i in (current, item) if i is not None),
+                        protect_history=action in {"archive", "delete", "reset"},
                     )
                     if authorize:
                         await authorize()

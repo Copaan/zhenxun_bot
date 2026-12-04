@@ -33,6 +33,7 @@ from zhenxun.services.ai.run.dsh_desktop import (
     DesktopClient,
     DshUnavailable,
     desktop_version_issue,
+    discover_desktop,
 )
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 from zhenxun.services.log import logger
@@ -58,6 +59,7 @@ class DshSettings(BaseModel):
 
     transport: Literal["desktop", "sdk"] = "desktop"
     desktop_url: str = ""
+    desktop_install: str = ""
     home: str = ""
     sdk_bin: str = "dsh"
     sdk_home: str = ""
@@ -85,6 +87,7 @@ class DshSettings(BaseModel):
             value["migration_required"] = (
                 value.get("transport", "desktop") == "desktop"
                 and not value.get("desktop_url")
+                and not value.get("desktop_install")
                 and any(
                     value.get(key)
                     for key in ("bin", "api_provider", "base_url", "provider", "model")
@@ -882,8 +885,8 @@ class DshRuntime:
         }
 
     @staticmethod
-    def chat_preset_patch() -> str:
-        """生成供管理员合并到当前桌面 profile 的普通聊天预设。"""
+    def desktop_entries() -> tuple[dict, dict]:
+        """生成绑定当前真寻目录与守卫修订的聊天预设和顶层转发组件。"""
         guard = INTEGRATION.resolve()
         revision = hashlib.sha256(guard.read_bytes()).hexdigest()
         plugins = [
@@ -904,7 +907,16 @@ class DshRuntime:
                 "plugins": plugins,
             },
         }
-        return yaml.safe_dump([{"insert": [preset]}], sort_keys=False)
+        return preset, {
+            "id": "zhenxun-forwarding-retry",
+            "name": plugins[-1]["name"],
+            "config": {"root": str(DSH_PATH.resolve()), "mode": "bridge"},
+        }
+
+    @classmethod
+    def chat_preset_patch(cls) -> str:
+        """返回普通聊天预设的 YAML 表示。"""
+        return yaml.safe_dump([{"insert": [cls.desktop_entries()[0]]}], sort_keys=False)
 
     @staticmethod
     def verify_preset(document: dict, mode: str) -> str:
@@ -960,7 +972,14 @@ class DshRuntime:
                     ):
                         raise ValueError
             return hashlib.sha256(document["content"].encode()).hexdigest()
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            yaml.YAMLError,
+        ) as exc:
             raise DshUnavailable("DSH 专用预设或守卫组成不符，未提交问题。") from exc
 
     @staticmethod
@@ -972,14 +991,75 @@ class DshRuntime:
             raise DshUnavailable("桌面登录状态无法确认。")
         return state
 
+    @staticmethod
+    def _forwarding_ready(client, revision):
+        """核验所连桌面进程实际加载的转发守卫。"""
+        path = DSH_PATH / "forwarding-ready.json"
+        try:
+            if path.stat().st_mtime < client.identity[1]:
+                return False
+            marker = json.loads(path.read_bytes())
+        except (ValueError, OSError):
+            return False
+        return (
+            isinstance(marker, dict)
+            and marker.get("pid") == client.identity[0]
+            and marker.get("revision") == revision
+        )
+
     @classmethod
-    async def status(cls, settings: DshSettings) -> dict:
+    async def _desktop_readiness(cls, client, revision) -> dict:
+        presets = await client.rpc("agentPresets/list", args={})
+        entries = presets if isinstance(presets, list) else presets["presets"]
+        ready = {
+            "native_ready": cls._forwarding_ready(client, revision),
+            "standard_ready": any(p.get("id") == "standard" for p in entries),
+            "presets": {
+                mode: any(p.get("id") == name for p in entries)
+                for mode, name in PRESETS.items()
+            },
+        }
+        if ready["presets"]["chat"]:
+            document = await client.rpc(
+                "agentPresets/read", args={"agentPreset": PRESETS["chat"]}
+            )
+            try:
+                cls.verify_preset(document, "chat")
+            except DshUnavailable:
+                ready["presets"]["chat"] = False
+                ready["chat_preset_issue"] = "普通聊天预设与当前真寻守卫不一致。"
+            else:
+                ready["chat_compaction_declared"] = (
+                    cls._compaction_group() in yaml.safe_load(document["content"])
+                )
+                if not ready["chat_compaction_declared"]:
+                    ready["chat_preset_issue"] = (
+                        "普通聊天可用，当前预设未声明原生压缩。"
+                    )
+        else:
+            ready["chat_preset_issue"] = "桌面未加载真寻普通聊天预设。"
+        return ready
+
+    @classmethod
+    async def status(cls, settings: DshSettings, *, inspect_profile=False) -> dict:
+        """只读检查当前执行端；管理页另行检查桌面磁盘配置。"""
         if settings.transport == "sdk":
             from .dsh_sdk import SdkClient
 
             return await SdkClient.status(settings)
+        return await cls.desktop_connection(
+            settings, "check" if inspect_profile else None
+        )
+
+    @classmethod
+    async def desktop_connection(
+        cls, settings: DshSettings, action: Literal["check", "configure"] | None
+    ) -> dict:
+        """连接选定桌面，显式配置时合并 profile，再验证实际加载结果。"""
         from zhenxun.services.ai.llm.api import text_media_capabilities
 
+        if settings.transport != "desktop":
+            raise DshUnavailable("当前未选择 DSH 桌面。")
         media = text_media_capabilities()
         result = {
             "transport": "desktop",
@@ -1017,61 +1097,72 @@ class DshRuntime:
             return result
         client = None
         try:
-            client = await DesktopClient.open(settings.desktop_url, settings.home)
+            location = (settings.desktop_url, settings.home, settings.desktop_install)
+            profile = {}
+            if action:
+                target, home = await asyncio.to_thread(discover_desktop, *location)
+                profile = result["desktop_profile"] = {
+                    "executable": str(target.executable),
+                    "path": str(home.resolve() / "profiles/desktop/cordis.patch.yml"),
+                }
+                client = await DesktopClient.connect(target, home)
+            else:
+                client = await DesktopClient.open(*location)
             result.update(
                 connected=True, endpoint=client.endpoint, version=client.version
             )
             if issue := desktop_version_issue(client.version):
                 result["reason"] = issue
                 return result
+            if action:
+                from .dsh_profile import desktop_profile
+
+                try:
+                    profile.update(
+                        await asyncio.to_thread(
+                            desktop_profile,
+                            client.home,
+                            cls.desktop_entries(),
+                            write=action == "configure",
+                        )
+                    )
+                except DshUnavailable as exc:
+                    profile.update(state="blocked", reason=str(exc))
             login = await cls.desktop_login(client)
             result.update(login_state=login, logged_in=login == "credential-stored")
-            if not result["logged_in"]:
+            if not result["logged_in"] and not action:
                 result["reason"] = "桌面已连接，请先登录。"
                 return result
-            presets = await client.rpc("agentPresets/list", args={})
-            entries = (
-                presets if isinstance(presets, list) else presets.get("presets", [])
-            )
-            marker = read_json_locked(
-                DSH_PATH / "forwarding-ready.json", {}, strict=True
-            )
-            result["native_ready"] = bool(
-                marker
-                and marker.get("pid") == client.identity[0]
-                and marker.get("revision")
-                == hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
-            )
-            result["standard_ready"] = any(p.get("id") == "standard" for p in entries)
-            result["presets"] = {
-                mode: any(p.get("id") == name for p in entries)
-                for mode, name in PRESETS.items()
-            }
-            if result["presets"]["chat"]:
-                result["presets"]["chat"] = False
-                document = await client.rpc(
-                    "agentPresets/read", args={"agentPreset": PRESETS["chat"]}
+            revision = hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
+            ready = await cls._desktop_readiness(client, revision)
+            if action == "configure" and profile.get("state") == "current":
+                for check in range(5):
+                    if ready.get("chat_compaction_declared") and ready["native_ready"]:
+                        break
+                    await asyncio.sleep(1)
+                    # 转发组件未加载时只等待其本地回执，不反复请求桌面预设。
+                    if (
+                        check < 4
+                        and not ready["native_ready"]
+                        and not cls._forwarding_ready(client, revision)
+                    ):
+                        continue
+                    ready = await cls._desktop_readiness(client, revision)
+            result.update(ready)
+            if action:
+                profile["loaded"] = bool(
+                    ready.get("chat_compaction_declared") and ready["native_ready"]
                 )
-                try:
-                    cls.verify_preset(document, "chat")
-                    result["presets"]["chat"] = True
-                    result["chat_compaction_declared"] = (
-                        cls._compaction_group() in yaml.safe_load(document["content"])
-                    )
-                    if not result["chat_compaction_declared"]:
-                        result["chat_preset_issue"] = (
-                            "普通聊天可用，当前预设未声明原生压缩。"
-                        )
-                        result["chat_preset_patch"] = cls.chat_preset_patch()
-                except DshUnavailable:
-                    result["presets"]["chat"] = False
-                    result["chat_preset_issue"] = "真寻普通聊天预设与当前守卫不一致。"
-            else:
-                result["chat_preset_issue"] = "桌面未加载真寻普通聊天预设。"
-            if not result["presets"]["chat"]:
+            if result.get("chat_preset_issue"):
                 result["chat_preset_patch"] = cls.chat_preset_patch()
-            result["reason"] = "桌面已连接，每轮执行前会再次校验授权。"
+            result["reason"] = (
+                "桌面已连接，每轮执行前会再次校验授权。"
+                if result["logged_in"]
+                else "桌面已连接，请先登录。"
+            )
         except (Exception, RunInterrupted) as exc:
+            if action and isinstance(exc, DshUnavailable) and exc.details:
+                result.setdefault("desktop_profile", {}).update(exc.details)
             result["reason"] = (
                 str(exc)
                 if isinstance(exc, DshUnavailable)
@@ -1211,6 +1302,12 @@ class DshRuntime:
 
         if settings.transport != binding.get("transport", "desktop"):
             raise DshUnavailable("执行器传输已变化，请重新选择会话。")
+        info = context.run.operations.setdefault("dsh", {})
+        if info.setdefault("submission", "not_submitted") != "not_submitted":
+            raise DshUnavailable("本轮输入可能已提交，未重复启动。")
+        agent = binding["mode"] == "agent"
+        if agent and dsh_claims.blocked(binding):
+            raise DshUnavailable("共享 Agent 当前映射仍有未核验的运行，未提交或换新。")
         if settings.transport == "sdk":
             from .dsh_sdk import SdkClient
 
@@ -1219,7 +1316,9 @@ class DshRuntime:
             raise DshUnavailable(
                 "旧 SDK 配置不能连接桌面，请更新 desktop_url 与 home。"
             )
-        client = await DesktopClient.open(settings.desktop_url, settings.home)
+        client = await DesktopClient.open(
+            settings.desktop_url, settings.home, settings.desktop_install
+        )
         turn = _Turn(context, binding, client, approve, ask)
         cls._turns[context.run.run_id] = turn
         try:
@@ -1228,7 +1327,6 @@ class DshRuntime:
             if await cls.desktop_login(client) != "credential-stored":
                 raise DshUnavailable("桌面未登录，未提交问题。")
             guard_revision = hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
-            context.run.operations.setdefault("dsh", {})["submission"] = "not_submitted"
             DshControl.verify_home(binding, client)
             if binding.get("desktop_home") not in {None, str(client.home)}:
                 raise DshUnavailable("桌面数据目录已变化，未切换。")
@@ -1247,41 +1345,12 @@ class DshRuntime:
                 if turn.previous is not None:
                     old = turn.previous
                     reason = context.run.operations["dsh"]["recovered"]
-                    activity = await Foreground.observe(
-                        client, "desktop", old["remote_id"]
+                    await DshControl.recover(
+                        context, old, client, reason, candidate=binding
                     )
-                    if activity is Foreground.BUSY or (
-                        reason == "missing" and activity is not Foreground.MISSING
-                    ):
-                        raise DshUnavailable("原会话已开始执行，未切换。")
-                    if (
-                        await context.state["_dsh_authorization_check"]()
-                        != binding["mode"]
-                    ):
-                        raise DshUnavailable("授权已变化，未切换。")
-                    context.run.cancellation_token.raise_if_cancelled()
-                    DshControl.check_local(old, context)
-                    DshSessions.rotate_remote(old, reason, binding)
-                    context.run.operations["dsh"]["recovery_committed"] = reason
                     turn.binding, turn.previous = old, None
 
-            if binding.get("native"):
-                if (
-                    not binding["created"]
-                    or binding.get("quarantined")
-                    or binding.get("inflight")
-                ):
-                    presets = await client.rpc("agentPresets/list", args={})
-                    entries = (
-                        presets
-                        if isinstance(presets, list)
-                        else presets.get("presets", [])
-                    )
-                    if not any(
-                        p.get("id") == "standard" for p in entries
-                    ) and not binding.get("inherited"):
-                        raise DshUnavailable("桌面缺少 standard 预设，未切换。")
-            else:
+            if not binding.get("native"):
                 presets = await client.rpc("agentPresets/list", args={})
                 entries = (
                     presets if isinstance(presets, list) else presets.get("presets", [])
@@ -1295,7 +1364,7 @@ class DshRuntime:
                     "chat" if binding["preset"] == PRESETS["chat"] else "agent"
                 )
                 preset_revision = cls.verify_preset(document, execution_mode)
-            if binding.get("inflight") or binding.get("quarantined"):
+            if not agent and (binding.get("inflight") or binding.get("quarantined")):
                 await recover(binding.get("quarantined") or "previous_run_unknown")
             elif binding.get("created"):
                 activity = await Foreground.observe(
@@ -1397,14 +1466,17 @@ class DshRuntime:
         from .dsh_control import DshControl, Foreground
 
         binding, client, context = turn.binding, turn.client, turn.context
-        marker = read_json_locked(DSH_PATH / "forwarding-ready.json", None, strict=True)
-        if (
-            not marker
-            or marker.get("pid") != client.identity[0]
-            or marker.get("revision") != revision
-        ):
-            raise DshUnavailable("桌面转发重试组件尚未就绪，未发送问题。")
+        if not cls._forwarding_ready(client, revision):
+            raise DshUnavailable(
+                "桌面未加载转发组件，请在 WebUI 的 DSH 设置中配置并连接。未发送问题。"
+            )
         if not binding["created"]:
+            presets = await client.rpc("agentPresets/list", args={})
+            entries = (
+                presets if isinstance(presets, list) else presets.get("presets", [])
+            )
+            if not any(p.get("id") == "standard" for p in entries):
+                raise DshUnavailable("桌面缺少 standard 预设，未创建会话。")
             workspace = DSH_PATH / "agent-workspaces" / binding["owner"]
             workspace.mkdir(parents=True, exist_ok=True)
             created = await client.rpc(

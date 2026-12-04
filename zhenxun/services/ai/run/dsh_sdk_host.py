@@ -21,7 +21,7 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 18
+SDK_CONNECTION_REVISION = 19
 
 
 class RpcRejected(ValueError):
@@ -29,6 +29,24 @@ class RpcRejected(ValueError):
 
 
 SHELL_TIMEOUT = {"timeoutMs": 300_000, "maxTimeoutMs": 1_800_000}
+
+
+def sdk_foreground(state) -> str:
+    """读取 SDK 前台状态；未加载不等于空闲或历史丢失。"""
+    if not isinstance(state, dict) or any(
+        type(state.get(key)) is not bool for key in ("loaded", "running")
+    ):
+        raise ValueError("SDK 未提供有效的加载或运行状态。")
+    pending = state.get("pendingInput", [])
+    queue = state.get("queue", [] if not state["loaded"] else None)
+    if not isinstance(queue, list) or not isinstance(pending, list):
+        raise ValueError("SDK 未提供有效的队列状态。")
+    busy = bool(state["running"] or queue or pending)
+    if not state["loaded"]:
+        if busy or state.get("confirmed") is not False:
+            raise ValueError("SDK 前台状态不一致。")
+        return "unloaded"
+    return "busy" if busy else "idle"
 
 
 def private_directory(path: Path) -> None:
@@ -349,15 +367,33 @@ class Worker:
         if not temporary:
             self.defaults = (params["model"], params.get("thinking") or "")
 
+    async def history_state(self, args):
+        """核验按会话标识返回的持久历史状态。"""
+        state = await self.control("historyState", args)
+        if (
+            not isinstance(state, dict)
+            or state.get("sessionId") != args["sessionId"]
+            or state.get("history") not in ("readable", "missing", "unreadable")
+        ):
+            raise ValueError("SDK 历史状态回执无效，未更换会话。")
+        return state
+
     async def resume_session(self, args):
         """在本 Worker 的串行恢复窗口内，让 SDK 按原生投影恢复模型。"""
         try:
             detail = await self.control("describe", args)
         except ValueError:
-            state = await self.control("historyState", args)
+            state = await self.history_state(args)
             if state.get("history") in {"missing", "unreadable"}:
                 return state
             raise
+        if (
+            not isinstance(detail, dict)
+            or detail.get("remote_id") != args["sessionId"]
+            or detail.get("detail_readable") is not True
+            or type(detail.get("loaded")) is not bool
+        ):
+            raise ValueError("SDK 会话详情回执无效，未恢复会话。")
         model = detail.get("model") or {}
         route = (model.get("model"), model.get("reasoningEffort") or "")
         defaults = self.defaults
@@ -533,7 +569,7 @@ class Worker:
                 return self.runs[run_id]
             session_id = params["session_id"]
             state = await self.control("state", {"sessionId": session_id})
-            if state.get("running") or state.get("queue"):
+            if sdk_foreground(state) == "busy":
                 raise ValueError("SDK 会话仍有任务；不会追加或重放输入。")
             if self.mode == "chat":
                 await self.control(
@@ -760,6 +796,7 @@ class Host:
         if method == "control" and params.get("method") not in {
             "list",
             "describe",
+            "historyState",
             "targetCurrent",
             "cancel",
             "state",
@@ -889,6 +926,8 @@ class Host:
             async with worker.lock:
                 ident = params["session_id"]
                 args = {"sessionId": ident}
+                if params.get("unloaded") is True:
+                    worker.loaded.discard(ident)
                 if ident not in worker.loaded:
                     if mode == "chat":
                         await worker.control(
@@ -900,7 +939,7 @@ class Host:
                         if state["history"] != "ready":
                             return {"session_id": ident, "history": state["history"]}
                     except RpcRejected:
-                        state = await worker.control("historyState", args)
+                        state = await worker.history_state(args)
                         if state.get("history") not in {"missing", "unreadable"}:
                             raise
                         return {"session_id": ident, "history": state["history"]}
