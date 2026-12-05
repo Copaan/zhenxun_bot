@@ -47,11 +47,39 @@ BWRAP_PROBE = [
 ]
 
 
+_IDEMPOTENT_SDK_METHODS = frozenset({"status", "poll", "run_status"})
+_IDEMPOTENT_CONTROL_METHODS = frozenset(
+    {"list", "state", "describe", "historyState", "checkConnection", "capabilities"}
+)
+
+
+def sdk_api_base(base_url: str) -> str:
+    """将提供商地址转换为 SDK 可用的 Anthropic 兼容接口地址
+
+    参数:
+        base_url: 提供商配置的基础地址
+
+    返回:
+        str: SDK 使用的 DEEPSEEK_BASE_URL
+    """
+    from .dsh_sdk_host import SDK_API_BASE
+
+    cleaned = (base_url or "").strip().rstrip("/")
+    try:
+        address = urlsplit(cleaned)
+    except ValueError:
+        return SDK_API_BASE
+    if address.hostname == "api.deepseek.com" and address.path in {"", "/v1"}:
+        return SDK_API_BASE
+    return cleaned or SDK_API_BASE
+
+
 def eligible_providers():
-    """返回可供独立 SDK 使用的官方服务商，凭据仅在后端消费。"""
+    """返回可供独立 SDK 使用的模型提供商，官方 DeepSeek 排在前面。"""
     from zhenxun.services.ai.llm.manager import get_configured_providers
 
-    providers = []
+    official = []
+    custom = []
     for provider in get_configured_providers():
         try:
             address = urlsplit(provider.base_url)
@@ -59,12 +87,15 @@ def eligible_providers():
             continue
         if (
             provider.api_keys
-            and address.scheme == "https"
-            and address.hostname == "api.deepseek.com"
+            and address.scheme in {"http", "https"}
+            and bool(address.hostname)
             and any(model.enabled for model in provider.models)
         ):
-            providers.append(provider)
-    return providers
+            if address.hostname == "api.deepseek.com":
+                official.append(provider)
+            else:
+                custom.append(provider)
+    return [*official, *custom]
 
 
 class SdkClient:
@@ -122,6 +153,8 @@ class SdkClient:
             client.project_owned = registered_sdk_host(
                 process, boot=endpoint["boot"], home=home
             )
+            if client.project_owned:
+                cls._owned[home] = client.identity
             return client
         except (
             OSError,
@@ -139,73 +172,117 @@ class SdkClient:
     async def call(self, method, params=None, timeout=40):
         from .dsh_sdk_host import LIMIT
 
-        writer = None
-        try:
+        idempotent = method in _IDEMPOTENT_SDK_METHODS or (
+            method == "control"
+            and (params or {}).get("method") in _IDEMPOTENT_CONTROL_METHODS
+        )
+        max_attempts = 3 if idempotent else 1
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            writer = None
+            try:
 
-            async def request():
-                nonlocal writer
-                frame = (
-                    json.dumps(
-                        {
-                            "token": self.endpoint["token"],
-                            "method": method,
-                            "params": {
-                                "mode": self.mode,
-                                "generation": self.generation,
-                                **(params or {}),
+                async def request():
+                    nonlocal writer
+                    frame = (
+                        json.dumps(
+                            {
+                                "token": self.endpoint["token"],
+                                "method": method,
+                                "params": {
+                                    "mode": self.mode,
+                                    "generation": self.generation,
+                                    **(params or {}),
+                                },
                             },
-                        },
-                        ensure_ascii=False,
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    ).encode()
+                    if len(frame) > LIMIT:
+                        raise DshUnavailable(
+                            "SDK 请求过大，未提交；请缩小图片或减少附件。"
+                        )
+                    reader, writer = await asyncio.open_connection(
+                        "127.0.0.1", int(self.endpoint["port"]), limit=LIMIT
                     )
-                    + "\n"
-                ).encode()
-                if len(frame) > LIMIT:
-                    raise DshUnavailable("SDK 请求过大，未提交；请缩小图片或减少附件。")
-                reader, writer = await asyncio.open_connection(
-                    "127.0.0.1", int(self.endpoint["port"]), limit=LIMIT
-                )
-                writer.write(frame)
-                await writer.drain()
-                line = await reader.readline()
-                if not line:
-                    raise ConnectionError
-                result = json.loads(line)
-                if not isinstance(result, dict) or not isinstance(
-                    result.get("boot"), str
-                ):
-                    raise ValueError
-                if result["boot"] != self.endpoint["boot"]:
-                    raise DshUnavailable("SDK 宿主代际已变化；不会恢复原运行。")
-                if "error" in result:
-                    error = result["error"]
-                    if not isinstance(error, str) or not error or "result" in result:
+                    writer.write(frame)
+                    await writer.drain()
+                    line = await reader.readline()
+                    if not line:
+                        raise ConnectionError
+                    result = json.loads(line)
+                    if not isinstance(result, dict) or not isinstance(
+                        result.get("boot"), str
+                    ):
                         raise ValueError
-                    raise DshUnavailable(error)
-                return result["result"]
+                    if result["boot"] != self.endpoint["boot"]:
+                        raise DshUnavailable("SDK 宿主代际已变化；不会恢复原运行。")
+                    if "error" in result:
+                        error = result["error"]
+                        if (
+                            not isinstance(error, str)
+                            or not error
+                            or "result" in result
+                        ):
+                            raise ValueError
+                        rpc = result.get("rpc_method")
+                        known = {
+                            "initialize",
+                            "session/resume",
+                            "session/prompt",
+                            "session/working-directory/set",
+                        }
+                        raise DshUnavailable(
+                            error,
+                            {
+                                "stage": "sdk_worker"
+                                if isinstance(rpc, str) and rpc in known
+                                else "sdk_host",
+                                "method": rpc
+                                if isinstance(rpc, str) and rpc in known
+                                else (params or {}).get("method", method),
+                                "category": "rpc_rejected"
+                                if isinstance(rpc, str) and rpc in known
+                                else "host_rejected",
+                            },
+                        )
+                    return result["result"]
 
-            return await asyncio.wait_for(request(), timeout)
-        except (OSError, asyncio.TimeoutError) as exc:
-            raise RunInterrupted("SDK 宿主通信中断") from exc
-        except (ValueError, KeyError) as exc:
-            raise RunInterrupted("SDK 宿主返回的协议字段无效") from exc
-        finally:
-            if writer:
-                writer.close()
-                with contextlib.suppress(OSError):
-                    await writer.wait_closed()
+                return await asyncio.wait_for(request(), timeout)
+            except (OSError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(0.25 * (attempt + 1))
+                    continue
+                raise RunInterrupted("SDK 宿主通信中断") from exc
+            except (ValueError, KeyError) as exc:
+                raise RunInterrupted("SDK 宿主返回的协议字段无效") from exc
+            finally:
+                if writer:
+                    writer.close()
+                    with contextlib.suppress(OSError):
+                        await writer.wait_closed()
+        raise RunInterrupted("SDK 宿主通信中断") from last_exc
 
     @classmethod
     def credentials(cls, settings) -> dict:
-        """只从已配置的官方 DeepSeek 提供商取密钥，不读取桌面账号。"""
+        """从已配置的提供商取密钥与接口地址，支持官方 DeepSeek 与自定义兼容代理。"""
         eligible = [
             p
             for p in eligible_providers()
             if not settings.sdk_provider or p.name == settings.sdk_provider
         ]
+        if not settings.sdk_provider and len(eligible) > 1:
+            official = [
+                p
+                for p in eligible
+                if urlsplit(p.base_url).hostname == "api.deepseek.com"
+            ]
+            if len(official) == 1:
+                eligible = official
         if len(eligible) != 1:
-            raise DshUnavailable(
-                "请在 sdk_provider 中指定一个已配置的官方 DeepSeek 提供商。"
-            )
+            raise DshUnavailable("请在 sdk_provider 中指定一个已配置的模型提供商。")
         provider = eligible[0]
         models = [m.name for m in provider.models if m.enabled]
         model = settings.sdk_model or (models[0] if models else "")
@@ -219,16 +296,66 @@ class SdkClient:
         return {
             "bin": str(Path(executable).expanduser().resolve()),
             "api_key": provider.api_keys[0],
+            "api_base": sdk_api_base(provider.base_url),
             "model": model,
             "thinking": settings.sdk_thinking,
             "permission": settings.permission,
         }
 
     @classmethod
+    def _recover_owned_hosts(cls) -> int:
+        """扫描项目登记目录，接管跨重启残留的本项目 SDK 宿主并清理失效登记文件
+
+        返回:
+            int: 纳管的存活宿主数量
+        """
+        from zhenxun.services.launcher.lease import LEASE_DIR
+
+        lease_dir = sdk_project() / LEASE_DIR
+        if not lease_dir.is_dir():
+            return 0
+        recovered = 0
+        for path in list(lease_dir.glob("sdk-*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf8"))
+                if not isinstance(record, dict):
+                    path.unlink(missing_ok=True)
+                    continue
+                boot = record.get("boot")
+                home_raw = record.get("home")
+                spawn = record.get("spawn")
+                if (
+                    not isinstance(boot, str)
+                    or not isinstance(home_raw, str)
+                    or not isinstance(spawn, list)
+                    or len(spawn) != 2
+                    or type(spawn[0]) is not int
+                ):
+                    continue
+                home = Path(home_raw).expanduser().resolve()
+                proc = psutil.Process(spawn[0])
+                if (
+                    proc.is_running()
+                    and proc.create_time() == spawn[1]
+                    and registered_sdk_host(proc, boot=boot, home=home)
+                ):
+                    cls._owned[home] = (boot, proc.pid, proc.create_time())
+                    recovered += 1
+                else:
+                    path.unlink(missing_ok=True)
+            except (psutil.NoSuchProcess, ValueError, KeyError):
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+            except (OSError, psutil.Error):
+                continue
+        return recovered
+
+    @classmethod
     def start_lifecycle(cls):
-        """开启新一轮宿主管理，丢弃已结束的关闭收据。"""
+        """开启新一轮宿主管理，丢弃已结束的关闭收据并接管跨重启遗留宿主。"""
         cls._drains = {k: v for k, v in cls._drains.items() if not v.done()}
         cls.closing = False
+        cls._recover_owned_hosts()
 
     @classmethod
     async def _launch_host(cls, settings, mode):
@@ -379,6 +506,32 @@ class SdkClient:
             raise DshUnavailable("SDK 启动所属的运行周期已结束。")
         return client
 
+    @staticmethod
+    def _host_record_alive(home: Path, record: dict) -> bool:
+        """核验 host.json 记录的进程是否仍是当前目录的 SDK 宿主，避免 PID 复用死锁。"""
+        pid = record.get("pid")
+        if type(pid) is not int or pid <= 0:
+            return True
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running():
+                return False
+            created = record.get("create_time")
+            if (
+                isinstance(created, int | float)
+                and abs(proc.create_time() - created) > 1.0
+            ):
+                return False
+            argv = proc.cmdline()
+            if not any(Path(arg).name == "dsh_sdk_host.py" for arg in argv):
+                return False
+            index = argv.index("--home")
+            return Path(argv[index + 1]).resolve() == home
+        except (psutil.NoSuchProcess, ValueError, IndexError, OSError):
+            return False
+        except psutil.AccessDenied:
+            return True
+
     @classmethod
     async def ensure(cls, settings, mode, *, deadline=None):
         from zhenxun.services.lifecycle import lifecycle_kernel
@@ -399,14 +552,18 @@ class SdkClient:
             try:
                 client = await cls.open(settings, mode)
             except DshUnavailable:
-                endpoint = cls.home_for(settings) / "zhenxun-control" / "host.json"
+                home = cls.home_for(settings)
+                endpoint = home / "zhenxun-control" / "host.json"
                 if endpoint.exists():
                     try:
-                        pid = json.loads(endpoint.read_text("utf8"))["pid"]
-                        if type(pid) is not int or psutil.pid_exists(pid):
+                        record = json.loads(endpoint.read_text("utf8"))
+                        if not isinstance(record, dict) or cls._host_record_alive(
+                            home, record
+                        ):
                             raise DshUnavailable(
                                 "SDK 原宿主身份或连接待核验，未并行启动。"
                             )
+                        endpoint.unlink(missing_ok=True)
                     except (OSError, KeyError, ValueError) as exc:
                         raise DshUnavailable(
                             "SDK 宿主记录不可读，未并行启动。"
@@ -510,7 +667,7 @@ class SdkClient:
 
     @classmethod
     async def shutdown(cls):
-        """封闭准入并排空本次使用过的项目宿主。"""
+        """封闭准入并排空所有归属当前项目的空闲 SDK 宿主。"""
         from zhenxun.services.lifecycle.deadline import remaining_timeout
 
         if not cls.closing:
@@ -520,6 +677,7 @@ class SdkClient:
             await asyncio.wait(
                 tuple(cls._launches.values()), timeout=remaining_timeout(2)
             )
+        cls._recover_owned_hosts()
         await asyncio.gather(
             *(
                 asyncio.shield(cls._settle_host(h, i))
@@ -535,14 +693,10 @@ class SdkClient:
 
     @staticmethod
     def needs_restart(status):
-        """核对当前宿主及已启动 Worker 的连接契约。"""
-        from .dsh_sdk_host import SDK_API_BASE, SDK_CONNECTION_REVISION
+        """核对当前宿主的连接协议版本。"""
+        from .dsh_sdk_host import SDK_CONNECTION_REVISION
 
-        return status.get("connection_revision") != SDK_CONNECTION_REVISION or any(
-            worker.get("api_base") != SDK_API_BASE
-            for worker in status.get("workers", {}).values()
-            if worker.get("ready")
-        )
+        return status.get("connection_revision") != SDK_CONNECTION_REVISION
 
     @classmethod
     async def status(cls, settings):
@@ -712,9 +866,22 @@ class SdkClient:
         if activity is Foreground.BUSY:
             raise DshUnavailable("此 SDK 会话仍在运行，请等待或显式停止。")
         reason = None
-        if binding["mode"] != "agent":
-            reason = binding.get("quarantined") or (
-                "previous_run_unknown" if binding.get("inflight") else None
+        quarantine = binding.get("quarantined")
+        stale_state = bool(
+            binding.get("inflight") or binding.get("unresolved_run") or quarantine
+        )
+        if binding["mode"] != "agent" and quarantine in {
+            "context_overflow",
+            "context_overflow_effect_unknown",
+            "delivery_or_filter_changed",
+        }:
+            reason = quarantine
+        elif stale_state:
+            records.update(
+                binding,
+                inflight=None,
+                unresolved_run=None,
+                quarantined=None,
             )
         if not reason and binding["created"]:
             receipt = await client.call(
@@ -738,16 +905,35 @@ class SdkClient:
         if reason:
             if binding.get("sdk_home") != home:
                 raise DshUnavailable("无法确认原 SDK 数据目录，未更换会话。")
-            await DshControl.recover(context, binding, client, reason)
-        elif activity is Foreground.IDLE:
-            turn.note_pressure(state.get("pressure"))
-        records.update(
-            binding,
-            sdk_home=home,
-            home_identity=DshControl.home_identity(client),
-            quarantined=None,
-            inflight=turn.inflight(),
-        )
+            candidate = await DshControl.recover(context, binding, client, reason)
+            receipt = await client.call(
+                "create_managed", {"session_id": candidate["remote_id"]}
+            )
+            if (
+                not isinstance(receipt, dict)
+                or receipt.get("session_id") != candidate["remote_id"]
+                or receipt.get("ready") is not True
+            ):
+                raise DshUnavailable("SDK 候选会话未确认，保留原映射。")
+            candidate.update(
+                created=True,
+                sdk_home=home,
+                home_identity=DshControl.home_identity(client),
+                inflight=turn.inflight(),
+            )
+            await DshControl.recover(
+                context, binding, client, reason, candidate=candidate
+            )
+        else:
+            if activity is Foreground.IDLE:
+                turn.note_pressure(state.get("pressure"))
+            records.update(
+                binding,
+                sdk_home=home,
+                home_identity=DshControl.home_identity(client),
+                quarantined=None,
+                inflight=turn.inflight(),
+            )
         client.context = context
         client.run_id = context.run.run_id
         DshRuntime._turns[context.run.run_id] = turn
@@ -843,8 +1029,8 @@ class SdkClient:
             "answer", {"run_id": self.run_id, "id": question["id"], "answer": result}
         )
 
-    async def stop(self, session_id, request_id):
-        del request_id
+    async def stop(self, session_id, request_id, *, force_cancel: bool = False):
+        del request_id, force_cancel
         state = await self.call(
             "control",
             {

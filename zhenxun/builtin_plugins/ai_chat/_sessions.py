@@ -56,6 +56,28 @@ class Conversations:
         return await cls.owner_entry(caller, entry, enabled)
 
     @classmethod
+    async def agent_entries(cls) -> list[str]:
+        """只读列出已开启共享 Agent 的入口场景标识，不把执行器映射当作入口开关。"""
+        entries: list[str] = []
+        last = 0
+        while (
+            rows := await AIChatScene.filter(id__gt=last)
+            .order_by("id")
+            .limit(256)
+            .values_list("id", "scene_id", "settings")
+        ):
+            for _, scene_id, values in rows:
+                if (values or {}).get("_personal_entries"):
+                    entries.append(scene_id)
+            last = rows[-1][0]
+        return entries
+
+    @classmethod
+    async def has_agent_entries(cls) -> bool:
+        """只读检查是否有已开启的入口，不把执行器映射当作入口开关。"""
+        return bool(await cls.agent_entries())
+
+    @classmethod
     async def owner_entry(cls, owner, entry, enabled=None):
         """读写可信所有者的入口设置，不变更当前对话。"""
         console = entry.startswith("webui_entry:")

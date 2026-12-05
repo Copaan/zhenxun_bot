@@ -49,11 +49,7 @@ class SdkInstaller:
         self.driver = None
 
     def bind_lifecycle(self, driver):
-        """每个驱动只注册一次安装器的启动与关闭回调。"""
-        if self.driver is driver:
-            return
-        driver.on_startup(self.startup)
-        driver.on_shutdown(self.close)
+        """保留兼容入口；安装器启停统一由 PriorityLifecycle 编排。"""
         self.driver = driver
 
     async def startup(self):
@@ -620,11 +616,38 @@ class SdkInstaller:
         return self.status()
 
     async def close(self):
+        from zhenxun.services.lifecycle.deadline import remaining_timeout
+
         self.closing = True
         if self.task and not self.task.done():
             self.task.cancel()
+            timeout = max(0.5, remaining_timeout(6.0))
             with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(self.task), 10)
+                await asyncio.wait_for(asyncio.shield(self.task), timeout)
 
 
 sdk_installer = SdkInstaller(DATA_PATH / "ai" / "dsh" / "sdk-install")
+
+
+def _register_sdk_installer_lifecycle() -> None:
+    from zhenxun.utils.manager.priority_manager import PriorityLifecycle
+
+    @PriorityLifecycle.on_startup(
+        priority=88,
+        stage="runtime",
+        component_id="runtime:dsh_sdk_installer",
+        failure_policy="degrade",
+    )
+    async def _start_sdk_installer() -> None:
+        await sdk_installer.startup()
+
+    @PriorityLifecycle.on_shutdown(
+        priority=65,
+        timeout=8,
+        component_id="runtime:dsh_sdk_installer",
+    )
+    async def _stop_sdk_installer() -> None:
+        await sdk_installer.close()
+
+
+_register_sdk_installer_lifecycle()

@@ -55,15 +55,23 @@ def blocked(row):
         row.get("inflight")
         or row.get("unresolved_run")
         or row.get("quarantined")
-        not in (None, "interrupted", "delivery_or_filter_changed", "context_overflow")
+        not in (
+            None,
+            "interrupted",
+            "delivery_or_filter_changed",
+            "context_overflow",
+            "context_overflow_effect_unknown",
+            "settlement_unconfirmed",
+        )
     )
 
 
 def replaceable(row):
-    """仅有明确托管来源且没有在途收据的 Agent 可以自动换新。"""
-    return (
-        row.get("origin") == "managed" and not row.get("inherited") and not blocked(row)
-    )
+    """明确托管或手工选定且无未决收据的映射可在确认损坏后换新。"""
+    return (row.get("origin"), bool(row.get("inherited"))) in {
+        ("managed", False),
+        ("selected", True),
+    } and not blocked(row)
 
 
 def target(records, rows):

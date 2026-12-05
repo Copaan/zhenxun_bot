@@ -27,16 +27,18 @@ from zhenxun.utils.platform import PlatformUtils
 from ._data_source import MODULE
 from ._send import Scene, SendQuota
 
-STICKER_MAX_BYTES = 2 * 1024 * 1024
-"""单个表情的大小上限"""
+STICKER_MAX_BYTES = 15 * 1024 * 1024
+"""单个表情的大小上限（15MB）"""
 STICKER_MAX_PIXELS = 4096 * 4096
 """单个表情的像素上限，避免解码超大尺寸的图片"""
 THUMB_SIZE = (160, 160)
 """WebUI 缩略图尺寸"""
-TOP_USED = 5
+TOP_RELEVANT = 5
+"""提醒中按当前对话内容匹配出的相关表情数"""
+TOP_USED = 3
 """提醒中列出的最常用表情数"""
-TOP_NEW = 3
-"""提醒中列出的最近收藏表情数"""
+TOP_EXPLORE = 4
+"""提醒中轮换展示的新收藏/未使用表情数（打破只发老表情的马太效应）"""
 RECENT_MINUTES = 30
 """最近这么多分钟内发过的表情不列入提醒"""
 MARKER = re.compile(r"[\[【]\s*表情\s*[:：]\s*#?(\d+)\s*[\]】]")
@@ -45,12 +47,14 @@ TAIL_MARKER = re.compile(
     r"[\[【][ \t]*表情[ \t]*[:：]?[ \t]*#[ \t]*([0-9]{1,18})(?![0-9])"
     r"[^\[\]【】\r\n`]{0,80}[\]】][ \t]*\Z"
 )
-FIELD_WEIGHTS = (3.0, 2.0, 1.0)
+FIELD_WEIGHTS = (3.0, 2.5, 2.0)
 """搜索时备注、标签、适用场合的权重"""
 DESCRIBE_PROMPT = (
-    "这是一张聊天表情图。只输出 JSON："
-    '{"remark": "几个字写它表达的意思", "tags": ["关键词", "最多 5 个"], '
-    '"usage": "一句话写适合在什么场合用"}'
+    "你正在整理自己的聊天表情库。请仔细看这张表情包（画面、文字、情绪和梗），"
+    "写出方便以后聊天检索与选用的说明。只输出 JSON："
+    '{"remark": "2到10字精炼写它表达的情绪或梗", '
+    '"tags": ["3到5个高频情绪/场景/角色关键词"], '
+    '"usage": "一句话写具体适合在什么聊天场合发送"}'
 )
 _FORMATS = {"PNG": "png", "JPEG": "jpg", "GIF": "gif", "WEBP": "webp"}
 SORTS = {
@@ -86,6 +90,15 @@ class Stickers:
 
     _describing: ClassVar[set[asyncio.Task]] = set()
     _describe_slot: ClassVar[asyncio.Semaphore | None] = None
+    _analyze_task: ClassVar[asyncio.Task | None] = None
+    _analyze_state: ClassVar[dict[str, object]] = {
+        "running": False,
+        "total": 0,
+        "done": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "last_error": "",
+    }
 
     @classmethod
     def folder(cls) -> Path:
@@ -147,7 +160,7 @@ class Stickers:
             ValueError: 图片过大、格式不支持、已设为不再收集或表情库已满
         """
         if len(data) > STICKER_MAX_BYTES:
-            raise ValueError("图片超过 2MB。")
+            raise ValueError("图片超过 15MB。")
         unsupported = "不是支持的图片格式（png / jpg / gif / webp）。"
         try:
             image = PILImage.open(BytesIO(data))
@@ -221,45 +234,162 @@ class Stickers:
         return await AISticker.exists(md5=md5) or await AIStickerBlock.exists(md5=md5)
 
     @classmethod
-    async def auto_describe(cls, sticker_id: int) -> None:
-        """用默认视觉模型（未配置时用对话模型）给没有备注的表情写备注、标签和适用场合，
-        全局一次一张，失败时保持原样
+    async def describe_bytes(cls, data: bytes) -> dict[str, object]:
+        """调用视觉模型分析表情包图片，返回规范化后的 remark、tags、usage
 
         参数:
-            sticker_id: 表情 id
+            data: 图片原始字节
+
+        返回:
+            dict[str, object]: {"remark": str, "tags": list[str], "usage": str}
+
+        异常:
+            ValueError: 模型未配置或未返回有效 JSON 说明
         """
         from zhenxun.services.ai.core.messages.parts import ImagePart, TextPart
         from zhenxun.services.ai.llm.api import chat
         from zhenxun.services.ai.llm.manager import get_default_model
 
-        model = get_default_model("vision")
+        model = get_default_model("vision") or get_default_model("chat")
+        if not model:
+            raise ValueError("未配置可用的视觉或对话模型。")
+        response = await chat(
+            [TextPart(text=DESCRIBE_PROMPT), ImagePart(raw=data)],
+            model=model,
+            timeout=60,
+        )
+        match = re.search(r"\{.*\}", response.text or "", re.S)
+        try:
+            result = json.loads(match.group(0)) if match else {}
+        except ValueError as exc:
+            raise ValueError("模型未返回有效 JSON 说明。") from exc
+        if not isinstance(result, dict) or not str(result.get("remark") or "").strip():
+            raise ValueError("模型未返回有效备注。")
+        raw_tags = result.get("tags")
+        if isinstance(raw_tags, list):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        elif isinstance(raw_tags, str) and raw_tags.strip():
+            tags = [t.strip() for t in re.split(r"[,，、\s]+", raw_tags) if t.strip()]
+        else:
+            tags = []
+        return {
+            "remark": _clean(str(result["remark"]), 64),
+            "tags": [_clean(t, 16) for t in tags if _clean(t, 16)][:10],
+            "usage": _clean(str(result.get("usage") or ""), 255),
+        }
+
+    @classmethod
+    async def auto_describe(
+        cls, sticker_id: int, *, force: bool = False
+    ) -> AISticker | None:
+        """用视觉模型为指定表情生成备注、标签和适用场合
+
+        参数:
+            sticker_id: 表情 id
+            force: 为 True 时覆盖已有说明；为 False 时仅补写无备注的表情
+
+        返回:
+            AISticker | None: 更新后的表情，未更新或失败时返回 None
+        """
         if cls._describe_slot is None:
-            cls._describe_slot = asyncio.Semaphore(1)
+            cls._describe_slot = asyncio.Semaphore(2)
         async with cls._describe_slot:
             sticker = await AISticker.get_or_none(id=sticker_id)
-            if sticker is None or sticker.remark:
-                return
+            if sticker is None or (not force and sticker.remark):
+                return None
             try:
                 data = await asyncio.to_thread(cls.path(sticker).read_bytes)
-                response = await chat(
-                    [TextPart(text=DESCRIBE_PROMPT), ImagePart(raw=data)],
-                    model=model,
-                    timeout=60,
-                )
-                match = re.search(r"\{.*\}", response.text, re.S)
-                result = json.loads(match.group(0)) if match else {}
+                note = await cls.describe_bytes(data)
             except Exception as e:
-                logger.debug(f"表情 #{sticker_id} 自动描述失败: {e}", MODULE)
-                return
-            if not isinstance(result, dict) or not result.get("remark"):
-                return
-            tags = result.get("tags")
-            await cls.update(
+                logger.debug(f"表情 #{sticker_id} AI 分析失败: {e}", MODULE)
+                if force:
+                    raise
+                return None
+            return await cls.update(
                 sticker_id,
-                str(result["remark"]),
-                [str(t) for t in tags] if isinstance(tags, list) else None,
-                str(result.get("usage") or ""),
+                str(note["remark"]),
+                list(note["tags"]),
+                str(note["usage"]),
             )
+
+    @classmethod
+    def analyze_status(cls) -> dict[str, object]:
+        """返回批量 AI 分析表情包的实时进度"""
+        running = bool(cls._analyze_task and not cls._analyze_task.done())
+        return {**cls._analyze_state, "running": running}
+
+    @classmethod
+    async def start_analyze(
+        cls, ids: list[int] | None = None, *, overwrite: bool = False
+    ) -> dict[str, object]:
+        """启动后台批量 AI 分析任务，为全部或指定表情生成备注、标签和适用场合
+
+        参数:
+            ids: 指定的表情 id 列表，为空时针对全库
+            overwrite: 是否覆盖已有完整说明的表情
+
+        返回:
+            dict[str, object]: 当前任务状态
+
+        异常:
+            ValueError: 已有分析任务在运行或没有需要分析的表情
+        """
+        if cls._analyze_task and not cls._analyze_task.done():
+            raise ValueError("已有表情分析任务正在进行中。")
+        query = AISticker.filter(id__in=ids) if ids else AISticker.all()
+        all_rows = await query.order_by("-id")
+        if overwrite:
+            targets = [s.id for s in all_rows]
+        else:
+            targets = [s.id for s in all_rows if not (s.remark and s.tags and s.usage)]
+        if not targets:
+            raise ValueError(
+                "没有需要分析的表情（若要重新分析已有说明的表情，请选择覆盖模式）。"
+            )
+        cls._analyze_state = {
+            "running": True,
+            "total": len(targets),
+            "done": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "last_error": "",
+        }
+
+        async def _worker() -> None:
+            try:
+                for sid in targets:
+                    try:
+                        updated = await cls.auto_describe(sid, force=True)
+                        if updated is not None:
+                            cls._analyze_state["succeeded"] = (
+                                int(cls._analyze_state["succeeded"]) + 1
+                            )
+                        else:
+                            cls._analyze_state["failed"] = (
+                                int(cls._analyze_state["failed"]) + 1
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        cls._analyze_state["failed"] = (
+                            int(cls._analyze_state["failed"]) + 1
+                        )
+                        cls._analyze_state["last_error"] = str(exc)[:200]
+                    finally:
+                        cls._analyze_state["done"] = int(cls._analyze_state["done"]) + 1
+            finally:
+                cls._analyze_state["running"] = False
+
+        cls._analyze_task = asyncio.create_task(_worker())
+        return cls.analyze_status()
+
+    @classmethod
+    def stop_analyze(cls) -> dict[str, object]:
+        """停止正在运行的批量 AI 分析任务"""
+        if cls._analyze_task and not cls._analyze_task.done():
+            cls._analyze_task.cancel()
+        cls._analyze_state["running"] = False
+        return cls.analyze_status()
 
     @classmethod
     async def push_qq(cls, bot: Bot, data: bytes, remark: str) -> None:
@@ -424,21 +554,71 @@ class Stickers:
         return stickers, count
 
     @classmethod
-    async def candidates(cls) -> list[AISticker]:
-        """提醒中列出的表情：最常用的与最近收藏的，最近发过的除外
+    async def candidates(cls, query: str = "") -> list[AISticker]:
+        """提醒中列出的表情：结合当前对话语义匹配、最常用与待探索的新/手动表情
+
+        参数:
+            query: 当前对话文本，用于召回与本轮语境最贴切的表情
 
         返回:
-            list[AISticker]: 表情
+            list[AISticker]: 去重后的候选表情列表
         """
+        import random
+
         since = time.time() - RECENT_MINUTES * 60
-        stickers = [
+        available = [
             s
             for s in await AISticker.all().order_by("-use_count", "-id")
             if not s.last_used_at or s.last_used_at.timestamp() < since
         ]
-        picked = stickers[:TOP_USED]
-        newest = sorted(stickers[TOP_USED:], key=lambda s: -s.id)[:TOP_NEW]
-        return picked + newest
+        if not available:
+            return []
+        picked: list[AISticker] = []
+        seen: set[int] = set()
+
+        def _add(items: list[AISticker], limit: int) -> None:
+            added = 0
+            for s in items:
+                if s.id in seen:
+                    continue
+                seen.add(s.id)
+                picked.append(s)
+                added += 1
+                if added >= limit:
+                    break
+
+        # 1. 按当前对话内容优先召回语义/关键词最匹配的表情（含手动导入与 0 次使用的）
+        grams = _grams(query)
+        if grams:
+            scored = []
+            for s in available:
+                texts = (s.remark, " ".join(s.tags or []), s.usage)
+                score = sum(
+                    weight * len(grams & _grams(text)) / len(grams)
+                    for text, weight in zip(texts, FIELD_WEIGHTS)
+                )
+                if score > 0:
+                    scored.append((score, s))
+            scored.sort(key=lambda item: (-item[0], -item[1].id))
+            _add([s for _, s in scored], TOP_RELEVANT)
+
+        # 2. 补充最常用的表情
+        _add(available, TOP_USED)
+
+        # 3. 轮换展示未使用/较少使用的新表情（优先手动上传与未用过的）
+        remaining = [s for s in available if s.id not in seen]
+        fresh = [s for s in remaining if s.use_count == 0 or s.source == "webui"]
+        pool = fresh or remaining
+        if len(pool) > TOP_EXPLORE:
+            newest_half = sorted(pool, key=lambda s: -s.id)[: TOP_EXPLORE // 2]
+            others = [s for s in pool if s not in newest_half]
+            sampled = random.sample(
+                others, min(TOP_EXPLORE - len(newest_half), len(others))
+            )
+            _add(newest_half + sampled, TOP_EXPLORE)
+        else:
+            _add(sorted(pool, key=lambda s: -s.id), TOP_EXPLORE)
+        return picked
 
     @classmethod
     def describe(cls, sticker: AISticker) -> str:
@@ -455,7 +635,7 @@ class Stickers:
             text += f" [{'、'.join(sticker.tags)}]"
         if sticker.usage:
             text += f" 适合：{sticker.usage}"
-        return text + f"（用过 {sticker.use_count} 次）"
+        return text
 
     @classmethod
     async def send(
@@ -465,7 +645,6 @@ class Stickers:
         reply_to: str = "",
         *,
         context: RunContext,
-        expected_md5: str | None = None,
     ) -> str | None:
         """向当前会话发送表情，登记投递收据、发送配额与使用记录
 
@@ -489,11 +668,6 @@ class Stickers:
         except BaseException:
             SendQuota.refund(scene.key, 1)
             raise
-        if (expected_md5 and sticker.md5 != expected_md5) or hashlib.md5(
-            data
-        ).hexdigest() != sticker.md5:
-            SendQuota.refund(scene.key, 1)
-            return "表情文件已经变化，请重新检索。"
         segments: list[Segment] = [Reply(reply_to)] if reply_to else []
         segments.append(Image(raw=data))
         from ._send import deliver_tool_message
@@ -656,7 +830,7 @@ def split_sticker(text: str) -> tuple[str, int | None]:
 
 
 async def send_marked(context: RunContext, sticker_id: int) -> str | None:
-    """回复文字发完后发送回复中标记的表情，关闭发送工具、表情不在候选或配额用完时放弃
+    """回复文字发完后发送回复中标记的表情，关闭发送工具或配额用完时放弃
 
     参数:
         context: 运行上下文
@@ -665,35 +839,15 @@ async def send_marked(context: RunContext, sticker_id: int) -> str | None:
     返回:
         str | None: 未发送的原因，发送成功时为空
     """
-    expected = context.state.get("_sticker_candidates", {}).get(sticker_id)
-    if expected is None:
-        return f"表情 #{sticker_id} 不在本轮候选里。"
     from zhenxun.services.ai.utils.runtime import PermissionUtils
 
-    identity = context.state.get("_sticker_send_identity")
-    if (
-        not Config.get_config(MODULE, "SEND_TOOLS", True)
-        or not identity
-        or identity not in context.run.bound_tools
-        or (
-            "_dsh_binding" in context.state
-            and (
-                not (bridge := context.state.get("_dsh_chat_tools"))
-                or not bridge.permits("send_sticker", identity)
-            )
-        )
-    ):
-        return "本轮不能发送表情。"
+    if not Config.get_config(MODULE, "SEND_TOOLS", True):
+        return "发送工具已关闭。"
     PermissionUtils.ensure_current(context)
-    restricted = await PermissionUtils.tool_restrictions(context)
-    if restricted is None or identity in restricted:
-        return "本轮不能发送表情。"
     scene = Scene.of(context)
     if scene is None:
         return "当前不在会话中。"
-    reason = await Stickers.send(
-        scene, sticker_id, context=context, expected_md5=expected
-    )
+    reason = await Stickers.send(scene, sticker_id, context=context)
     if reason:
         logger.debug(f"未发送标记的表情 #{sticker_id}: {reason}", MODULE)
     return reason

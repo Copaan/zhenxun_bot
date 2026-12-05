@@ -172,11 +172,9 @@ class ChatTurn:
                 run.user_notice
                 or (text if issue == "output_blocked" else None)
                 or {
-                    "silent_marker": "模型选择沉默，没有生成回复正文。",
-                    "tool_markup_only": (
-                        "这次模型只返回了文本形式的工具调用，没有可发送的回答。"
-                    ),
-                }.get(result.reason, "这次模型没有返回可发送的正文。")
+                    "silent_marker": "这次没有生成回复。",
+                    "tool_markup_only": "模型返回了异常格式，请重试一次。",
+                }.get(result.reason, "这次没有收到有效回复，请稍后再试。")
             )
         return None
 
@@ -325,14 +323,18 @@ class ChatTurn:
             return
         if error is not None:
             self.resolve_reply(value, error)
-            if (
-                directed
-                and isinstance(error, LLMException)
-                and (error.details or {}).get("code") == "quota_denied"
-            ):
-                await send_reply(
-                    error.message, group_id, result=delivery, context=context
+            if directed and isinstance(error, LLMException):
+                notice = (
+                    error.message
+                    if (error.details or {}).get("code") == "quota_denied"
+                    else (
+                        context.run.user_notice
+                        or getattr(error, "user_friendly_message", None)
+                        or error.message
+                        or "AI 暂时没有响应，请稍后再试。"
+                    )
                 )
+                await send_reply(notice, group_id, result=delivery, context=context)
             else:
                 delivery.status = "failed"
             return
@@ -350,25 +352,25 @@ class ChatTurn:
         if not directed and AIChatManager.directed_pending(context.session_id or ""):
             delivery.status = "skipped"
             return
-        if payload := context.state.pop("_qq_attachment", None):
-            from ._attachments import send_export
-
-            await send_export(context, payload, delivery)
-            self.reply_kind = "answer" if delivery.status == "sent" else "failure"
-            return
-        if context.run.operations.get("attachment", {}).get("name"):
+        attachment = context.state.pop("_qq_attachment", None)
+        if context.run.operations.get("attachment", {}).get("name") and not attachment:
             return
         reply = self.resolve_reply(value)
-        if self.reply_kind == "failure":
+        if self.reply_kind == "failure" and not attachment:
             delivery.status = "failed"
-            if directed and context.state.get("_chat_reply_issue") == "output_blocked":
-                from ._safety import OUTPUT_NOTICE
+            if directed:
+                if context.state.get("_chat_reply_issue") == "output_blocked":
+                    from ._safety import OUTPUT_NOTICE
 
-                await send_reply(OUTPUT_NOTICE, group_id, context=context)
+                    await send_reply(OUTPUT_NOTICE, group_id, context=context)
+                elif notice := context.run.user_notice:
+                    await send_reply(notice, group_id, context=context)
             return
         sticker_id = None
         if reply:
             reply, sticker_id = split_sticker(reply)
+        if attachment and reply == f"[附件：{attachment[0]}]":
+            reply = ""
         if reply:
             voice = setting.voice_reply if setting and setting.voice_reply else None
             voice_input = any(is_voice(seg) for seg in message)
@@ -377,6 +379,15 @@ class ChatTurn:
             )
         else:
             delivery.status = "skipped"
+        if attachment:
+            from ._attachments import send_export
+
+            await send_export(context, attachment, delivery)
+            if delivery.status == "sent":
+                self.reply_kind = "answer"
+            elif not reply:
+                self.reply_kind = "failure"
+            return
         if sticker_id is not None and delivery.status in {"sent", "skipped"}:
             if check := context.state.get("_chat_delivery_check"):
                 await check()

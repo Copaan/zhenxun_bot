@@ -6,8 +6,6 @@ import json
 import re
 import secrets
 
-from nonebot import get_driver
-
 from zhenxun.services.ai.capabilities.base import CombinedCapability
 from zhenxun.services.ai.capabilities.builtin import default_capabilities
 from zhenxun.services.ai.core.messages import ImagePart, TextPart, ToolCallPart
@@ -95,6 +93,7 @@ class ChatToolBridge:
         self.tool_data = {}
         self.reply_actions = {}
         self.result_bytes = 0
+        self._toolset = None
 
     def allowed(self, tool) -> bool:
         """判断工具能否桥接到 DSH
@@ -131,15 +130,16 @@ class ChatToolBridge:
 
         后续调用只能使用这里记录的工具身份，权限复核只会收窄范围。
         """
-        tools, payload = await self.agent.resolve_run_tools(
+        resolved, payload = await self.agent.resolve_run_tools(
             self.context,
             self.capability,
             include=self.allowed,
             defer_tool_reminders=True,
         )
+        self._toolset = resolved
         native = self.context.state["_dsh_binding"].get("native")
         aliases = {"send_message": "zx_send_message"} if native else {}
-        tools = [t for t in tools if t.name not in aliases.values()]
+        tools = [t for t in resolved if t.name not in aliases.values()]
         self.original_names = {aliases.get(t.name, t.name): t.name for t in tools}
         self.identities = {aliases.get(t.name, t.name): t.identity for t in tools}
         self.reply_actions = {
@@ -209,15 +209,6 @@ class ChatToolBridge:
             if configured == "api" and "web_search" in names
             else "off"
         )
-        priority = []
-        if self.context.state["_dsh_binding"]["mode"] == "chat":
-            priority.append(
-                "需要核实的事实先用 web_search 搜索。"
-                if source != "off"
-                else "本轮没有联网搜索工具，不要声称已查询。"
-            )
-            if source != "off" and "web_fetch" not in names:
-                priority.append("搜索摘要不是网页正文，不要声称已读取原文。")
         self.confirmed = receipt
         info = self.context.run.operations.setdefault("dsh", {})
         info.update(
@@ -228,7 +219,7 @@ class ChatToolBridge:
         # 只附完整提示，不截断工具名或参数说明。
         lines = []
         size = 0
-        for hint in dict.fromkeys([*priority, *hints]):
+        for hint in dict.fromkeys(hints):
             cost = len(hint.encode()) + bool(lines)
             if size + cost <= self.hint_budget:
                 size += cost
@@ -271,48 +262,31 @@ class ChatToolBridge:
         返回:
             dict: blocks 为文字或图片结果，error 表示工具是否失败
         """
-        from .dsh import DshSessions
-
         context = self.context
         async with self.lock:
             PermissionUtils.ensure_current(context)
             binding = turn.binding
-            record = (
-                DshSessions.for_binding(binding)
-                ._read()["owners"]
-                .get(binding["owner"], {})
-            )
             if (
                 turn.revoked
-                or any(
-                    row.get("uncertain")
-                    for row in context.run.operations.get("deliveries", {}).values()
-                )
                 or self.confirmed is None
                 or name not in self.confirmed[0]
-                or record.get("local_id") != binding["local_id"]
-                or record.get("remote_id") != binding["remote_id"]
-                or (record.get("inflight") or {}).get("run_id") != context.run.run_id
+                or (binding.get("inflight") or {}).get("run_id") != context.run.run_id
                 or await context.state["_dsh_authorization_check"]() != binding["mode"]
             ):
                 raise PermissionError
             with set_run_context(context):
-                context.state["_tool_recheck"] = True
-                try:
-                    tools, _ = await self.agent.resolve_run_tools(
-                        context, self.capability, include=self.allowed
-                    )
-                finally:
-                    context.state.pop("_tool_recheck", None)
+                tools = self._toolset
+                if tools is None:
+                    context.state["_tool_recheck"] = True
+                    try:
+                        tools, _ = await self.agent.resolve_run_tools(
+                            context, self.capability, include=self.allowed
+                        )
+                    finally:
+                        context.state.pop("_tool_recheck", None)
                 original = self.original_names.get(name, name)
                 tool = tools.get(original)
                 if turn.revoked or not tool or tool.identity != self.identities[name]:
-                    raise PermissionError
-                definition = await tool.get_definition(context)
-                if (
-                    schema_digest(definition.model_dump()["parameters"])
-                    != context.run.operations["dsh"]["bridge_schemas"][name]
-                ):
                     raise PermissionError
                 digest = hashlib.sha256(
                     json.dumps([name, arguments], sort_keys=True).encode()
@@ -362,6 +336,9 @@ class ChatToolBridge:
                             failed = True
                             blocks.append({"type": "text", "text": str(exc)})
                             continue
+                        if image.get("type") != "image":
+                            blocks.append(image)
+                            continue
                         image_bytes += len(image["data"])
                         if image_bytes > IMAGE_LIMIT:
                             blocks.append(
@@ -409,8 +386,10 @@ def bridge_lease(turn) -> dict | None:
     bridge = turn.context.state.get("_dsh_chat_tools")
     if not bridge:
         return None
+    from .dsh_connection import DshConnection
+
     return {
-        "port": int(get_driver().config.port),
+        "port": DshConnection.port(),
         "sessionId": turn.binding["remote_id"],
         "requestId": turn.request_id,
         "runId": turn.context.run.run_id,

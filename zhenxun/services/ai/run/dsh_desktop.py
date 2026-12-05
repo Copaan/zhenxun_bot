@@ -143,34 +143,79 @@ class DesktopEndpoint:
     identity: tuple[int, float]
 
 
+def _desktop_executable(process: psutil.Process) -> Path | None:
+    """识别桌面主进程及其直接拉起的本地服务子进程对应的桌面安装。"""
+    exe = Path(process.info.get("exe") or "")
+    if (process.info.get("name") or "").casefold() == _DESKTOP_EXE.casefold():
+        return exe.resolve() if _installed(exe) else None
+    try:
+        parent = process.parent()
+        if parent is None:
+            return None
+        parent_name = (parent.name() or "").casefold()
+        if parent_name != _DESKTOP_EXE.casefold():
+            return None
+        parent_exe = Path(parent.exe() or "")
+        return parent_exe.resolve() if _installed(parent_exe) else None
+    except (psutil.Error, OSError):
+        return None
+
+
 def desktop_endpoints() -> list[DesktopEndpoint]:
-    """从实际监听的桌面进程发现回环地址、安装位置与启动身份。"""
+    """从实际监听的桌面进程及直接子进程发现回环地址、安装位置与启动身份。"""
     endpoints = []
     for process in psutil.process_iter(["name", "exe", "create_time"]):
         try:
-            if (process.info["name"] or "").casefold() != _DESKTOP_EXE.casefold():
-                continue
-            executable = Path(process.info["exe"] or "")
-            if not _installed(executable):
+            executable = _desktop_executable(process)
+            if executable is None:
                 continue
             for connection in process.net_connections(kind="tcp"):
-                if (
-                    connection.status == psutil.CONN_LISTEN
-                    and connection.laddr
-                    and ipaddress.ip_address(connection.laddr.ip).is_loopback
-                ):
-                    host, port = connection.laddr.ip, connection.laddr.port
-                    authority = f"[{host}]" if ":" in host else host
-                    endpoints.append(
-                        DesktopEndpoint(
-                            f"http://{authority}:{port}",
-                            executable.resolve(),
-                            (process.pid, process.info["create_time"]),
-                        )
+                if connection.status != psutil.CONN_LISTEN or not connection.laddr:
+                    continue
+                ip = ipaddress.ip_address(connection.laddr.ip)
+                if not (ip.is_loopback or ip.is_unspecified):
+                    continue
+                host = (
+                    ("127.0.0.1" if ip.version == 4 else "::1")
+                    if ip.is_unspecified
+                    else connection.laddr.ip
+                )
+                port = connection.laddr.port
+                authority = f"[{host}]" if ":" in host else host
+                endpoints.append(
+                    DesktopEndpoint(
+                        f"http://{authority}:{port}",
+                        executable,
+                        (process.pid, process.info["create_time"]),
                     )
+                )
         except (psutil.Error, OSError, ValueError):
             continue
     return endpoints
+
+
+def _probe_dsh_http(url: str) -> bool:
+    """探测候选端口是否提供 DSH 桌面 HTTP 协议。"""
+    try:
+        with httpx.Client(
+            trust_env=False, follow_redirects=False, timeout=1.5
+        ) as probe:
+            response = probe.post(
+                url + "/api/settings/describe",
+                json={
+                    "type": "client-request",
+                    "rpcId": uuid.uuid4().hex,
+                    "method": "settings/describe",
+                    "payload": {"args": {}},
+                },
+            )
+            if response.status_code in {401, 403}:
+                return True
+            if response.status_code == 200:
+                return response.json().get("type") == "server-response"
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return False
+    return False
 
 
 def _desktop_home(target: DesktopEndpoint, home: str) -> Path:
@@ -192,7 +237,13 @@ def _desktop_home(target: DesktopEndpoint, home: str) -> Path:
         else:
             actual = _local_path(user) / ".dsh" if user else None
     except psutil.AccessDenied:
-        actual = None
+        fallback = Path.home() / ".dsh"
+        actual = (
+            fallback
+            if (fallback / ".credentials.yaml").is_file()
+            or (fallback / "profiles" / "desktop" / "package.json").is_file()
+            else None
+        )
     except psutil.Error as exc:
         raise DshUnavailable("桌面进程已退出，请重新打开桌面。") from exc
     if explicit and actual and explicit.resolve() != actual.resolve():
@@ -225,11 +276,25 @@ def discover_desktop(
             "未发现运行中的 DSH 桌面。请先启动，或填写非默认安装路径。"
         )
     if url:
-        matches = [e for e in matches if e.url == url]
+        raw_host = urlsplit(address.strip()).hostname or ""
+        parsed_url = urlsplit(url)
+        matched = [e for e in matches if e.url == url]
+        if not matched and raw_host == "localhost":
+            matched = [
+                e
+                for e in matches
+                if urlsplit(e.url).port == parsed_url.port
+                and urlsplit(e.url).hostname in {"127.0.0.1", "::1"}
+            ]
+        matches = matched
         if not matches:
             raise DshUnavailable(
                 "该回环地址不属于所选 DSH 桌面，请留空自动发现或核对地址。"
             )
+    if len({(e.identity, urlsplit(e.url).port) for e in matches}) > 1:
+        probed = [e for e in matches if _probe_dsh_http(e.url)]
+        if probed:
+            matches = probed
     if len({(e.identity, urlsplit(e.url).port) for e in matches}) != 1:
         raise DshUnavailable("发现多个桌面监听地址，请指定安装路径或桌面回环地址。")
     target = next(
@@ -242,13 +307,16 @@ def _b64(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
-def desktop_version(identity: tuple[int, float]) -> str | None:
+def desktop_version(
+    identity: tuple[int, float], executable: Path | None = None
+) -> str | None:
     """从已确认的桌面进程安装包读取会话控制器的包版本。"""
     try:
         process = psutil.Process(identity[0])
         if process.create_time() != identity[1]:
             return None
-        archive = Path(process.exe()).parent / "resources" / "app.asar"
+        base = executable or Path(process.exe())
+        archive = base.parent / "resources" / "app.asar"
         with archive.open("rb") as stream:
             header = struct.unpack("<4I", stream.read(16))
             if header[3] > 32 * 1024 * 1024:
@@ -301,13 +369,33 @@ def browser_cookie(home: Path, endpoint: str) -> str:
     return f"{name}=v1.{body}.{signature}"
 
 
-class DesktopClient:
-    """不重连、不重放的单次桌面连接；销毁仅释放客户端资源。"""
+_IDEMPOTENT_RPCS = frozenset(
+    {
+        "settings/describe",
+        "session/list",
+        "session/state",
+        "session/projections",
+        "agentPresets/read",
+        "auth/status",
+    }
+)
 
-    def __init__(self, endpoint: str, home: Path, identity: tuple[int, float]):
+
+class DesktopClient:
+    """桌面回环连接；幂等只读 RPC 允许短重试，写操作不重放。"""
+
+    def __init__(
+        self,
+        endpoint: str,
+        home: Path,
+        identity: tuple[int, float],
+        executable: Path | None = None,
+    ):
         self.endpoint, self.home, self.identity = endpoint, home, identity
-        self.version = desktop_version(identity)
+        self.executable = executable
+        self.version = desktop_version(identity, executable)
         self.cookie = browser_cookie(home, endpoint)
+        self._verified_at = time.monotonic()
         self.http = httpx.AsyncClient(
             base_url=endpoint,
             timeout=10,
@@ -348,7 +436,9 @@ class DesktopClient:
                         raise ValueError
                 except (ValueError, AttributeError) as exc:
                     raise DshUnavailable("监听端口没有返回 DSH 桌面协议。") from exc
-        client = await asyncio.to_thread(cls, endpoint, directory, target.identity)
+        client = await asyncio.to_thread(
+            cls, endpoint, directory, target.identity, target.executable
+        )
         try:
             await client.rpc("settings/describe", args={})
         except BaseException:
@@ -357,51 +447,82 @@ class DesktopClient:
         return client
 
     async def rpc(self, method: str, request=None, *, args=None, timeout=10) -> Any:
-        """发送一次 RPC，校验请求关联与协议结果，不重试不跟随重定向。"""
+        """发送一次 RPC，校验请求关联与协议结果；幂等只读接口支持短暂重试。"""
         await self.verify_process()
-        request_id = uuid.uuid4().hex
         if args is None:
             args = {
                 "_request" if method == "session/list" else "request": request or {}
             }
-        try:
-            response = await self.http.post(
-                "/api/" + method,
-                timeout=timeout,
-                json={
-                    "type": "client-request",
-                    "rpcId": request_id,
-                    "method": method,
-                    "payload": {"args": args},
-                },
-            )
-            if response.status_code != 200:
-                raise DshUnavailable(
-                    f"桌面接口不可用（HTTP {response.status_code}），未重试。"
+        max_attempts = 3 if method in _IDEMPOTENT_RPCS else 1
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            request_id = uuid.uuid4().hex
+            try:
+                response = await self.http.post(
+                    "/api/" + method,
+                    timeout=timeout,
+                    json={
+                        "type": "client-request",
+                        "rpcId": request_id,
+                        "method": method,
+                        "payload": {"args": args},
+                    },
                 )
-            envelope = response.json()
-            if (
-                envelope.get("type") != "server-response"
-                or envelope.get("rpcId") != request_id
-            ):
-                raise ValueError
-            result = envelope["result"]
-            if result.get("ok") is not True:
-                code = str((result.get("error") or {}).get("code", "unknown"))
+                if response.status_code != 200:
+                    raise DshUnavailable(
+                        f"桌面接口不可用（HTTP {response.status_code}）。"
+                    )
+                envelope = response.json()
                 if (
-                    result.get("ok") is False
-                    and method == "session/state"
-                    and code == "session/not-found"
+                    envelope.get("type") != "server-response"
+                    or envelope.get("rpcId") != request_id
                 ):
-                    raise DesktopSessionMissing("桌面会话不存在。")
-                raise DshUnavailable(f"桌面拒绝操作（{code}）。")
-            if method == "session/projections" and "value" not in result:
-                raise ValueError
-            return result.get("value")
-        except (httpx.TransportError, asyncio.TimeoutError) as exc:
-            raise RunInterrupted("DSH 桌面通信中断，操作结果待核验。") from exc
-        except (ValueError, KeyError, AttributeError, TypeError) as exc:
-            raise RunInterrupted("DSH 返回不可确认的协议结果。") from exc
+                    raise ValueError
+                result = envelope["result"]
+                if result.get("ok") is not True:
+                    code = str((result.get("error") or {}).get("code", "unknown"))
+                    if (
+                        result.get("ok") is False
+                        and method == "session/state"
+                        and code == "session/not-found"
+                    ):
+                        raise DesktopSessionMissing("桌面会话不存在。")
+                    # 远端原文可能包含用户内容、路径或凭据，只记录固定类别。
+                    message = str((result.get("error") or {}).get("message", ""))
+                    categories = {
+                        "Unowned Zhenxun session": "session_owner",
+                        "Expired or mismatched Zhenxun run": "run_mismatch",
+                        "Invalid authorization target": "callback_target",
+                        "Zhenxun authorization unavailable": "callback_failed",
+                        "Unverified Zhenxun model transport": "model_provider",
+                        "Zhenxun tool manifest mismatch": "tool_manifest",
+                    }
+                    category = next(
+                        (v for k, v in categories.items() if k in message),
+                        "rpc_rejected",
+                    )
+                    safe_code = (
+                        code
+                        if re.fullmatch(r"[a-z-]+/[a-z-]+", code) and len(code) < 64
+                        else "unknown"
+                    )
+                    raise DshUnavailable(
+                        f"桌面拒绝 {method}（{safe_code}，{category}）。",
+                        {"method": method, "category": category, "stage": "rpc"},
+                    )
+                if method == "session/projections" and "value" not in result:
+                    raise ValueError
+                return result.get("value")
+            except (httpx.TransportError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+                    await self.verify_process()
+                    continue
+                raise RunInterrupted("DSH 桌面通信中断，操作结果待核验。") from exc
+            except (ValueError, KeyError, AttributeError, TypeError) as exc:
+                raise RunInterrupted("DSH 返回不可确认的协议结果。") from exc
+        raise RunInterrupted("DSH 桌面通信中断，操作结果待核验。") from last_exc
 
     def mux(self):
         """创建无自动重连的事件连接。"""
@@ -416,18 +537,30 @@ class DesktopClient:
             max_queue=128,
         )
 
-    async def verify_process(self):
-        """每次发送凭据前复核监听进程及启动身份，不跨桌面重启接管任务。"""
+    async def verify_process(self, *, force: bool = False):
+        """核验目标桌面进程身份存活；仅在强制校验时扫描监听端口表。"""
 
         def check():
             try:
                 process = psutil.Process(self.identity[0])
+                if (
+                    not process.is_running()
+                    or process.create_time() != self.identity[1]
+                ):
+                    return False
+                if not force:
+                    return True
                 endpoint = urlsplit(self.endpoint)
-                return process.create_time() == self.identity[1] and any(
+                allowed_ips = {endpoint.hostname}
+                if endpoint.hostname == "127.0.0.1":
+                    allowed_ips.add("0.0.0.0")
+                elif endpoint.hostname == "::1":
+                    allowed_ips.add("::")
+                return any(
                     item.status == psutil.CONN_LISTEN
                     and item.laddr
                     and item.laddr.port == endpoint.port
-                    and item.laddr.ip == endpoint.hostname
+                    and item.laddr.ip in allowed_ips
                     for item in process.net_connections(kind="tcp")
                 )
             except psutil.Error:
@@ -435,9 +568,21 @@ class DesktopClient:
 
         if not await asyncio.to_thread(check):
             raise RunInterrupted("DSH 桌面进程已变化")
+        self._verified_at = time.monotonic()
 
-    async def stop(self, session_id: str, request_id: str) -> str:
-        """移除精确待执行输入；缺少当前执行的原子归属条件时不取消整会话。"""
+    async def stop(
+        self, session_id: str, request_id: str, *, force_cancel: bool = False
+    ) -> str:
+        """移除待执行输入，必要时取消当前运行并等待会话回到空闲
+
+        参数:
+            session_id: 远端会话 ID
+            request_id: 本轮请求 ID
+            force_cancel: 远端运行中时是否主动发送取消请求
+
+        返回:
+            str: confirmed 或 unknown
+        """
 
         async def drain():
             from .dsh_control import Foreground
@@ -454,9 +599,13 @@ class DesktopClient:
                             "action": {"kind": "remove"},
                         },
                     )
-            # 桌面 cancel 只有会话级参数，不能用旧请求取消后来接入的原生活动。
             if snapshot.get("running") or snapshot.get("pendingInput"):
-                return "unknown"
+                if not force_cancel:
+                    return "unknown"
+                try:
+                    await self.rpc("session/cancel", {"sessionId": session_id})
+                except DshUnavailable:
+                    return "unknown"
             while True:
                 state = await self.rpc("session/state", {"sessionId": session_id})
                 if Foreground.read("desktop", state) is Foreground.IDLE:

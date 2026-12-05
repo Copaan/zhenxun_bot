@@ -48,16 +48,15 @@ __plugin_meta__ = PluginMetadata(
     name="AI 聊天",
     description="和 Bot 用自然语言聊天",
     usage="""
-    @Bot、回复 Bot 的消息、私聊、以 / 或唤醒词开头即可聊天
-    群聊中全群共用当前选中的对话，Bot 能看到上次发言之后群里的新消息
-    只 @ Bot 不说话时，Bot 会等你 15 秒内的下一条消息一起回复
-    群聊中可按概率或由监听模型判断后主动插话，也能自动收集群里的表情包
-    开启长期记忆后会把聊天整理成记忆，之后聊到相关内容时想起来
-    指令:
-        /ai stop（简写 /stop，也可发“停止对话”）：只停本人从当前入口发起的运行
-        /ai reset（简写 /reset，也可发“重置对话”）：重置当前短期对话，保留长期记忆；
-            群里只重置本群普通对话，需要群管理员或超管
-        /ai help：查看当前可用的命令和分组；/ai sid 查看消息、会话命令和停止的范围
+    @Bot、回复 Bot、私聊、以 / 或唤醒词开头即可聊天
+    群聊全群共用当前对话，Bot 可结合近期群消息回复，也支持主动插话与长期记忆
+    常用指令:
+        /new [名称] - 保留旧历史，开启新对话
+        /reset - 清空当前短期对话，保留长期记忆（也可发“重置对话”）
+        /ls · /switch <编号> - 查看与切换历史对话
+        /stop - 停止当前正在生成的回复（也可发“停止对话”）
+        /sid - 查看当前会话、模型与配置状态
+        /ai help - 查看完整命令列表（分组：会话 / 设置 / 记忆 / 任务）
     """.strip(),
     extra=PluginExtraData(
         author="Copaan",
@@ -157,8 +156,6 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
             native_user=address.native_user,
         )
         ChatBuffer.record(bot.self_id, group_id, line)
-        if line.reply_to and (claim := Proactive.active(bot, group_id)):
-            Proactive.note_reply(claim, line)
         state["ai_chat_anchor"] = line.sequence
         Proactive.wake(bot, group_id)
         await Steal.observe(bot, group_id, user_id, message)
@@ -298,13 +295,16 @@ if Memory.cursors not in HISTORY_RETAIN:
     component_id="runtime:ai_chat_runs",
     depends_on=("management:database",),
     failure_policy="degrade",
+    pass_context=True,
 )
-async def _start_ai_runs():
+async def _start_ai_runs(context):
+    from zhenxun.services.ai.run.dsh_connection import DshConnection
     from zhenxun.services.ai.run.dsh_sdk import SdkClient
     from zhenxun.services.ai.run.session import session_manager
 
     SdkClient.start_lifecycle()
     await session_manager.start()
+    DshConnection.start(context=context)
 
 
 @PriorityLifecycle.on_startup(
@@ -331,23 +331,36 @@ async def _():
     priority=60, timeout=15, component_id="runtime:ai_chat_runs"
 )
 async def _():
+    from zhenxun.services.ai.run.dsh_connection import DshConnection
     from zhenxun.services.ai.run.dsh_sdk import SdkClient
     from zhenxun.services.ai.run.session import session_manager
     from zhenxun.services.lifecycle.deadline import remaining_timeout
 
     SdkClient.closing = True
     try:
-        await asyncio.wait_for(
-            session_manager.shutdown(), max(0.01, min(10, remaining_timeout(15) - 3))
-        )
+        drain_budget = max(0.01, min(6.0, remaining_timeout(12.0) - 4.0))
+        await asyncio.wait_for(session_manager.shutdown(), drain_budget)
+    except asyncio.TimeoutError:
+        logger.warning("AI 运行排空超时，继续执行资源收尾。", MODULE)
     finally:
-        results = await asyncio.gather(
+        # 阶段 1：先停止记忆后台任务并中断/释放残留 DSH/SDK 轮次（需回调与宿主仍在线）
+        phase1 = await asyncio.gather(
             Memory.stop(shutdown=True),
             DshRuntime.close(),
+            return_exceptions=True,
+        )
+        for component, result in zip(("记忆", "DSH 转发"), phase1):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    f"{component}停止待核验：{type(result).__name__}", MODULE
+                )
+        # 阶段 2：所有轮次 detach 完毕后再关闭回调服务并排空空闲 SDK 宿主
+        phase2 = await asyncio.gather(
+            DshConnection.close(),
             SdkClient.shutdown(),
             return_exceptions=True,
         )
-        for component, result in zip(("记忆", "DSH 转发", "SDK 宿主"), results):
+        for component, result in zip(("DSH 回调", "SDK 宿主"), phase2):
             if isinstance(result, BaseException):
                 logger.warning(
                     f"{component}停止待核验：{type(result).__name__}", MODULE

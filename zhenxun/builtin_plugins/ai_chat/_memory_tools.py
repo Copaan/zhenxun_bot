@@ -3,7 +3,6 @@
 import re
 
 from zhenxun.models.ai_memory import AIMemory
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -75,9 +74,7 @@ class MemoryToolkit(BaseToolkit):
                     context.state.setdefault("_recalled_memories", []).extend(
                         m.id for m, _ in hits
                     )
-                    payload.reminders.append(
-                        INJECT_HEADER + wrap_untrusted(format_memories(hits), "memory")
-                    )
+                    payload.reminders.append(INJECT_HEADER + format_memories(hits))
         scene = "群" if scope[0] else "用户"
         payload.instruction_builders.append(
             lambda names: self._instructions(names, scene)
@@ -115,14 +112,13 @@ class MemoryToolkit(BaseToolkit):
         context.state.setdefault("_recalled_memories", []).extend(m.id for m, _ in hits)
         if not hits:
             return ToolResult(output="没有相关的记忆。")
-        return ToolResult(output=wrap_untrusted(format_memories(hits), "memory"))
+        return ToolResult(output=format_memories(hits))
 
     @tool(
         name="memorize",
         description=(
-            "记下一条以后用得上的长期记忆，content 是内部记录，"
-            "用第一人称写清人物（名字加准确的用户编号）和具体日期；"
-            "身份编号不是对外回复的称呼格式。importance 为 0~1 的重要度。"
+            "记录一条长期记忆。content 用第一人称写清人物（名字加用户ID）与具体日期，"
+            "importance 为 0~1 的重要度。"
         ),
     )
     async def memorize(

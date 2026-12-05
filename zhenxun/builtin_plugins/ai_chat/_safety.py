@@ -16,12 +16,17 @@ from ._data_source import MODULE
 
 INPUT_NOTICE = "这个话题我不方便聊，换个话题吧。"
 """输入命中安全词时的回复"""
-OUTPUT_NOTICE = "这条回复包含不适合发送的内容，已被拦截。"
+OUTPUT_NOTICE = "这句话不太方便发出来，换个话题聊聊吧。"
 """输出命中安全词时替换整条回复的文字"""
-LEAK_NOTICE = "这条回复可能包含密钥，已被拦截。"
+LEAK_NOTICE = "回复里包含疑似敏感密钥，已拦住没发。"
 """输出疑似泄漏密钥时替换整条回复的文字"""
 RATE_NOTICE = "说话太快啦，歇一会儿再找我吧。"
 """超出频率限制时的提示，每个限制周期只提示一次"""
+_SECRET_KEY_NAME = re.compile(
+    r"(?:key|token|secret|auth|pass(?:word|wd)?|pwd|cookie|credential|bearer)",
+    re.IGNORECASE,
+)
+"""视为密钥的请求头或环境变量名模式"""
 SECRET_PATTERNS = re.compile(
     r"sk-[A-Za-z0-9_\-]{20,}"
     r"|AIza[0-9A-Za-z_\-]{35}"
@@ -53,9 +58,19 @@ def prune(
             del times[key]
 
 
+def _secret_mapping_values(mapping: dict[str, Any] | None) -> list[str]:
+    """仅从请求头或环境变量中提取键名疑似密钥的值，避免误把普通配置当密钥。"""
+    if not mapping:
+        return []
+    return [
+        str(v)
+        for k, v in mapping.items()
+        if v is not None and _SECRET_KEY_NAME.search(str(k))
+    ]
+
+
 def _secrets() -> set[str]:
-    """已配置的密钥：服务商与联网搜索密钥、服务商请求头、SauceNAO 密钥、
-    MCP 服务的环境变量与请求头"""
+    """已配置的密钥：服务商与搜索密钥、SauceNAO 密钥，以及含密钥字段名的头与变量"""
     from zhenxun.services.ai.config import get_llm_config
     from zhenxun.services.ai.tools.providers.mcp.provider import mcp_provider
 
@@ -63,11 +78,11 @@ def _secrets() -> set[str]:
     values: list[str] = list(config.web_search.api_keys)
     for provider in config.providers:
         values += provider.api_keys
-        values += provider.headers.values()
+        values += _secret_mapping_values(provider.headers)
     values.append(str(Config.get_config(MODULE, "CHARACTER_SAUCENAO_KEY") or ""))
     for server in mcp_provider.servers().values():
-        values += (server.env or {}).values()
-        values += (server.headers or {}).values()
+        values += _secret_mapping_values(server.env)
+        values += _secret_mapping_values(server.headers)
     result = set()
     for value in values:
         value = re.sub(r"^(Bearer|Basic|Digest)\s+", "", str(value).strip())

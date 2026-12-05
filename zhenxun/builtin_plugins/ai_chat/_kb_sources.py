@@ -1,4 +1,6 @@
-"""资料来源授权、分层补齐、增量发布与榜单快照。"""
+"""知识库资料来源同步：游戏 Wiki / 网页栏目、本地目录与 RSS/JSON 热搜榜单。"""
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -17,7 +19,12 @@ from zhenxun.models.ai_knowledge_chunk import AIKnowledgeChunk
 from zhenxun.models.ai_knowledge_doc import AIKnowledgeDoc
 from zhenxun.models.ai_knowledge_source import AIKnowledgeEntry as Entry
 from zhenxun.models.ai_knowledge_source import AIKnowledgeSource as Source
-from zhenxun.services.ai.utils.doc_parse import DOC_TYPES, TEXT_TYPES, parse
+from zhenxun.services.ai.utils.doc_parse import (
+    DOC_TYPES,
+    PLAIN_TYPES,
+    TEXT_TYPES,
+    parse,
+)
 from zhenxun.services.log import logger
 
 from ._kb_fetch import (
@@ -27,91 +34,93 @@ from ._kb_fetch import (
     Withdrawn,
     extract,
     folder_path,
+    parse_feed,
     read_folder_file,
     safe_url,
     within,
 )
 from ._knowledge import KnowledgeManage
 
-BATCH = 8
+BATCH = 10
 MAX_ENTRIES = 20000
-_jobs: dict[int, asyncio.Task] = {}
+MAX_ENTRY_CHARS = 200000
+DEFAULT_DAILY_CHARS = 500000
+FOLDER_TYPES = TEXT_TYPES | PLAIN_TYPES | DOC_TYPES
+
+_jobs: dict[int, tuple[int, asyncio.Task]] = {}
 _closing = True
 _has_sources = False
 
 
-def now():
+def now() -> int:
     return int(time.time())
 
 
-def key(value):
+def key(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def fingerprint(kb):
+def fingerprint(kb: AIKnowledgeBase) -> tuple:
     return (kb.embedding_model, kb.dimensions, kb.chunk_size, kb.chunk_overlap)
 
 
-def root():
-    return Path(
+def root() -> Path:
+    path = Path(
         os.environ.get("ZX_KNOWLEDGE_ROOT") or DATA_PATH / "knowledge-inbox"
-    ).absolute()
+    ).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
 
 
 def source_config(
-    kind,
-    name,
-    location,
-    scope="",
-    sitemap="",
-    render=False,
-    interval=0,
-    assets=(),
-    usage="archive",
-    daily_chars=120000,
-):
-    """规范化用户实际批准的来源与用途，不把资源链接升级为资料来源。"""
+    kind: str,
+    name: str,
+    location: str,
+    scope: str = "",
+    sitemap: str = "",
+    interval: int = 0,
+    usage: str = "archive",
+    daily_chars: int = DEFAULT_DAILY_CHARS,
+) -> dict:
+    """规范化资料来源配置
+
+    参数:
+        kind: website / folder / trend
+        name: 来源名称
+        location: 入口 URL 或相对目录路径
+        scope: 网站收录路径前缀，留空默认跟随入口路径
+        sitemap: 可选同站 sitemap 地址
+        interval: 更新间隔（秒），0 使用默认
+        usage: archive（归档正文）或 metadata（仅目录/榜单）
+        daily_chars: 每日向量化字符预算
+
+    返回:
+        dict: 规范化后的来源字段字典
+    """
     if kind not in {"folder", "website", "trend"} or not name.strip():
         raise ValueError("请选择来源类型并填写名称。")
-    options = {
-        "usage": usage,
-        "daily_chars": daily_chars,
-        "interval": max(interval, 21600 if kind == "website" else 900),
+    options: dict = {
+        "usage": "metadata" if kind == "trend" else usage,
+        "daily_chars": max(1000, int(daily_chars or DEFAULT_DAILY_CHARS)),
+        "interval": max(int(interval or 0), 21600 if kind == "website" else 900),
     }
     if kind == "folder":
         folder = folder_path(root(), location or ".")
         if not folder.is_dir():
-            raise ValueError("资料目录不可用。")
-        location = folder.relative_to(root()).as_posix()
-        scope = location
-        options["root"] = key(str(root().resolve()))
+            raise ValueError("资料目录不存在或不可访问。")
+        rel = folder.relative_to(root()).as_posix()
+        location = rel
+        scope = rel
     else:
         location = safe_url(location)
         scope = safe_url(scope or location)
         if not within(location, scope):
-            raise ValueError("入口不在授权栏目内。")
-        host = urlsplit(location).hostname or ""
-        if (
-            host == "bilibili.com"
-            or host.endswith(".bilibili.com")
-            or host in {"s.weibo.com", "weibo.com", "www.weibo.com"}
-        ):
-            raise ValueError("平台网页不是获准的数据接口，请提供独立授权的榜单数据源。")
+            raise ValueError("入口地址不在设定的栏目范围内。")
         if sitemap:
             sitemap = safe_url(sitemap)
             if kind != "website" or urlsplit(sitemap)[:2] != urlsplit(location)[:2]:
-                raise ValueError("分区地图必须与栏目同源。")
+                raise ValueError("Sitemap 必须与站点同源。")
             options["sitemap"] = sitemap
-        if render:
-            if kind != "website":
-                raise ValueError("只有网页正文支持隔离渲染。")
-            options["render"] = True
-            approved = [safe_url(a) for a in assets]
-            if len(approved) > 6 or any(
-                urlsplit(a).path not in {"", "/"} or urlsplit(a).query for a in approved
-            ):
-                raise ValueError("请填写最多 6 个独立的渲染资源源站，不含路径。")
-            options["assets"] = approved
     return {
         "kind": kind,
         "name": name.strip()[:128],
@@ -122,36 +131,25 @@ def source_config(
     }
 
 
-def folder_read(src, location):
-    if src.options.get("root") != key(str(root().resolve())):
-        raise ValueError("服务器资料根目录发生变化，请重新授权。")
+def folder_read(src: Source, location: str) -> Page:
     base = folder_path(root(), src.scope)
     p = folder_path(base, location)
     if p.is_dir():
         links = []
         for f in p.iterdir():
+            if f.name.startswith("."):
+                continue
             try:
                 rel = f.relative_to(base).as_posix()
-                f = folder_path(base, rel)
-                if f.is_dir() or (
-                    f.is_file() and f.suffix.lower() in TEXT_TYPES | DOC_TYPES
-                ):
+                if f.is_dir() or (f.is_file() and f.suffix.lower() in FOLDER_TYPES):
                     links.append((rel, f.name))
                     if len(links) > MAX_ENTRIES:
-                        raise ValueError("目录太大，请缩小订阅范围。")
+                        raise ValueError("目录文件过多，请缩小订阅范围。")
             except (FileNotFoundError, PermissionError):
                 continue
-            except ValueError:
-                if len(links) > MAX_ENTRIES:
-                    raise
-                continue
         return Page(p.name, links=sorted(links))
-    if (
-        not p.is_file()
-        or p.stat().st_nlink != 1
-        or p.suffix.lower() not in TEXT_TYPES | DOC_TYPES
-    ):
-        raise ValueError("不是允许的资料文件。")
+    if not p.is_file() or p.suffix.lower() not in FOLDER_TYPES:
+        raise ValueError("不支持的资料文件类型。")
     data = read_folder_file(root(), p.relative_to(root()).as_posix())
     text = parse(data, p.suffix.lower(), False).text.strip()
     if not text:
@@ -159,35 +157,7 @@ def folder_read(src, location):
     return Page(p.name, text)
 
 
-def ranking(data):
-    """授权 JSON 榜单要求提供实际采样时间，防止陈旧数据冒充实时榜。"""
-    try:
-        value = json.loads(data)
-        at = value["as_of"]
-        if type(at) is not int or not now() - 1800 < at <= now() + 60:
-            raise ValueError
-        rows = []
-        for row in value["items"][:100]:
-            title = row["title"]
-            if not isinstance(title, str) or not title.strip():
-                raise ValueError
-            rows.append(
-                {
-                    "rank": len(rows) + 1,
-                    "title": title[:200],
-                    "url": safe_url(row["url"]),
-                }
-            )
-        if not rows:
-            raise ValueError
-        return {"as_of": at, "items": rows}
-    except (KeyError, TypeError, ValueError, AttributeError) as ex:
-        raise ValueError(
-            "榜单需提供有效的 as_of Unix 秒和非空 items（title、url）。"
-        ) from ex
-
-
-async def read_page(src, entry, reader):
+async def read_page(src: Source, entry: Entry, reader: Reader):
     loc = entry.location
     if src.kind == "folder":
         page = await asyncio.to_thread(folder_read, src, loc)
@@ -208,29 +178,26 @@ async def read_page(src, entry, reader):
         return None, h
     page = await asyncio.to_thread(extract, data, url, src.scope)
     if not page.body and not page.links and not is_map:
-        if src.options.get("render"):
-            from ._kb_render import render_page
-
-            page = await render_page(
-                url, src.scope, reader, src.options.get("assets", [])
-            )
-        if not page.body and not page.links:
-            raise ValueError("只有页面空壳或无有效正文；需要授权接口或隔离渲染。")
+        raise ValueError("页面未提取到有效正文或站内链接（可能是纯前端动态渲染页）。")
     if is_map or src.options.get("usage") == "metadata":
         page.body = ""
     return page, h
 
 
-async def preview(config):
+async def preview(config: dict) -> dict:
+    """预览来源的抓取结果（样例正文与发现的链接）。"""
     src = Source(**config)
     async with Reader() as reader:
         if src.kind == "trend":
-            _, _, data, _ = await reader.get(src.location, src.scope)
-            snapshot = ranking(data)
+            _, _, data, url = await reader.get(src.location, "")
+            snapshot = parse_feed(data, url)
+            sample_lines = [
+                f"{item['rank']}. {item['title']}" for item in snapshot["items"][:5]
+            ]
             return {
-                "example": str(snapshot["items"][0]["title"]),
+                "example": "\n".join(sample_lines),
                 "links": [],
-                "kind": "榜单（不入库）",
+                "kind": f"榜单/资讯源（共 {len(snapshot['items'])} 条）",
             }
         entry = Entry(
             location="." if src.kind == "folder" else src.location, etag="", modified=""
@@ -243,20 +210,24 @@ async def preview(config):
         except ValueError as ex:
             if not src.options.get("sitemap"):
                 raise
-            notice = f"入口暂不可读取，仅预览分区地图：{ex}"
+            notice = f"入口暂不可读取，已回退预览 Sitemap：{ex}"
             entry.location = src.options["sitemap"]
             page, _ = await read_page(src, entry, reader)
             if not page.links:
-                raise ValueError("没有可用正文或已批准栏目链接。") from None
+                raise ValueError("没有发现可用正文或同范围链接。") from None
         return {
             "example": page.body[:600],
             "links": page.links[:8],
-            "kind": "正文" if page.body else "仅目录",
+            "kind": "正文 + 目录"
+            if page.body and page.links
+            else "正文"
+            if page.body
+            else "仅目录链接",
             "notice": notice,
         }
 
 
-async def create_source(kb_id, config):
+async def create_source(kb_id: int, config: dict) -> Source:
     global _has_sources
     async with in_transaction() as db:
         if (
@@ -286,7 +257,7 @@ async def create_source(kb_id, config):
     return src
 
 
-async def _locked(src, db):
+async def _locked(src: Source, db):
     current = Source.filter(id=src.id, enabled=True, revision=src.revision)
     if src.lease:
         current = current.filter(lease=src.lease, lease_until__gt=now())
@@ -300,17 +271,16 @@ class BudgetReached(ValueError):
     """当日自动向量化额度不足，保留条目到下一周期。"""
 
 
-async def reserve(src, length):
-    """只为变化的正文预留字符预算；请求结果未知时不退还额度。"""
+async def reserve(src: Source, length: int):
     async with in_transaction() as db:
         live = await _locked(src, db)
         day = now() // 86400
         used = live.used_chars if live.budget_day == day else 0
-        limit = live.options.get("daily_chars", 120000)
-        if length > min(64000, limit):
-            raise ValueError("单条正文超过自动入库预算，请缩小范围或手动上传。")
+        limit = live.options.get("daily_chars", DEFAULT_DAILY_CHARS)
+        if length > min(MAX_ENTRY_CHARS, limit):
+            raise ValueError("单条正文超过自动入库上限，请调大每日预算或手动上传。")
         if length + used > limit:
-            raise BudgetReached("当日自动向量化额度不足，下一周期继续。")
+            raise BudgetReached("当日自动入库额度已用完，次日继续。")
         await (
             Source.filter(id=live.id)
             .using_db(db)
@@ -318,14 +288,12 @@ async def reserve(src, length):
         )
 
 
-async def sync_entry(src, e, kb, reader):
+async def sync_entry(src: Source, e: Entry, kb: AIKnowledgeBase, reader: Reader):
     sig = fingerprint(kb)
     config_key = key(str(sig))
-    if e.options.get("config") != config_key or src.options.get("render"):
-        # 动态页的 ETag 可能只对应脚本外壳。
+    if e.options.get("config") != config_key:
         e.etag = e.modified = ""
-    permitted = Source.filter(id=src.id, enabled=True, revision=src.revision)
-    if not await permitted.exists():
+    if not await Source.filter(id=src.id, enabled=True, revision=src.revision).exists():
         raise ValueError("来源已暂停或撤销。")
     page, h = await read_page(src, e, reader)
     title = (page.title or e.title)[:255] if page else e.title
@@ -357,11 +325,11 @@ async def sync_entry(src, e, kb, reader):
             raise ValueError("已发布正文暂不可读，保留旧版。")
         if page and page.links:
             links = {
-                loc: title or loc for loc, title in page.links if loc != e.location
+                loc: label or loc for loc, label in page.links if loc != e.location
             }
             if len(links) > MAX_ENTRIES:
-                raise ValueError("栏目过大，请缩小范围。")
-            known = set()
+                raise ValueError("单页链接过多，请缩小范围。")
+            known: set[str] = set()
             hashed = {key(loc): (loc, t) for loc, t in links.items()}
             keys = list(hashed)
             for offset in range(0, len(keys), 400):
@@ -407,7 +375,7 @@ async def sync_entry(src, e, kb, reader):
             await AIKnowledgeChunk.filter(doc_id=doc.id).using_db(db).delete()
             await AIKnowledgeChunk.bulk_create(chunks, batch_size=100, using_db=db)
             doc.filename, doc.size, doc.status, doc.chunks = (
-                f"{title[:230]} [{key(src.key+e.key)[:16]}]",
+                title[:255],
                 len(page.body.encode()),
                 "ready",
                 len(chunks),
@@ -428,8 +396,8 @@ async def sync_entry(src, e, kb, reader):
         KnowledgeManage.invalidate(kb.id)
 
 
-async def batch(src):
-    """通过有期限的数据库认领，合并多入口的同源同步。"""
+async def batch(src: Source):
+    """认领并执行一轮来源同步。"""
     token = uuid4().hex
     target = Source.filter(id=src.id, enabled=True, revision=src.revision)
     if not await target.filter(
@@ -447,12 +415,12 @@ async def batch(src):
         await current.update(lease="", lease_until=0)
 
 
-async def _work(src, current):
+async def _work(src: Source, current):
     try:
         async with Reader() as reader:
             if src.kind == "trend":
-                _, _, data, _ = await reader.get(src.location, src.scope)
-                snapshot = ranking(data)
+                _, _, data, url = await reader.get(src.location, "")
+                snapshot = parse_feed(data, url)
                 await current.update(
                     snapshot=snapshot,
                     snapshot_at=snapshot["as_of"],
@@ -463,21 +431,7 @@ async def _work(src, current):
                 return
             kb = await AIKnowledgeBase.get(id=src.kb_id)
             due = Entry.filter(source_id=src.id, due__lte=now())
-            # 三类各自保留最低配额，余量再按深度回填。
-            rows = []
-            for q, order, size in [
-                (due.filter(priority=True), ("id",), 2),
-                (due.filter(verified__gt=0), ("due", "depth", "id"), 2),
-                (due.filter(verified=0), ("id",), 1),
-                (due, ("depth", "due", "id"), BATCH),
-            ]:
-                limit = min(size, BATCH - len(rows))
-                if limit:
-                    rows.extend(
-                        await q.exclude(id__in=[x.id for x in rows])
-                        .order_by(*order)
-                        .limit(limit)
-                    )
+            rows = await due.order_by("depth", "due", "id").limit(BATCH)
             error = ""
             for e in rows:
                 if not await current.exists():
@@ -561,11 +515,11 @@ async def _work(src, current):
         )
 
 
-def launch(src):
+def launch(src: Source) -> bool:
     if _closing or src.id in _jobs or len(_jobs) >= 3:
         return False
     task = asyncio.create_task(batch(src))
-    _jobs[src.id] = task
+    _jobs[src.id] = (src.kb_id, task)
 
     def done(t):
         _jobs.pop(src.id, None)
@@ -576,12 +530,18 @@ def launch(src):
     return True
 
 
+async def cancel_for_kb(kb_id: int) -> None:
+    """取消指定知识库下正在执行的来源同步任务。"""
+    tasks = [task for sid, (kid, task) in list(_jobs.items()) if kid == kb_id]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def tick():
     if _closing or not _has_sources:
         return
-    await Source.filter(
-        kind="trend", snapshot_at__gt=0, snapshot_at__lte=now() - 1800
-    ).update(snapshot=[], snapshot_at=0)
     if len(_jobs) >= 3:
         return
     for src in (
@@ -599,7 +559,7 @@ async def tick():
 
 
 async def start():
-    """初始化来源调度；中断的上传可以从已保留的原件重试。"""
+    """初始化来源调度；中断的上传可从已保留的原件重试。"""
     global _closing, _has_sources
     _has_sources = await Source.all().exists()
     await (
@@ -613,13 +573,13 @@ async def start():
 async def stop():
     global _closing
     _closing = True
-    tasks = [*list(_jobs.values()), *list(KnowledgeManage._tasks)]
+    tasks = [*(t for _, t in _jobs.values()), *list(KnowledgeManage._tasks)]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def control(src, action, revision):
+async def control(src: Source, action: str, revision: int):
     async with KnowledgeManage._lock(src.kb_id), in_transaction() as db:
         live = (
             await Source.filter(id=src.id, revision=revision)
@@ -670,52 +630,7 @@ async def control(src, action, revision):
         else:
             raise ValueError("未知操作。")
     KnowledgeManage.invalidate(src.kb_id)
-    if action in {"pause", "revoke"} and (job := _jobs.get(src.id)):
-        job.cancel()
+    if action in {"pause", "revoke"} and (pair := _jobs.get(src.id)):
+        pair[1].cancel()
     if action in {"resume", "sync"}:
         launch(live)
-
-
-async def prioritize(ids, topic):
-    topic = topic.strip()
-    if not 2 <= len(topic) <= 80 or "://" in topic:
-        return False
-    candidates = (
-        await Source.filter(kb_id__in=ids, enabled=True)
-        .exclude(kind="trend")
-        .values("id", "options")
-    )
-    sources = [s["id"] for s in candidates if s["options"].get("usage") == "archive"]
-    entry = (
-        await Entry.filter(
-            source_id__in=sources,
-            title__icontains=topic,
-            doc_id=None,
-            priority=False,
-            due__lte=now(),
-        )
-        .order_by("depth", "id")
-        .first()
-    )
-    if not entry:
-        return False
-    if await Entry.filter(source_id=entry.source_id, priority=True).count() >= BATCH:
-        return False
-    async with in_transaction() as db:
-        live = (
-            await Source.filter(id=entry.source_id, enabled=True, kb_id__in=ids)
-            .using_db(db)
-            .select_for_update()
-            .first()
-        )
-        if (
-            not live
-            or await Entry.filter(source_id=live.id, priority=True).using_db(db).count()
-            >= BATCH
-        ):
-            return False
-        return bool(
-            await Entry.filter(id=entry.id, priority=False, doc_id=None)
-            .using_db(db)
-            .update(priority=True)
-        )

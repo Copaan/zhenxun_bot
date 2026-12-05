@@ -3,7 +3,7 @@ import { renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chatTools, retryModelRequest } from './dsh_guard.mjs'
+import { chatTools, checkConnection, retryModelRequest } from './dsh_guard.mjs'
 
 export const name = 'zhenxun-sdk-control'
 export const inject = ['agents', 'tools', 'sessionPersistence', 'sessionProjections', 'workingDirectory', 'llm']
@@ -128,12 +128,18 @@ export async function apply(ctx, config) {
     } finally { await handle.close() }
   }
 
+  // 原生工作目录变更会注入一条随下轮读取的通知，不是另一个请求；保留通知本身。
+  function pendingRequests(agent) {
+    return [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(m => m.source?.kind !== 'working-directory')
+  }
+
   async function dispatch(method, args) {
+    if (method === 'checkConnection' && args.mode === config.mode) return checkConnection(args, revision)
     if (method === 'capabilities') return { contract: 1, mode: config.mode, pid: process.pid, cancel: true, preserveSelection: true, toolsRestricted: config.mode === 'chat' }
     if (method === 'workerIdle') {
       const agents = ctx.agents.list()
       const jobs = ctx.get('jobs')
-      const busy = agents.some(a => a.status !== 'idle' || a.inbox.nextTurn.length || a.inbox.nextStep.length)
+      const busy = agents.some(a => a.status !== 'idle' || pendingRequests(a).length)
       const activeJobs = jobs ? [undefined, ...agents].some(a =>
         jobs.list(a?.id).some(j => !['completed', 'failed', 'killed'].includes(j.status))) : config.mode === 'agent'
       return { idle: !busy && !activeJobs }
@@ -163,7 +169,7 @@ export async function apply(ctx, config) {
       const stored = await ctx.sessionPersistence.stat(args.sessionId)
       const agent = ctx.agents.get(args.sessionId)
       return {current:!!stored && typeof args.revision === 'string' && !!args.revision && stored.revision === args.revision && (!agent ||
-        (agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length))}
+        (agent.status === 'idle' && !pendingRequests(agent).length))}
     }
     if (method === 'describe') return describe(args.sessionId)
     if (method === 'historyState') {
@@ -212,7 +218,7 @@ export async function apply(ctx, config) {
     if (method === 'state') {
       let pressure
       try { pressure = ctx.get('tokenMeter')?.contextPressure(agent.session) } catch { /* optional projection */ }
-      return { running: agent.status === 'running', loaded: true, queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(m => ({ id: m.id })), model: agent.model.current(), pressure }
+      return { running: agent.status === 'running', loaded: true, queue: pendingRequests(agent).map(m => ({ id: m.id })), model: agent.model.current(), pressure }
     }
     if (method === 'inspect') {
       const events = agent.session.snapshotEvents()

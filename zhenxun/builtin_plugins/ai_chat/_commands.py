@@ -33,8 +33,24 @@ class CommandDenied(ValueError):
     """权限不足；群聊中未 @ Bot 的控制命令被拒绝时不回复"""
 
 
-async def command_help(context: RunContext, runner: str, section: str = "") -> str:
-    """按当前可信身份、场景和执行器展示已提供的控制命令。"""
+def _runner_label(runner: str) -> str:
+    """将执行器标识转为易读中文名称。"""
+    if runner != "dsh":
+        return "内置 Agent"
+    from ._runner import dsh_settings
+
+    return "DSH 独立 SDK" if dsh_settings().transport == "sdk" else "DSH 桌面端"
+
+
+async def command_help(
+    context: RunContext,
+    runner: str,
+    section: str = "",
+    *,
+    scope: str = "",
+    personal_in_group: bool = False,
+) -> str:
+    """按当前身份、场景和执行器展示简洁直观的命令帮助。"""
     admin = await PermissionUtils.check_superuser(context)
     group = context.get_group_id()
     history = admin or not group
@@ -49,66 +65,98 @@ async def command_help(context: RunContext, runner: str, section: str = "") -> s
         "dsh": admin and runner == "dsh",
     }
     usages = {
-        name: text
+        name: [usage, desc]
         for rows in COMMANDS.values()
-        for name, text, scope, _ in rows
-        if allowed[scope]
+        for name, usage, desc, perm, _ in rows
+        if allowed[perm]
     }
-    if not reset:
-        usages["memory"] = "/ai memory list|search <词>|add <内容>"
+    if not reset and "memory" in usages:
+        usages["memory"] = [
+            "/ai memory list|search <词>|add <内容>",
+            "查看、检索或添加长期记忆",
+        ]
     if runner == "dsh":
         from ._runner import dsh_settings
 
-        usages.update(
-            {
-                k: v
-                for k, v in {
-                    "new": "/new",
-                    "ls": "/ls",
-                    "switch": "/switch <会话ID>",
-                    "reset": "/reset（解除关联，保留远端历史）",
-                    "provider": "/provider tts|stt [编号或名称|default|--inherit]"
-                    " · /provider all --inherit（清本地覆盖）",
-                    "model": "/model tts|stt [编号|模型全名|default]"
-                    "（不改 DSH 原生模型）",
-                }.items()
-                if k in usages
-            }
-        )
-        usages["memory"] = usages["memory"].removesuffix("|organize")
+        sdk = dsh_settings().transport == "sdk"
+        overrides = {
+            "new": ["/new", "保留旧历史，新建 DSH 会话"],
+            "ls": ["/ls [页码]", "查看可切换的 DSH 会话列表"],
+            "switch": ["/switch <编号或ID>", "切换到指定 DSH 会话"],
+            "reset": ["/reset", "解除当前 DSH 会话关联（保留远端历史）"],
+            "archive": [
+                "/archive",
+                "解除当前 SDK 会话关联" if sdk else "归档并解除当前桌面会话关联",
+            ],
+            "provider": [
+                "/provider tts|stt [编号或名称|default] · /provider --inherit",
+                "切换语音服务商或清理本地覆盖",
+            ],
+            "model": [
+                "/model tts|stt [编号|名称|default]",
+                "切换语音模型（DSH 对话模型请用 /ai dsh model）",
+            ],
+            "memory": [
+                "/ai memory list|search <词>|add <内容>"
+                + ("|del <ID>" if reset else ""),
+                "管理本地长期记忆",
+            ],
+        }
+        for key, value in overrides.items():
+            if key in usages:
+                usages[key] = value
         if "dsh" in usages:
             if group:
-                usages["dsh"] = "/ai dsh status（连接状态，不切换群模型）"
+                usages["dsh"] = [
+                    "/ai dsh status|model",
+                    "查看 DSH 连接状态或当前群模型",
+                ]
             else:
-                usages["dsh"] += "；" + (
-                    "空闲已加载的 SDK 会话可改 model、thinking，mode 只读。"
-                    if dsh_settings().transport == "sdk"
-                    else "桌面模型、思考和模式只读。"
-                )
+                usages["dsh"] = [
+                    "/ai dsh status|model [值]|thinking [值]|mode",
+                    "查看状态，或调整空闲 SDK 会话的模型与思考等级"
+                    if sdk
+                    else "查看 DSH 连接状态及当前桌面会话参数",
+                ]
     for name in ALIASES & usages.keys():
         if command_text("/" + name) is None:
-            usages[name] = usages[name].replace("/" + name, "/ai " + name)
+            usages[name][0] = usages[name][0].replace("/" + name, "/ai " + name)
     groups = [
         name for name, rows in COMMANDS.items() if any(k in usages for k, *_ in rows)
     ]
     guide = "/ai help " + " | ".join(groups)
     if section:
         if section not in groups:
-            return "没有此帮助分组。用法：" + guide
-        return (
-            section
-            + "命令：\n"
-            + "\n".join(usages[k] for k, *_ in COMMANDS[section] if k in usages)
-        )
-    common = [
-        f"/ai {k}" if usages[k].startswith("/ai ") else f"/{k}"
-        for k in ("sid", "stop", "history", "ls", "agent")
-        if k in usages
-    ]
-    return (
-        f"常用：{' · '.join(common)}\n分组用法：{guide}"
-        f"\n执行器：{runner}（全局切换在 WebUI）。"
+            return f"没有「{section}」分组。可用：{guide}"
+        lines = [
+            f"{usages[k][0]} - {usages[k][1]}"
+            for k, *_ in COMMANDS[section]
+            if k in usages
+        ]
+        return f"【{section}命令】\n" + "\n".join(lines)
+    common_order = (
+        "new",
+        "reset",
+        "ls",
+        "switch",
+        "stop",
+        "sid",
+        "persona",
+        "model",
+        "agent",
     )
+    featured = [
+        f"{usages[k][0]} - {usages[k][1]}" for k in common_order if k in usages
+    ][:8]
+    tail = [
+        f"分组帮助：{guide}",
+        f"当前执行器：{_runner_label(runner)}" + (f"（{scope}）" if scope else ""),
+    ]
+    if personal_in_group:
+        tail.append(
+            "提示：本群已开共享 Agent，聊天发往共享 Agent，会话命令作用于本群普通对话。"
+        )
+    return "【AI 常用命令】\n" + "\n".join(featured) + "\n\n" + "\n".join(tail)
 
 
 _lists: dict[tuple, tuple[float, str, list[str]]] = {}
@@ -320,14 +368,9 @@ async def execute(bot, event, text: str) -> str:
     command = pieces[0] if pieces else "help"
     argument = pieces[1].strip() if len(pieces) > 1 else ""
     if command not in SUBCOMMANDS:
-        return "未识别的 AI 控制命令，未发送给模型。使用 /ai help 查看用法。"
-    if command == "provider" and argument == "--inherit":
-        return (
-            "未修改配置。单项继承请用 /provider chat|tts|stt --inherit；"
-            "全部继承请用 /provider all --inherit。"
-        )
+        return "未识别的 AI 控制命令，未发送给模型。输入 /ai help 查看用法。"
     if command in {"reset", "del", "archive"} and argument:
-        raise ValueError("此操作只针对当前对话，不接受额外目标参数。")
+        raise ValueError(f"/{command} 只作用于当前对话，不需要额外参数。")
     if command == "stop":
         return await stop(context, argument)
     if command in {"approval", "answer"}:
@@ -376,7 +419,13 @@ async def execute(bot, event, text: str) -> str:
     from ._runner import agent_runner
 
     if command == "help":
-        return routing + "\n" + await command_help(context, agent_runner(), argument)
+        return await command_help(
+            context,
+            agent_runner(),
+            argument,
+            scope=scope,
+            personal_in_group=bool(group and personal),
+        )
     local_change = (
         command in {"new", "switch", "archive", "reset", "unarchive", "del", "rename"}
         and agent_runner() == "local"
@@ -428,32 +477,29 @@ async def execute(bot, event, text: str) -> str:
         persona = await Conversations.persona(snapshot, group, user)
         AIChatManager.configuration(context, setting, persona, runner)
         active = session_id or no_session
-        model = f"模型：{context.state['_configuration']['model']}"
+        model_line = f"模型：{context.state['_configuration']['model']}"
         if remote:
             mode = "agent" if not group and personal else "chat"
-            model = f"DSH：{remote.transport} / {mode}\n" + native_model_status(
-                remote, binding
-            )
+            model_line = f"DSH（{mode}）：" + native_model_status(remote, binding)
             if binding and not binding.get("created"):
-                active += "（本地已登记，原生会话尚未确认建立）"
-        return (
-            f"{routing}\n场景：{scene}\n当前对话：{active}\n"
-            f"执行器：{runner}\n{model}\n"
-            f"人设：{persona.name if persona else '内置默认'}\n"
-            + (
-                "场景已停用"
-                if resolved["effective"]["disabled"]
-                else "AI 开关已开启，仍受插件启停、封禁与账号权限限制"
-            )
-            + f"\nTTS：{resolved['effective']['tts'] or '继承工具/未配置'}"
-            + f" · STT：{resolved['effective']['stt'] or '继承工具/未配置'}"
-            + f"\n覆盖字段：{', '.join(resolved['overrides']) or '无，全部继承'}"
-            + (
-                "\n阻断原因：" + "；".join(resolved["blockers"])
-                if resolved["blockers"]
-                else ""
-            )
-        )
+                active += "（尚未在 DSH 端建立）"
+        lines = [
+            f"范围：{scope} · 执行器：{_runner_label(runner)}",
+            f"场景：{scene}",
+            f"对话：{active}",
+            model_line,
+            f"人设：{persona.name if persona else '内置默认'}",
+            f"状态：{'已停用' if resolved['effective']['disabled'] else '已开启'}"
+            f" · TTS：{resolved['effective']['tts'] or '默认'}"
+            f" · STT：{resolved['effective']['stt'] or '默认'}",
+        ]
+        if group and personal:
+            lines.append("提示：本群聊天发往共享 Agent，会话命令作用于本群普通对话。")
+        if resolved["overrides"]:
+            lines.append(f"场景覆盖：{', '.join(resolved['overrides'])}")
+        if resolved["blockers"]:
+            lines.append("阻断原因：" + "；".join(resolved["blockers"]))
+        return "\n".join(lines)
     if command == "dsh" and runner != "dsh":
         return "全局执行器为内置，未操作 DSH 会话。"
     if command == "dsh":
@@ -490,11 +536,17 @@ async def execute(bot, event, text: str) -> str:
         listing = select_number((*key, "sessions", archived), pairs, None)
         listing = listing.splitlines()
         start = (int(page) - 1) * 10
+        page_lines = listing[start : start + 10]
+        tip = (
+            "\n用法：/unarchive <编号> 恢复归档"
+            if archived
+            else "\n用法：/switch <编号> 切换对话"
+        )
         return (
             scope
             + "：\n"
             + (no_session + "\n" if not session_id else "")
-            + ("\n".join(listing[start : start + 10]) or "本页没有对话。")
+            + (("\n".join(page_lines) + tip) if page_lines else "本页没有对话。")
         )
     if command in {"new", "switch", "rename", "archive", "unarchive", "del", "reset"}:
         target = None
@@ -519,12 +571,19 @@ async def execute(bot, event, text: str) -> str:
             expected_revision=snapshot["revision"],
             authorize=authorize_change if personal and not group else None,
         )
-        if command == "new":
-            return f"已新建{scope}。旧对话和长期记忆保留。"
-        current = result["current_id"] or (
-            "无，请选已有对话或新建" if personal and not group else "无，下次聊天新建"
+        group_note = (
+            "（操作对象：本群普通对话，非共享 Agent）" if group and personal else ""
         )
-        return f"{scope}已完成 {command}；当前对话：{current}。长期记忆保留。"
+        if command == "new":
+            return f"已新建{scope}（旧对话和长期记忆已保留）。{group_note}"
+        if command == "reset":
+            return f"已清空当前对话（长期记忆已保留）。{group_note}"
+        current = result["current_id"] or (
+            "无，请选已有对话或新建"
+            if personal and not group
+            else "无，下次聊天自动新建"
+        )
+        return f"{scope}已完成 {command}，当前对话：{current}。{group_note}"
     if command == "history":
         if not session_id:
             return scope + "：" + no_session
@@ -576,14 +635,10 @@ async def execute(bot, event, text: str) -> str:
         )
         total = (usage[0]["total"] or 0) if usage else 0
         return (
-            (
-                f"{scope}已记录总 token：{total}\n"
-                if session_id
-                else f"{scope}：{no_session}\n"
-            )
-            + f"本人今日（{date.today()}）额度用量：{used}\n"
-            "历史输入/输出分项未记录时不可推算。"
-        )
+            f"{scope}累计用量：{total:,} tokens\n"
+            if session_id
+            else f"{scope}：{no_session}\n"
+        ) + f"本人今日（{date.today()}）用量：{used:,} tokens"
     if command in {"provider", "model", "persona", "llm", "runner"}:
         return await configure(context, snapshot, command, argument, key)
     if command == "memory":
@@ -622,36 +677,50 @@ async def configure(context, snapshot, command, argument, key) -> str:
     settings = {}
     resolved = context.state["_scene_configuration"]
     if command == "runner":
-        return f"全局执行器：{resolved['effective']['runner']}。仅可在 WebUI 切换。"
+        return (
+            f"当前全局执行器：{_runner_label(resolved['effective']['runner'])}"
+            "（切换请在 WebUI 的 DSH 设置中操作）。"
+        )
     if command == "llm":
         name = "disabled"
         if argument in {"", "status"}:
             value = resolved["effective"][name]
             label = "关闭" if value else "开启"
-            return (
-                f"{command} 有效值：{label}；来源：{resolved['sources'][name]}。"
-                f"范围：{resolved['scope']}。插件启停、封禁和账号权限仍独立生效。"
-                + (
-                    "阻断原因：" + "；".join(resolved["blockers"])
-                    if resolved["blockers"]
-                    else ""
-                )
+            source = (
+                "本场景设置"
+                if resolved["sources"][name] == "scene"
+                else "继承全局/群设置"
             )
+            text = f"AI 回复：{label}（来源：{source}）"
+            if resolved["blockers"]:
+                text += "\n阻断原因：" + "；".join(resolved["blockers"])
+            return text
         if argument not in {"on", "off", "default"}:
-            raise ValueError("有效值：on / off / default")
+            raise ValueError("用法：/llm status|on|off|default")
         settings[name] = None if argument == "default" else argument == "off"
-    elif command == "provider" and argument.split() == ["all", "--inherit"]:
+    elif command == "provider" and argument.split() in (
+        ["--inherit"],
+        ["all", "--inherit"],
+    ):
         settings.update(model=None, tts=None, stt=None)
     elif command == "persona":
         people = await AIPersona.filter(enabled=True).order_by("id")
-        pairs = [(str(p.id), p.name) for p in people]
+        current_pid = resolved["effective"].get("persona_id")
+        pairs = [
+            (str(p.id), p.name + ("（当前）" if p.id == current_pid else ""))
+            for p in people
+        ]
         if argument in {"", "list"}:
-            return select_number((*key, command), pairs, None)
+            return (
+                select_number((*key, command), pairs, None)
+                + "\n用法：/persona <编号或名称> 切换 · /persona view <名称> 查看"
+                " · /persona unset 恢复默认"
+            )
         if argument.startswith("view "):
             target = argument[5:].strip()
             person = next((p for p in people if target in {str(p.id), p.name}), None)
             if not person:
-                raise ValueError("没有此人设。")
+                raise ValueError("没有找到该人设。")
             return f"{person.name}\n{person.prompt[:1800]}"
         settings["persona_id"] = (
             None
@@ -676,40 +745,69 @@ async def configure(context, snapshot, command, argument, key) -> str:
             from ._runner import dsh_settings, scene_binding
 
             remote = dsh_settings()
-            if context.get_group_id():
-                return native_model_status(remote, scene_binding(context, remote)) + (
-                    "\n群命令不能修改本群原生模型。"
+            head = native_model_status(remote, scene_binding(context, remote))
+            if command == "provider" and not argument:
+                return (
+                    head + "\n语音服务商可发 /provider tts 或 /provider stt；"
+                    "/provider --inherit 清理本地覆盖。"
                 )
+            if context.get_group_id():
+                return head + "\n群聊不能修改 DSH 原生模型。"
             if remote.transport == "desktop":
                 return (
-                    "当前桌面会话的模型由 DSH 管理；"
-                    "/ai dsh model 仅查询，不改桌面模型。"
+                    head + "\n桌面会话模型请在 DSH 桌面端调整，/ai dsh model 可查询。"
                 )
-            return (
-                "使用 /ai dsh model 查询当前 SDK 会话，已加载且空闲时可修改；"
-                "新会话默认值在 WebUI 单独设置。"
-            )
+            return head + "\n请用 /ai dsh model [模型名] 查看或修改当前 SDK 会话模型。"
         choices = [] if inherit else Conversations.models(task)
+        effective_value = str(resolved["effective"].get(field) or "")
+        effective_provider = (
+            effective_value.partition("/")[0] if "/" in effective_value else ""
+        )
         pairs = (
             [
-                (name, name)
+                (
+                    name,
+                    name + ("（当前）" if name == effective_provider else ""),
+                )
                 for name in dict.fromkeys(
                     item["provider"] for item in choices if item["provider"]
                 )
             ]
             if command == "provider"
-            else [(item["id"], item["label"]) for item in choices]
+            else [
+                (
+                    item["id"],
+                    item["label"]
+                    + (
+                        "（当前）"
+                        if item["id"].removeprefix("group:") == effective_value
+                        else ""
+                    ),
+                )
+                for item in choices
+            ]
         )
         if not argument:
-            return f"{task} 可选项：\n" + select_number(
-                (*key, command, task), pairs, None
+            header = f"{task} {'服务商' if command == 'provider' else '模型'}列表：\n"
+            prefix = "" if task == "chat" else f"{task} "
+            tip = (
+                f"\n用法：/provider {prefix}<编号或名称> 切换"
+                + (" · /provider tts|stt 切语音" if task == "chat" else "")
+                + " · /provider --inherit 恢复默认"
+                if command == "provider"
+                else f"\n用法：/model {prefix}<编号或名称> 切换"
+                f" · /model {task} default 恢复默认"
             )
+            return header + select_number((*key, command, task), pairs, None) + tip
         if inherit:
             settings[field] = None
         else:
             if command == "model" and "/" not in argument and not argument.isdigit():
                 named = [
-                    ident for ident, _ in pairs if ident.partition("/")[2] == argument
+                    ident
+                    for ident, _ in pairs
+                    if ident.partition("/")[2] == argument
+                    or ident == f"group:{argument}"
                 ]
                 if len(named) == 1:
                     argument = named[0]
@@ -718,7 +816,7 @@ async def configure(context, snapshot, command, argument, key) -> str:
                 models = [
                     item["id"] for item in choices if item["provider"] == selected
                 ]
-                previous = str(resolved["effective"].get(field) or "").partition("/")[2]
+                previous = effective_value.partition("/")[2]
                 selected = next(
                     (model for model in models if model.partition("/")[2] == previous),
                     models[0],
@@ -730,10 +828,9 @@ async def configure(context, snapshot, command, argument, key) -> str:
         expected_revision=snapshot["revision"],
         settings=settings,
     )
-    return (
-        f"已保存场景设置。适用范围：{resolved['scope']}；切换历史不换设置。"
-        "语音模型选择不会自动开启语音回复；DSH 原生模型与模式不受本地模型选择覆盖。"
-    )
+    if all(v is None for v in settings.values()):
+        return "已恢复默认继承设置。"
+    return "已更新当前场景设置。"
 
 
 async def memory_command(context, argument: str) -> str:
@@ -761,6 +858,7 @@ async def memory_command(context, argument: str) -> str:
     elif action == "add" and value:
         result = await toolkit.memorize(context, value)
     elif action == "del" and value.isdigit():
+        await require_scene(context, reset=True)
         result = await toolkit.forget(context, int(value))
     elif action == "organize":
         await require_scene(context, reset=True)
@@ -781,18 +879,34 @@ async def memory_command(context, argument: str) -> str:
 
 
 async def task_command(context, argument: str) -> str:
+    from zhenxun.services.ai.run.session import session_manager
     from zhenxun.services.scheduler import scheduler_manager
 
     from ._tasks import AITasks
 
+    def active_runs(job_id: int) -> list[str]:
+        return [
+            run_id
+            for run_id, (active, task) in list(session_manager.runs.items())
+            if str(getattr(active.deps, "schedule_id", "")) == str(job_id)
+            and task
+            and not task.done()
+        ]
+
     action, _, value = argument.partition(" ")
     if action in {"", "list"}:
         jobs = await AITasks.visible(context)
+        lines = []
+        for j in jobs[:30]:
+            running = active_runs(j.id)
+            suffix = f" [运行中: {running[0]}]" if running else ""
+            state = "已暂停" if not j.is_enabled else (j.last_run_status or "等待")
+            lines.append(f"#{j.id} {j.name} · {state}{suffix}")
         return (
-            "\n".join(
-                f"#{j.id} {j.name} · {j.last_run_status or '等待'}" for j in jobs[:30]
-            )
-            or "没有可管理的计划。"
+            "\n".join(lines)
+            + "\n用法：/ai task show|pause|resume|run|stop|del <计划ID>"
+            if lines
+            else "没有可管理的计划。"
         )
     parts = value.split()
     if (
@@ -801,26 +915,56 @@ async def task_command(context, argument: str) -> str:
         or not parts[0].isdigit()
         or len(parts[0]) > 18
     ):
-        raise ValueError("计划不存在或无权管理。")
+        raise ValueError("请提供有效的计划 ID，先发 /ai task list 查看。")
     jobs = await AITasks.visible(context, int(parts[0]))
     if not jobs:
         raise ValueError("计划不存在或无权管理。")
     job = jobs[0]
     if action == "show":
-        return json.dumps(AITasks.item(job), ensure_ascii=False, default=str)[:2500]
+        item = AITasks.item(job)
+        target = (
+            f"群 {item['group_id']}"
+            if item.get("group_id")
+            else f"私聊 {item.get('user_id') or item.get('creator')}"
+        )
+        running = active_runs(job.id)
+        status_label = "启用" if item["enabled"] else "已暂停"
+        last_status = item["last_run_status"] or "等待"
+        lines = [
+            f"计划 #{item['id']}：{item['name'] or '未命名'}",
+            f"状态：{status_label} · 最近运行：{last_status}",
+            f"触发：{item['trigger']}",
+            f"目标：{target}",
+            f"内容：{(item.get('prompt') or '')[:400]}",
+        ]
+        if item.get("last_run_reason"):
+            lines.append(f"上次说明：{item['last_run_reason']}")
+        if running:
+            lines.append("当前运行：" + ", ".join(running))
+        return "\n".join(lines)
     if action == "del":
         if not await AITasks.remove(job.id):
             raise ValueError("计划不存在或无权管理。")
-        return "已删除计划，不再触发；已提交的操作不会因此撤销。"
+        return f"已删除计划 #{job.id}。"
     if action == "stop":
-        from zhenxun.services.ai.run.session import session_manager
-
-        if len(parts) != 2:
-            raise ValueError("停止本次执行须带运行ID：/ai task stop <计划ID> <运行ID>")
-        entry = session_manager.runs.get(parts[1])
+        if len(parts) == 1:
+            running = active_runs(job.id)
+            if not running:
+                return f"计划 #{job.id} 当前没有运行中的任务。"
+            if len(running) > 1:
+                return (
+                    f"计划 #{job.id} 有多个运行中任务，请指定运行 ID：\n"
+                    + "\n".join(f"/ai task stop {job.id} {rid}" for rid in running)
+                )
+            target_run = running[0]
+        elif len(parts) == 2:
+            target_run = parts[1]
+        else:
+            raise ValueError("用法：/ai task stop <计划ID> [运行ID]")
+        entry = session_manager.runs.get(target_run)
         if not entry or str(getattr(entry[0].deps, "schedule_id", "")) != str(job.id):
-            return "此计划没有该次可停止的登记运行；未停止其他运行。"
-        done = await session_manager.stop(parts[1])
+            return "该计划没有对应的运行中任务。"
+        done = await session_manager.stop(target_run)
         states = (
             [entry[0].run.operations.get("dsh", {}).get("stop", "unknown")]
             if entry[0].state.get("_dsh_binding")
@@ -833,6 +977,8 @@ async def task_command(context, argument: str) -> str:
         "run": scheduler_manager.trigger_now,
     }.get(action)
     if handler is None:
-        raise ValueError("不支持的计划操作。")
+        raise ValueError(
+            "不支持的计划操作。可用：list / show / pause / resume / run / stop / del"
+        )
     _, message = await handler(job.id)
     return message

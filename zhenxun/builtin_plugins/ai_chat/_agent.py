@@ -43,6 +43,9 @@ SOURCES = {
 """聊天来源及其策略：privileged 为可用管理与持久化修改类工具，
 follow_up 为接受同一发送者追加的输入"""
 INTERJECT_TOOLS = {
+    "get_group_history",
+    "get_message_detail",
+    "get_group_member_info",
     "web_search",
     "google_search",
     "search_knowledge",

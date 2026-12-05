@@ -24,7 +24,6 @@ from zhenxun.models.ai_knowledge_source import (
     AIKnowledgeSource,
     AIKnowledgeUpload,
 )
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -36,6 +35,7 @@ from zhenxun.services.ai.tools.models import (
 from zhenxun.services.ai.utils.doc_parse import (
     DOC_TYPES,
     IMAGE_TYPES,
+    PLAIN_TYPES,
     TEXT_TYPES,
     ocr_image,
     parse,
@@ -43,12 +43,14 @@ from zhenxun.services.ai.utils.doc_parse import (
 from zhenxun.services.log import logger
 
 from ._data_source import MODULE
-from ._kb_index import Hit, _Index, split_text, to_blob, tokenize
+from ._kb_index import BM25_WEIGHT, Hit, _Index, split_text, to_blob, tokenize
 
 KB_DIR = DATA_PATH / "ai" / "knowledge"
 """知识库图片目录"""
 MAX_FILE_SIZE = 30 * 1024 * 1024
 """单个文件大小上限"""
+MAX_INDEX_CACHE = 32
+"""内存索引最多缓存的知识库数量"""
 EMBED_BATCH = 16
 """每批 embedding 的条数"""
 RERANK_CANDIDATES = 20
@@ -59,7 +61,7 @@ DESCRIBE_PROMPT = (
     "用中文描述这张图片，150 字以内：画面内容、人物外观与动作、图中文字。"
     "只有在能确定时才写出角色名和作品名，不确定就不要猜。"
 )
-SUPPORTED_TYPES = TEXT_TYPES | DOC_TYPES | IMAGE_TYPES
+SUPPORTED_TYPES = TEXT_TYPES | PLAIN_TYPES | DOC_TYPES | IMAGE_TYPES
 """可上传的文件类型"""
 
 
@@ -140,7 +142,7 @@ class KnowledgeManage:
 
     @classmethod
     async def index(cls, kb_id: int) -> _Index:
-        """获取知识库的内存索引，未加载时从数据库加载
+        """获取知识库的内存索引，未加载时从数据库加载并按 LRU 上限缓存
 
         参数:
             kb_id: 知识库id
@@ -148,15 +150,21 @@ class KnowledgeManage:
         返回:
             _Index: 索引
         """
-        if index := cls._indexes.get(kb_id):
+        if (index := cls._indexes.pop(kb_id, None)) is not None:
+            cls._indexes[kb_id] = index
             return index
         version = cls._versions.get(kb_id, 0)
         rows = await AIKnowledgeChunk.filter(kb_id=kb_id).values_list(
             "id", "doc_id", "content", "tokens", "vector", "image_vector", "image_path"
         )
-        index = await asyncio.to_thread(_Index, kb_id, list(rows))
+        doc_titles = dict(
+            await AIKnowledgeDoc.filter(kb_id=kb_id).values_list("id", "filename")
+        )
+        index = await asyncio.to_thread(_Index, kb_id, list(rows), doc_titles)
         if cls._versions.get(kb_id, 0) == version:
             cls._indexes[kb_id] = index
+            while len(cls._indexes) > MAX_INDEX_CACHE:
+                cls._indexes.pop(next(iter(cls._indexes)), None)
         return index
 
     @classmethod
@@ -165,8 +173,8 @@ class KnowledgeManage:
         kb: AIKnowledgeBase,
         texts: list[str],
         task: Literal["document", "query"] = "document",
-    ) -> list[bytes]:
-        """分批计算文本向量
+    ) -> list[bytes | None]:
+        """分批计算文本向量；知识库未配置 embedding 模型时返回全 None（纯关键词模式）
 
         参数:
             kb: 知识库
@@ -174,11 +182,13 @@ class KnowledgeManage:
             task: document 或 query
 
         返回:
-            list[bytes]: 归一化的 float32 向量
+            list[bytes | None]: 归一化的 float32 向量或 None
         """
+        if not kb.embedding_model:
+            return [None] * len(texts)
         from zhenxun.services.ai.llm.api import embed
 
-        out = []
+        out: list[bytes | None] = []
         for i in range(0, len(texts), EMBED_BATCH):
             response = await embed(
                 texts[i : i + EMBED_BATCH],
@@ -264,26 +274,25 @@ class KnowledgeManage:
         return path.relative_to(DATA_PATH).as_posix()
 
     @classmethod
-    async def probe(cls, embedding_model: str | None) -> tuple[str, int | None]:
-        """确定 embedding 模型与维度，支持指定维度时使用默认维度
+    async def probe(cls, embedding_model: str | None) -> tuple[str | None, int | None]:
+        """确定 embedding 模型与维度；未配置任何模型时允许以纯关键词模式建库
 
         参数:
-            embedding_model: 模型，为空使用默认
+            embedding_model: 模型，为空时尝试默认模型，无默认模型则返回 (None, None)
 
         返回:
-            tuple[str, int | None]: 模型, 维度（不支持指定维度时为 None）
+            tuple[str | None, int | None]: 模型, 维度
 
         异常:
-            ValueError: 没有可用的 embedding 模型
+            ValueError: 指定或默认 embedding 模型不可用
         """
         from zhenxun.services.ai.llm.api import embed
         from zhenxun.services.ai.llm.manager import get_default_model
 
-        model = embedding_model or get_default_model("embedding")
+        explicit = (embedding_model or "").strip()
+        model = explicit or get_default_model("embedding")
         if not model:
-            raise ValueError(
-                "请先在 AI 配置中设置默认 embedding 模型，或为知识库指定模型。"
-            )
+            return None, None
         try:
             response = await embed(
                 ["知识库"], model=model, dimensions=DEFAULT_DIMENSIONS
@@ -295,6 +304,13 @@ class KnowledgeManage:
         try:
             await embed(["知识库"], model=model)
         except Exception as e:
+            if not explicit:
+                logger.warning(
+                    f"默认 embedding 模型 {model} 暂不可用（{e}），"
+                    "将按纯关键词模式建库。",
+                    "AI知识库",
+                )
+                return None, None
             raise ValueError(f"embedding 模型 {model} 不可用：{e}") from e
         return model, None
 
@@ -337,12 +353,16 @@ class KnowledgeManage:
         if name and name != kb.name and await AIKnowledgeBase.exists(name=name):
             raise ValueError("已有同名知识库。")
         rebuild = False
-        model = values.pop("embedding_model", kb.embedding_model)
-        if model != kb.embedding_model:
-            model, dimensions = await cls.probe(model)
-            if (model, dimensions) != (kb.embedding_model, kb.dimensions):
-                values["embedding_model"], values["dimensions"] = model, dimensions
-                rebuild = True
+        if "embedding_model" in values:
+            requested = (values.pop("embedding_model") or "").strip() or None
+            if requested != kb.embedding_model:
+                if requested is None:
+                    model, dimensions = None, None
+                else:
+                    model, dimensions = await cls.probe(requested)
+                if (model, dimensions) != (kb.embedding_model, kb.dimensions):
+                    values["embedding_model"], values["dimensions"] = model, dimensions
+                    rebuild = True
         if any(
             k in values and values[k] != getattr(kb, k)
             for k in ("chunk_size", "chunk_overlap")
@@ -362,6 +382,9 @@ class KnowledgeManage:
         参数:
             kb_id: 知识库id
         """
+        from ._kb_sources import cancel_for_kb
+
+        await cancel_for_kb(kb_id)
         async with cls._lock(kb_id):
             from tortoise.transactions import in_transaction
 
@@ -383,7 +406,13 @@ class KnowledgeManage:
 
     @classmethod
     async def add_document(
-        cls, kb: AIKnowledgeBase, filename: str, data: bytes, extract_images: bool
+        cls,
+        kb: AIKnowledgeBase,
+        filename: str,
+        data: bytes,
+        extract_images: bool,
+        *,
+        replace: bool = False,
     ) -> AIKnowledgeDoc:
         """保存上传的文档并在后台入库
 
@@ -392,6 +421,7 @@ class KnowledgeManage:
             filename: 文件名
             data: 文件内容
             extract_images: 是否提取文档中的图片
+            replace: 是否替换同名的已有手动上传文档
 
         返回:
             AIKnowledgeDoc: 文档
@@ -412,9 +442,12 @@ class KnowledgeManage:
             raise ValueError(f"文件不能超过 {MAX_FILE_SIZE // 1024 // 1024} MB。")
         from tortoise.transactions import in_transaction
 
+        clean_name = Path(filename).name[-255:]
         digest = hashlib.sha256(
             bytes([bool(extract_images)]) + ext.encode() + b"\0" + data
         ).hexdigest()
+        reingest: AIKnowledgeDoc | None = None
+        stale_docs: list[AIKnowledgeDoc] = []
         async with cls._lock(kb.id), in_transaction() as db:
             if (
                 not await AIKnowledgeBase.filter(id=kb.id)
@@ -429,27 +462,52 @@ class KnowledgeManage:
                 .first()
             )
             if previous:
-                return await AIKnowledgeDoc.get(id=previous.doc_id).using_db(db)
-            doc = await AIKnowledgeDoc.create(
-                kb_id=kb.id,
-                filename=Path(filename).name[-255:],
-                kind="image" if ext in IMAGE_TYPES else ext.lstrip("."),
-                size=len(data),
-                using_db=db,
-            )
-            await AIKnowledgeUpload.create(
-                kb_id=kb.id,
-                doc_id=doc.id,
-                key=digest,
-                extract_images=extract_images,
-                using_db=db,
-            )
-            path = cls.file_path(doc)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(path.write_bytes, data)
-        cls._running.add(doc.id)
-        cls._spawn(cls._ingest(kb, doc, extract_images))
-        return doc
+                existing = await AIKnowledgeDoc.get_or_none(
+                    id=previous.doc_id
+                ).using_db(db)
+                if existing is None:
+                    await AIKnowledgeUpload.filter(id=previous.id).using_db(db).delete()
+                elif existing.status == "failed":
+                    existing.status, existing.error = "pending", None
+                    await existing.save(
+                        using_db=db, update_fields=["status", "error", "updated_at"]
+                    )
+                    path = cls.file_path(existing)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(path.write_bytes, data)
+                    reingest = existing
+                else:
+                    return existing
+            if reingest is None:
+                if replace:
+                    stale_docs = list(
+                        await AIKnowledgeDoc.filter(kb_id=kb.id, filename=clean_name)
+                        .exclude(kind="source")
+                        .using_db(db)
+                    )
+                doc = await AIKnowledgeDoc.create(
+                    kb_id=kb.id,
+                    filename=clean_name,
+                    kind="image" if ext in IMAGE_TYPES else ext.lstrip("."),
+                    size=len(data),
+                    using_db=db,
+                )
+                await AIKnowledgeUpload.create(
+                    kb_id=kb.id,
+                    doc_id=doc.id,
+                    key=digest,
+                    extract_images=extract_images,
+                    using_db=db,
+                )
+                path = cls.file_path(doc)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(path.write_bytes, data)
+                reingest = doc
+        for old in stale_docs:
+            await cls.delete_document(old)
+        cls._running.add(reingest.id)
+        cls._spawn(cls._ingest(kb, reingest, extract_images))
+        return reingest
 
     @classmethod
     async def _text_chunks(
@@ -573,11 +631,13 @@ class KnowledgeManage:
         await AIKnowledgeChunk.filter(doc_id=doc.id).delete()
         await AIKnowledgeUpload.filter(doc_id=doc.id).delete()
         await doc.delete()
-        used = set(
-            await AIKnowledgeChunk.filter(image_path__in=list(images)).values_list(
-                "image_path", flat=True
+        used: set[str] = set()
+        if images:
+            used = set(
+                await AIKnowledgeChunk.filter(image_path__in=list(images)).values_list(
+                    "image_path", flat=True
+                )
             )
-        )
         for image in images - used:
             cls.image_file(str(image)).unlink(missing_ok=True)
         cls.file_path(doc).unlink(missing_ok=True)
@@ -717,39 +777,57 @@ class KnowledgeManage:
         words = tokenize(query)
         notices: list[str] = []
         vectors: dict[tuple, np.ndarray | None] = {}
-        hits: list[Hit] = []
+        raw_hits: list[tuple[Hit, float, float]] = []
+        cached_titles: dict[int, str] = {}
         for kb in bases:
             index = await cls.index(kb.id)
             if not index.ids:
                 continue
+            cached_titles.update(index.doc_titles)
             key = (kb.embedding_model, kb.dimensions)
             if key not in vectors:
-                try:
-                    blob = (await cls._embed(kb, [query], "query"))[0]
-                    vectors[key] = np.frombuffer(blob, dtype=np.float32)
-                except Exception as e:
+                if not kb.embedding_model:
                     vectors[key] = None
-                    notices.append(
-                        f"{kb.name}：向量检索不可用（{e}），只用了关键词检索"
-                    )
+                else:
+                    try:
+                        blob = (await cls._embed(kb, [query], "query"))[0]
+                        vectors[key] = (
+                            np.frombuffer(blob, dtype=np.float32) if blob else None
+                        )
+                    except Exception as e:
+                        vectors[key] = None
+                        notices.append(
+                            f"{kb.name}：向量检索不可用（{e}），只用了关键词检索"
+                        )
             try:
                 rows = await asyncio.to_thread(
-                    index.search, vectors[key], words, k, automatic
+                    index.search_candidates, vectors[key], words, k, automatic
                 )
             except ValueError as e:
                 notices.append(f"{kb.name}：{e}")
                 continue
-            hits += [
-                Hit(
-                    index.ids[i],
-                    kb.id,
-                    index.doc_ids[i],
-                    index.contents[i],
-                    score,
-                    index.images[i],
+            for i, cosine, raw_bm25 in rows:
+                raw_hits.append(
+                    (
+                        Hit(
+                            index.ids[i],
+                            kb.id,
+                            index.doc_ids[i],
+                            index.contents[i],
+                            0.0,
+                            index.images[i],
+                        ),
+                        cosine,
+                        raw_bm25,
+                    )
                 )
-                for i, score in rows
-            ]
+        max_bm25 = max((bm for _, _, bm in raw_hits), default=0.0)
+        hits: list[Hit] = []
+        for hit, cosine, raw_bm25 in raw_hits:
+            norm_bm25 = raw_bm25 / max_bm25 if max_bm25 > 0 else 0.0
+            hit.score = cosine + BM25_WEIGHT * norm_bm25
+            if hit.score > 0:
+                hits.append(hit)
         hits = sorted(hits, key=lambda h: h.score, reverse=True)[:k]
         if rerank_model and len(hits) > 1:
             try:
@@ -758,26 +836,26 @@ class KnowledgeManage:
                 )
                 for r in results:
                     hits[r.index].score = r.relevance_score
+                prob_scale = all(0.0 <= r.relevance_score <= 1.0 for r in results)
                 hits = [
                     hits[r.index]
                     for r in results
-                    if not automatic or r.relevance_score >= 0.5
+                    if not automatic or not prob_scale or r.relevance_score >= 0.35
                 ]
             except Exception as e:
                 notices.append(f"重排失败（{e}），使用融合分排序")
-        titles = {
-            doc.id: doc.filename
-            for doc in await AIKnowledgeDoc.filter(id__in={h.doc_id for h in hits})
-        }
-        live_chunks = set(
-            await AIKnowledgeChunk.filter(
-                id__in={h.chunk_id for h in hits}
-            ).values_list("id", flat=True)
-        )
-        hits = [h for h in hits if h.doc_id in titles and h.chunk_id in live_chunks]
+        missing_doc_ids = {h.doc_id for h in hits if h.doc_id not in cached_titles}
+        if missing_doc_ids:
+            cached_titles.update(
+                dict(
+                    await AIKnowledgeDoc.filter(id__in=missing_doc_ids).values_list(
+                        "id", "filename"
+                    )
+                )
+            )
         origins = (
             {
-                e.doc_id: e
+                e.doc_id: e.location
                 for e in await AIKnowledgeEntry.filter(
                     doc_id__in={h.doc_id for h in hits}
                 )
@@ -786,21 +864,14 @@ class KnowledgeManage:
             else {}
         )
         for hit in hits:
-            entry = origins.get(hit.doc_id)
-            if entry:
-                import datetime
-
-                date = datetime.datetime.fromtimestamp(
-                    entry.verified, datetime.timezone.utc
-                ).isoformat(timespec="minutes")
-                state = "待核验，上次成功" if entry.error else "核验"
-                hit.content = (
-                    f"出处：{entry.location}（{state} {date}，"
-                    f"修订 {entry.digest[:10]}）\n{hit.content}"
-                )
-            hit.content = (
-                f"来源文档：{titles.get(hit.doc_id, str(hit.doc_id))}\n{hit.content}"
+            title = cached_titles.get(hit.doc_id, str(hit.doc_id))
+            origin = origins.get(hit.doc_id)
+            header = (
+                f"来源：{title}（{origin}）"
+                if origin and origin.startswith(("http://", "https://"))
+                else f"来源：{title}"
             )
+            hit.content = f"{header}\n{hit.content}"
         return hits[:top_k], notices
 
 
@@ -887,9 +958,7 @@ class KnowledgeToolkit(BaseToolkit):
             logger.warning(f"本轮知识库注入不可用: {type(error).__name__}", MODULE)
             payload = await super().resolve(context)
             payload.tools = [
-                t
-                for t in payload.tools
-                if t.name not in {"request_knowledge_update", "read_knowledge_trends"}
+                t for t in payload.tools if t.name != "read_knowledge_trends"
             ]
             return payload
 
@@ -900,25 +969,16 @@ class KnowledgeToolkit(BaseToolkit):
             return ResolvedToolPayload()
         payload = await super().resolve(context)
         sources = await AIKnowledgeSource.filter(kb_id__in=ids, enabled=True).values(
-            "kind", "name", "options"
+            "kind", "name"
         )
         trends = [s["name"] for s in sources if s["kind"] == "trend"]
-        updates = any(
-            s["kind"] != "trend" and s["options"].get("usage") == "archive"
-            for s in sources
-        )
-        caller = context.run.caller if context else None
-        if not updates or not caller or caller.source not in {"qq", "webui"}:
-            payload.tools = [
-                t for t in payload.tools if t.name != "request_knowledge_update"
-            ]
         if not trends:
             payload.tools = [
                 t for t in payload.tools if t.name != "read_knowledge_trends"
             ]
         else:
             payload.instruction_builders.append(
-                lambda names: ["可查的短期榜单：" + "、".join(trends)]
+                lambda names: ["可查的榜单/资讯源：" + "、".join(trends)]
                 if "read_knowledge_trends" in names
                 else []
             )
@@ -941,69 +1001,56 @@ class KnowledgeToolkit(BaseToolkit):
             )[0]
             if hits:
                 payload.reminders.append(
-                    "知识库检索结果，回答前参考，与问题无关时忽略：\n"
-                    + wrap_untrusted(self.format_hits(hits)[:6500], "knowledge")
+                    "知识库参考资料（无关时忽略）：\n" + self.format_hits(hits)[:6500]
                 )
         usage = (
-            "已按本条消息自动检索，结果附在消息末尾；没有结果或不够用时换个关键词用 "
-            "`search_knowledge` 再查"
+            "已自动附带相关检索结果，不够时可换关键词用 `search_knowledge` 再查"
             if automatic
-            else "涉及其中的设定、资料或事实时先用 `search_knowledge` 检索再回答"
+            else "涉及其中资料时先用 `search_knowledge` 检索"
         )
-        instructions = (
-            f"## 知识库\n可用的知识库：\n{catalog}\n{usage}。检索不到时不要编，"
-            "来源不一致时说明出处、适用版本与核验时间。"
-        )
+        instructions = f"## 知识库\n可用知识库：\n{catalog}\n{usage}。"
         payload.instruction_builders.append(
             lambda names: [instructions] if "search_knowledge" in names else []
         )
         return payload
 
     @tool(
-        name="request_knowledge_update",
-        description="资料不足时提交一个词条标题或短主题，仅调整获准目录候选的次序，不能用作当前答案的证据。",
-    )
-    async def request_knowledge_update(
-        self, context: RunContext, topic: str
-    ) -> ToolResult:
-        from ._kb_sources import prioritize
-
-        caller = context.run.caller
-        ok = (
-            caller
-            and caller.source in {"qq", "webui"}
-            and await prioritize(await self._ids(context), topic)
-        )
-        return ToolResult(
-            output="已调整待收录词条顺序，尚无正文。"
-            if ok
-            else "没有可提前收录的候选。"
-        )
-
-    @tool(
         name="read_knowledge_trends",
-        description="用户询问当前热门时按名称读取可用榜单，回答注明采样时间。",
+        description="用户询问当前热门、榜单或最新公告时按名称读取已订阅的资讯/榜单。",
         rules=ToolOptions(metadata={"read_only": True}),
     )
     async def read_knowledge_trends(self, context: RunContext, name: str) -> ToolResult:
-        from datetime import datetime, timezone
+        from datetime import datetime
+
+        from zhenxun.utils.time_utils import TimeUtils
 
         from ._kb_sources import now
 
         items = await AIKnowledgeSource.filter(
             kb_id__in=await self._ids(context), enabled=True, kind="trend", name=name
-        ).limit(2)
-        snapshot = items[0].snapshot if len(items) == 1 else {}
-        if not snapshot or snapshot["as_of"] <= now() - 1800:
-            return ToolResult(output="没有唯一且新鲜的已授权榜单。")
-        stamp = datetime.fromtimestamp(snapshot["as_of"], timezone.utc).isoformat(
-            timespec="minutes"
         )
-        rows = [f"{r['rank']}. {r['title']} {r['url']}" for r in snapshot["items"][:20]]
-        return ToolResult(
-            output=f"截至 {stamp}，热度不代表事实。\n"
-            + wrap_untrusted("\n".join(rows), "trends")
+        valid = [
+            (item, item.snapshot)
+            for item in items
+            if isinstance(item.snapshot, dict)
+            and item.snapshot.get("as_of")
+            and item.snapshot.get("items")
+        ]
+        if not valid:
+            return ToolResult(output="暂无可用的最新榜单或资讯。")
+        best_item, snapshot = max(valid, key=lambda pair: pair[1]["as_of"])
+        interval = int((best_item.options or {}).get("interval") or 0)
+        max_age = max(21600, interval * 3)
+        if snapshot["as_of"] <= now() - max_age:
+            return ToolResult(output="暂无可用的最新榜单或资讯。")
+        stamp = datetime.fromtimestamp(snapshot["as_of"], tz=TimeUtils.zone()).strftime(
+            "%Y-%m-%d %H:%M"
         )
+        rows = [
+            f"{r['rank']}. {r['title']}" + (f" {r['url']}" if r.get("url") else "")
+            for r in snapshot["items"][:20]
+        ]
+        return ToolResult(output=f"更新时间：{stamp}\n" + "\n".join(rows))
 
     @tool(
         name="search_knowledge",
@@ -1015,7 +1062,7 @@ class KnowledgeToolkit(BaseToolkit):
         notice = "\n".join(notices)
         if not hits:
             return ToolResult(output=notice or "没有检索到相关资料。")
-        output = wrap_untrusted(self.format_hits(hits)[:6500], "knowledge")
+        output = self.format_hits(hits)[:6500]
         return ToolResult(output=f"{notice}\n{output}" if notice else output)
 
     @tool(

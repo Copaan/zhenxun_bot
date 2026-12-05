@@ -45,10 +45,20 @@ class Foreground(Enum):
             raise DshUnavailable("未知的会话执行端。")
         if not isinstance(data, dict) or type(data.get("running")) is not bool:
             raise DshUnavailable("无法确认会话状态，请刷新后重试。")
-        fields = ("queue", "pendingInput")
-        if any(not isinstance(data.get(key), list) for key in fields):
+        if type(data.get("active")) is not bool or not isinstance(
+            data.get("pendingInput"), list
+        ):
             raise DshUnavailable("执行端未提供完整的队列状态。")
-        if data["running"] or any(data[key] for key in fields):
+        if (
+            not data["active"]
+            and not data["running"]
+            and "queue" in data
+            and data["queue"] is None
+        ):
+            return cls.BUSY if data["pendingInput"] else cls.UNLOADED
+        if not isinstance(data.get("queue"), list):
+            raise DshUnavailable("桌面队列状态无法确认。")
+        if data["running"] or data["queue"] or data["pendingInput"]:
             return cls.BUSY
         return cls.IDLE
 
@@ -109,7 +119,7 @@ class DshControl:
         )
 
     @classmethod
-    async def inspect(cls, settings, item, mode, *, clients=None):
+    async def inspect(cls, settings, item, mode, *, clients=None, prepare=False):
         from zhenxun.services.ai.core.exceptions import RunInterrupted
 
         client = None
@@ -120,7 +130,7 @@ class DshControl:
             else:
                 if clients is not None:
                     clients[key] = None
-                client = await cls.client(settings, mode)
+                client = await cls.client(settings, mode, prepare=prepare)
                 if clients is not None:
                     clients[key] = client
             if (
@@ -164,16 +174,31 @@ class DshControl:
 
     @staticmethod
     def verify_home(item, client, *, required=False):
-        """核对映射所指宿主，接管已有 Agent 时须有原目录证据。"""
+        """核对映射所指宿主目录路径，容忍目录重建或迁移导致的 inode 变化。"""
+        from pathlib import Path
+
+        from zhenxun.services.log import logger
+
         key = "sdk_home" if item.get("transport") == "sdk" else "desktop_home"
         if required and not item.get(key):
             raise DshUnavailable("原 Agent 的宿主数据目录不可核验。")
-        if item.get(key) and item[key] != str(client.home):
-            raise DshUnavailable("数据目录已变化，未操作原会话。")
+        if item.get(key):
+            try:
+                expected = Path(item[key]).expanduser().resolve()
+                actual = Path(client.home).expanduser().resolve()
+                same = expected == actual
+            except OSError:
+                same = item[key] == str(client.home)
+            if not same:
+                raise DshUnavailable("数据目录已变化，未操作原会话。")
         if item.get("home_identity") and item[
             "home_identity"
         ] != DshControl.home_identity(client):
-            raise DshUnavailable("原会话数据目录身份不符，未操作。")
+            logger.warning(
+                f"DSH 数据目录 inode 已变化（路径仍匹配 {client.home}），"
+                "继续使用当前目录。",
+                "dsh",
+            )
 
     @staticmethod
     def home_identity(client):
@@ -182,10 +207,8 @@ class DshControl:
         return [stat.st_dev, stat.st_ino] if stat.st_ino else None
 
     @classmethod
-    async def recover(
-        cls, context, binding, client, reason, *, prepare_only=False, candidate=None
-    ):
-        """仅在本轮提交之前轮换托管会话，旧运行的收据原样归档。"""
+    async def recover(cls, context, binding, client, reason, *, candidate=None):
+        """在提交前核对损坏证据和候选，原映射与收据一并归档。"""
         from .dsh import DshSessions
 
         records = DshSessions.for_binding(binding)
@@ -194,19 +217,21 @@ class DshControl:
         async with (
             shared_agent.mapping_lock(binding["transport"]) if shared else nullcontext()
         ):
-            cls.verify_home(binding, client, required=shared)
+            cls.verify_home(binding, client, required=True)
             flight = binding.get("inflight") or {}
-            if not records.managed(binding) or (
-                shared and not dsh_claims.replaceable(binding)
+            damage = reason in {"missing", "unreadable", "partial_create"}
+            if not (
+                dsh_claims.replaceable(binding)
+                if damage
+                else binding.get("origin") == "managed"
+                and not binding.get("inherited")
+                and not shared
             ):
                 if dsh_claims.blocked(binding):
                     raise DshUnavailable("旧映射仍有未核验的运行，未自动更换。")
-                raise DshUnavailable(
-                    "手工继承或来源不明的会话不会自动更换，请在管理页选择。"
-                )
+                raise DshUnavailable("未确认会话来源或历史损坏，未自动更换。")
             if (
-                (shared and reason not in {"missing", "unreadable"})
-                or binding.get("quarantined") == "context_overflow_effect_unknown"
+                (shared and not dsh_claims.verified(records, binding))
                 or binding["owner"] != records.owner(context, binding["mode"])
                 or flight.get("run_id") == context.run.run_id
                 or info.get("submission") != "not_submitted"
@@ -228,12 +253,43 @@ class DshControl:
                     and activity is not Foreground.MISSING
                 )
                 or (
-                    shared
+                    damage
                     and binding["transport"] == "sdk"
                     and activity is not Foreground.UNLOADED
                 )
             ):
                 raise DshUnavailable("原会话仍可能可用或正在执行，未切换。")
+            args = {"sessionId": binding["remote_id"]}
+            if damage and binding["transport"] == "sdk":
+                state = await client.call(
+                    "control", {"method": "historyState", "args": args}
+                )
+                if (
+                    not isinstance(state, dict)
+                    or state.get("sessionId") != args["sessionId"]
+                    or state.get("history") != reason
+                ):
+                    raise DshUnavailable("SDK 原历史的状态已变化，未更换。")
+            if (
+                reason in {"unreadable", "partial_create"}
+                and binding["transport"] == "desktop"
+            ):
+                projection = await client.rpc("session/projections", args)
+                if reason == "partial_create":
+                    valid = (
+                        binding.get("created") is False
+                        and binding.get("creation") == "before_prompt"
+                        and activity in {Foreground.IDLE, Foreground.UNLOADED}
+                        and isinstance(projection, dict)
+                        and projection.get("kind") == "sequenced"
+                    )
+                else:
+                    valid = (
+                        isinstance(projection, dict)
+                        and projection.get("kind") == "migration-required"
+                    )
+                if not valid:
+                    raise DshUnavailable("未确认原会话的创建阶段或历史格式，未更换。")
             if shared:
                 try:
                     await shared_agent.check_receipts(
@@ -245,16 +301,24 @@ class DshControl:
                 raise DshUnavailable("本轮权限已变化，未切换。")
             context.run.cancellation_token.raise_if_cancelled()
             cls.check_local(binding, context)
-            if not prepare_only:
-                records.rotate_remote(binding, reason, candidate)
-                info["recovery_committed"] = reason
-            info["recovered"] = reason
+            if candidate is None:
+                candidate = records.candidate(binding)
+                context.state["_dsh_replacement"] = candidate["remote_id"]
+                info["recovered"] = reason
+                return candidate
+            if candidate["remote_id"] != context.state.pop("_dsh_replacement", None):
+                raise DshUnavailable("本轮候选会话不匹配，未更换。")
+            records.rotate_remote(binding, reason, candidate)
+            info["recovery_committed"] = reason
 
     @staticmethod
-    async def client(settings, mode="agent"):
+    async def client(settings, mode="agent", *, prepare=False):
+        """只读检查不唤醒宿主；显式会话操作可按需就绪对应的 SDK 工作进程。"""
         if settings.transport == "sdk":
             from .dsh_sdk import SdkClient
 
+            if prepare and (mode == "chat" or settings.allow_tools):
+                return await SdkClient.ensure(settings, mode)
             return await SdkClient.open(settings, mode)
         return await DesktopClient.open(
             settings.desktop_url, settings.home, settings.desktop_install
@@ -282,7 +346,13 @@ class DshControl:
 
     @classmethod
     async def list(
-        cls, settings, owner: str, *, mode: str = "agent", client=None
+        cls,
+        settings,
+        owner: str,
+        *,
+        mode: str = "agent",
+        client=None,
+        prepare: bool = False,
     ) -> list[dict]:
         """列出可供当前所有者接入的桌面会话，排除其他用户已认领会话。"""
         from .dsh import DshSessions
@@ -321,7 +391,7 @@ class DshControl:
             claims.setdefault(row["remote_id"], []).append(row)
         owns_client = client is None
         if owns_client:
-            client = await cls.client(settings)
+            client = await cls.client(settings, mode, prepare=prepare)
         try:
             listing = await client.rpc("session/list", {})
             if not isinstance(listing, dict) or not isinstance(
@@ -490,36 +560,63 @@ class DshControl:
 
         cls.check_local(before)
         action = "select" if remote_id else "new"
-        if before is not None or offered is None:
-            _, label, allowed = await cls.inspect(settings, before, mode)
-            if action not in allowed:
-                raise DshUnavailable(label)
-        selected = None
-        if remote_id:
-            matches = [
-                item
-                for item in (
-                    [offered]
-                    if offered is not None
-                    else await cls.list(settings, owner, mode=mode)
+        clients: dict = {}
+        client_key = mode if settings.transport == "sdk" else "desktop"
+
+        async def shared_client(prepare_client: bool = False):
+            existing = clients.get(client_key)
+            if existing is not None:
+                return existing
+            created = await cls.client(settings, mode, prepare=prepare_client)
+            clients[client_key] = created
+            return created
+
+        try:
+            if before is not None or offered is None:
+                if authorize:
+                    await authorize()
+                _, label, allowed = await cls.inspect(
+                    settings,
+                    before,
+                    mode,
+                    clients=clients,
+                    prepare=offered is None,
                 )
-                if item["remote_id"] == remote_id
-            ]
-            if len(matches) != 1:
-                raise DshUnavailable("会话不存在、由其他用户使用或不能独立接入。")
-            selected = matches[0]
-            if (
-                expected_remote_revision is not None
-                and str(selected.get("revision")) != expected_remote_revision
-            ):
-                raise DshUnavailable("所选会话在预览后已变化，请刷新后重新选择。")
-            if selected["running"] or selected.get("quarantined"):
-                raise DshUnavailable("目标会话正在执行，未接管或中断桌面任务。")
-            if mode == "agent" or selected.get("created"):
-                client = await cls.client(settings, mode)
-                try:
+                if action not in allowed:
+                    raise DshUnavailable(label)
+            selected = None
+            if remote_id:
+                matches = [
+                    item
+                    for item in (
+                        [offered]
+                        if offered is not None
+                        else await cls.list(
+                            settings,
+                            owner,
+                            mode=mode,
+                            client=clients.get(client_key) if mode == "agent" else None,
+                            prepare=offered is None and mode == "agent",
+                        )
+                    )
+                    if item["remote_id"] == remote_id
+                ]
+                if len(matches) != 1:
+                    raise DshUnavailable("会话不存在、由其他用户使用或不能独立接入。")
+                selected = matches[0]
+                if (
+                    expected_remote_revision is not None
+                    and str(selected.get("revision")) != expected_remote_revision
+                ):
+                    raise DshUnavailable("所选会话在预览后已变化，请刷新后重新选择。")
+                if selected["running"] or selected.get("quarantined"):
+                    raise DshUnavailable("目标会话正在执行，未接管或中断桌面任务。")
+                if mode == "agent" or selected.get("created"):
+                    client = await shared_client()
                     if target:
-                        cls.verify_home(target, client, required=True)
+                        cls.verify_home(
+                            target, client, required=target.get("created") is True
+                        )
                     if mode == "agent" and settings.transport == "sdk":
                         selected = await cls.sdk_detail(client, selected)
                     if mode == "agent":
@@ -532,20 +629,19 @@ class DshControl:
                     state = await client.rpc("session/state", {"sessionId": remote_id})
                     if Foreground.read(settings.transport, state) is Foreground.BUSY:
                         raise DshUnavailable("目标聊天仍有执行，不能切换。")
-                finally:
-                    await client.close()
-            if selected["preset"] in {"zhenxun-chat", "zhenxun-agent"}:
-                selected["native"] = False
-            else:
-                selected["native"] = True
-        if remote_id and before is not None:
-            _, label, allowed = await cls.inspect(settings, before, mode)
-            if action not in allowed:
-                raise DshUnavailable(label)
-        cls.check_local(before)
-        if selected and mode == "agent" and settings.transport == "sdk":
-            client = await cls.client(settings, mode)
-            try:
+                if selected["preset"] in {"zhenxun-chat", "zhenxun-agent"}:
+                    selected["native"] = False
+                else:
+                    selected["native"] = True
+            if remote_id and before is not None:
+                _, label, allowed = await cls.inspect(
+                    settings, before, mode, clients=clients
+                )
+                if action not in allowed:
+                    raise DshUnavailable(label)
+            cls.check_local(before)
+            if selected and mode == "agent" and settings.transport == "sdk":
+                client = await shared_client()
                 cls.verify_home(selected, client)
                 state = await client.call(
                     "control",
@@ -559,12 +655,9 @@ class DshControl:
                 )
                 if not isinstance(state, dict) or state.get("current") is not True:
                     raise DshUnavailable("目标会话已变化或不再空闲，请刷新。")
-            finally:
-                await client.close()
-            cls.check_local(before)
-        if selected and mode == "agent" and settings.transport == "desktop":
-            client = await cls.client(settings, mode)
-            try:
+                cls.check_local(before)
+            if selected and mode == "agent" and settings.transport == "desktop":
+                client = await shared_client()
                 cls.verify_home(selected, client)
                 args = {"sessionId": remote_id}
                 projection = await client.rpc("session/projections", args)
@@ -575,11 +668,13 @@ class DshControl:
                     or type(projection.get("asOfSeq")) is not int
                     or projection.get("asOfSeq") != selected["revision"]
                     or await Foreground.observe(client, "desktop", remote_id)
-                    is not Foreground.IDLE
+                    not in {Foreground.IDLE, Foreground.UNLOADED}
                 ):
                     raise DshUnavailable("目标桌面会话已变化或不再空闲，请刷新。")
-            finally:
-                await client.close()
+        finally:
+            for active_client in clients.values():
+                if active_client is not None:
+                    await active_client.close()
         if authorize:
             await authorize()
         await check_agent()
@@ -666,7 +761,9 @@ class DshControl:
                         else:
                             return
                     if not dsh_claims.replaceable(candidate):
-                        raise DshUnavailable("手工或来源不明的 Agent 不能自动替换。")
+                        raise DshUnavailable(
+                            "旧 Agent 来源或运行收据未核实，未自动替换。"
+                        )
                     if not await cls._lost_history(client, settings.transport, rid):
                         raise DshUnavailable("未确认旧 Agent 的历史丢失，未换新。")
                     lost = lost or claims
@@ -805,7 +902,7 @@ class DshControl:
             records.reset(item["local_id"], previous=item)
             session_manager.invalidate(item["local_id"])
             return
-        client = await cls.client(settings, item["mode"])
+        client = await cls.client(settings, item["mode"], prepare=True)
         try:
             cls.verify_home(item, client, required=item["mode"] == "agent")
             state = await client.rpc("session/state", {"sessionId": item["remote_id"]})

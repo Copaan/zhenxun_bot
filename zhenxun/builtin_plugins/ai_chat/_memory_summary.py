@@ -15,7 +15,6 @@ from zhenxun.models.ai_agent_run import AIAgentRun
 from zhenxun.models.ai_chat_message import AIChatMessage
 from zhenxun.models.ai_memory import AIMemory
 from zhenxun.models.ai_memory_cursor import AIMemoryCursor
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.session import session_manager
 from zhenxun.services.log import logger
 from zhenxun.utils.time_utils import TimeUtils
@@ -196,7 +195,7 @@ async def summarize(
                             scene=f"群 {scope[0]}" if scope[0] else "私聊",
                             start=selected[0].created_at.isoformat(),
                             end=selected[-1].created_at.isoformat(),
-                            chat=wrap_untrusted("\n".join(lines), "chat_log"),
+                            chat="\n".join(lines),
                         )
                         response = await chat(prompt, model=model, timeout=120)
                         output = response.text
@@ -209,7 +208,7 @@ async def summarize(
                             continue
                         summary, blocked = Safety.filter_output(summary)
                         if blocked:
-                            raise ValueError("摘要包含不能保存的内容")
+                            continue
                         items.append({**item, "summary": summary})
                     vectors = await cls._embed([x["summary"] for x in items])
                     async with in_transaction() as connection:

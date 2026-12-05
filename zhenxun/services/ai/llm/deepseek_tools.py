@@ -310,14 +310,11 @@ async def synthesize(
         raise InvalidRequestException("DeepSeek TTS 音色仅支持 stella 或 tide")
     audio_format = "wav"
     if config:
-        if config.speed != 1:
-            raise InvalidRequestException("DeepSeek TTS 不支持调节语速")
-        if "response_format" in config.model_fields_set:
+        if "response_format" in config.model_fields_set and config.response_format in {
+            "wav",
+            "pcm",
+        }:
             audio_format = config.response_format
-        if set(config.params) - {"filter_markdown"}:
-            raise InvalidRequestException("DeepSeek TTS 仅支持额外参数 filter_markdown")
-    if audio_format not in {"wav", "pcm"}:
-        raise InvalidRequestException("DeepSeek TTS 仅支持 WAV 或 PCM 输出")
     markdown = config.params.get("filter_markdown", True) if config else True
     if type(markdown) is not bool:
         raise InvalidRequestException("filter_markdown 必须是布尔值")

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import secrets
 import time
 from typing import Any, Literal
 
@@ -48,23 +47,14 @@ class SourcePayload(BaseModel):
     location: str = Field(min_length=1, max_length=2048)
     scope: str = Field(default="", max_length=2048)
     sitemap: str = Field(default="", max_length=2048)
-    usage: Literal["preview", "metadata", "archive"] = "preview"
-    render: bool = False
-    assets: list[str] = Field(default_factory=list, max_length=6)
+    usage: Literal["metadata", "archive"] = "archive"
     interval: int = Field(default=0, ge=0, le=30 * 86400)
-    daily_chars: int = Field(default=120000, ge=1000, le=2000000)
-
-
-class SourceApproval(BaseModel):
-    token: str = Field(min_length=20, max_length=100)
+    daily_chars: int = Field(default=500000, ge=1000, le=5000000)
 
 
 class SourceAction(BaseModel):
     action: Literal["sync", "pause", "resume", "revoke"]
     revision: int
-
-
-_previews: dict[str, tuple[float, int, dict]] = {}
 
 
 def _base_item(kb: Any, docs: int = 0) -> dict[str, Any]:
@@ -269,6 +259,7 @@ async def upload_doc(
     kb_id: int,
     file: UploadFile = File(...),
     extract_images: bool = Form(default=False),
+    replace: bool = Form(default=False),
 ) -> Result:
     from zhenxun.builtin_plugins.ai_chat._knowledge import (
         MAX_FILE_SIZE,
@@ -279,11 +270,11 @@ async def upload_doc(
     data = await file.read(MAX_FILE_SIZE + 1)
     try:
         doc = await KnowledgeManage.add_document(
-            kb, file.filename or "", data, extract_images
+            kb, file.filename or "", data, extract_images, replace=replace
         )
     except ValueError as e:
         raise HTTPException(422, detail=str(e)) from e
-    return Result.ok(_doc_item(doc), info="已接收，重复原件不会再次入库。")
+    return Result.ok(_doc_item(doc), info="已接收并在后台处理。")
 
 
 @router.delete(
@@ -452,23 +443,12 @@ async def preview_source(kb_id: int, payload: SourcePayload) -> Result:
     await _get_base(kb_id)
     try:
         cfg = await asyncio.to_thread(sources.source_config, **payload.model_dump())
-        if cfg["kind"] == "trend" and payload.usage == "archive":
-            raise ValueError("榜单只允许短期元数据。")
         view = await sources.preview(cfg)
     except (ValueError, OSError) as ex:
         detail = str(ex) if isinstance(ex, ValueError) else "来源或资料根目录不可访问。"
         raise HTTPException(422, detail=detail) from ex
     except Exception as ex:
         raise HTTPException(422, detail=f"来源预览失败：{type(ex).__name__}") from ex
-    if payload.usage != "preview":
-        token = secrets.token_urlsafe(32)
-        while _previews:
-            oldest = next(iter(_previews))
-            if len(_previews) < 64 and _previews[oldest][0] > time.monotonic():
-                break
-            _previews.pop(oldest)
-        _previews[token] = (time.monotonic() + 300, kb_id, cfg)
-        view["token"] = token
     return Result.ok(view)
 
 
@@ -477,20 +457,22 @@ async def preview_source(kb_id: int, payload: SourcePayload) -> Result:
     dependencies=[authentication()],
     response_model=Result,
 )
-async def approve_source(kb_id: int, payload: SourceApproval) -> Result:
+async def create_source_endpoint(kb_id: int, payload: SourcePayload) -> Result:
     from tortoise.exceptions import IntegrityError
 
     from zhenxun.builtin_plugins.ai_chat import _kb_sources as sources
 
-    item = _previews.pop(payload.token, None)
-    if not item or item[0] < time.monotonic() or item[1] != kb_id:
-        raise HTTPException(409, detail="预览已失效，请重新预览。")
+    await _get_base(kb_id)
     try:
-        src = await sources.create_source(kb_id, item[2])
-    except (IntegrityError, ValueError) as ex:
-        raise HTTPException(409, detail="来源重复或知识库已变化。") from ex
+        cfg = await asyncio.to_thread(sources.source_config, **payload.model_dump())
+        src = await sources.create_source(kb_id, cfg)
+    except IntegrityError as ex:
+        raise HTTPException(409, detail="该来源已订阅，请勿重复添加。") from ex
+    except (ValueError, OSError) as ex:
+        detail = str(ex) if isinstance(ex, ValueError) else "来源或资料根目录不可访问。"
+        raise HTTPException(422, detail=detail) from ex
     sources.launch(src)
-    return Result.ok(info="已启用订阅。")
+    return Result.ok(info="已启用订阅并开始同步。")
 
 
 @router.post(

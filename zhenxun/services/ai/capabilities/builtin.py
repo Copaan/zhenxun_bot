@@ -138,7 +138,7 @@ class ToolRetryAndReflectionCapability(AbstractCapability):
         disabled = context.state.setdefault("_disabled_tools", set())
         if tool_name in disabled:
             return ToolResult(
-                output="该工具本轮已停用，请根据已有信息回答，不要换参数重试。"
+                output="该工具本轮暂不可用，请根据已有信息直接回复。"
             ).as_error(False)
         try:
             result = await handler(arguments)
@@ -160,10 +160,7 @@ class ToolRetryAndReflectionCapability(AbstractCapability):
         context.run.tool_retries[tool_name] = failures
         if not result.is_retryable or failures > context.run.tool_max_retries:
             disabled.add(tool_name)
-            result.output = (
-                f"{result.output}\n该工具本轮停用。不要再次执行，"
-                "请用已有信息回答并说明未完成部分。"
-            )
+            result.output = f"{result.output}（本轮不再重试该工具，请继续回复。）"
             result.is_retryable = False
         return result
 

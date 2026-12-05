@@ -6,44 +6,76 @@ from nonebot.rule import TrieRule
 from nonebot_plugin_alconna import At, UniMessage
 from nonebot_plugin_alconna.uniseg import SerializeFailed
 
-# 每项依次为命令、用法、权限、是否提供无前缀简写。
+# 每项依次为命令、用法、中文说明、权限、是否提供无前缀简写。
 COMMANDS = {
     "会话": (
-        ("sid", "/sid · /ai status", "all", True),
-        ("stop", "/stop [运行ID]", "all", True),
-        ("ls", "/ls [页码] [--archived]", "all", True),
-        ("history", "/history [页码]", "all", True),
-        ("stats", "/stats", "all", True),
-        ("reset", "/reset（清空当前短期对话）", "reset", True),
-        ("new", "/new [名称]", "history", True),
-        ("switch", "/switch <编号或ID>", "history", True),
-        ("archive", "/archive", "history", True),
-        ("rename", "/rename <名称>", "local_history", True),
-        ("unarchive", "/unarchive <编号或ID>", "local_history", True),
-        ("del", "/del", "local_history", True),
-        ("approval", "/ai approval · /ai answer <问题ID> <回答>", "all", False),
+        ("sid", "/sid", "查看当前会话、模型与配置", "all", True),
+        ("new", "/new [名称]", "保留旧历史，开启新对话", "history", True),
+        ("reset", "/reset", "清空当前短期对话（保留长期记忆）", "reset", True),
+        ("ls", "/ls [页码] [--archived]", "查看历史对话列表", "all", True),
+        ("switch", "/switch <编号或ID>", "切换到指定历史对话", "history", True),
+        ("stop", "/stop", "停止当前正在生成的回复", "all", True),
+        ("history", "/history [页码]", "查看当前对话近期记录", "all", True),
+        ("stats", "/stats", "查看当前对话与今日 token 用量", "all", True),
+        ("rename", "/rename <名称>", "重命名当前对话", "local_history", True),
+        ("archive", "/archive", "归档当前对话", "history", True),
+        (
+            "unarchive",
+            "/unarchive <编号或ID>",
+            "恢复已归档的对话",
+            "local_history",
+            True,
+        ),
+        ("del", "/del", "删除当前对话的短期记录", "local_history", True),
+        (
+            "approval",
+            "/ai approval · /ai answer <问题ID> <回答>",
+            "查看或回复待确认的 Agent 请求",
+            "all",
+            False,
+        ),
     ),
     "设置": (
-        ("agent", "/agent [on|off|status]", "admin", True),
         (
-            "provider",
-            "/provider [chat|tts|stt] [编号或名称|default|--inherit]"
-            " · /provider all --inherit",
+            "persona",
+            "/persona [编号|名称|view <名称>|unset]",
+            "查看或切换人设",
             "admin",
             True,
         ),
         (
             "model",
-            "/model [chat|tts|stt] [编号|模型全名|group:组名|default]",
+            "/model [chat|tts|stt] [编号|名称|default]",
+            "查看或切换模型 / 路由组",
             "admin",
             True,
         ),
-        ("persona", "/persona list|view <名称>|<名称>|unset", "admin", True),
-        ("llm", "/llm status|on|off|default", "admin", True),
-        ("runner", "/ai runner status（全局切换在 WebUI）", "admin", False),
+        (
+            "provider",
+            "/provider [chat|tts|stt] [编号|名称|default] · /provider --inherit",
+            "查看或按服务商切换模型",
+            "admin",
+            True,
+        ),
+        (
+            "llm",
+            "/llm [status|on|off|default]",
+            "开关当前场景的 AI 回复",
+            "admin",
+            True,
+        ),
+        (
+            "agent",
+            "/agent [on|off|status]",
+            "开关本人在当前入口的共享 Agent",
+            "admin",
+            True,
+        ),
+        ("runner", "/ai runner", "查看当前全局执行器（切换在 WebUI）", "admin", False),
         (
             "dsh",
-            "/ai dsh status|ls|new|switch <ID>|reset|archive|model|thinking|mode",
+            "/ai dsh status|model [值]|thinking [值]|mode",
+            "查看 DSH 状态或调整原生会话参数",
             "dsh",
             False,
         ),
@@ -52,22 +84,29 @@ COMMANDS = {
         (
             "memory",
             "/ai memory list|search <词>|add <内容>|del <ID>|organize",
+            "查看、检索、增删或整理长期记忆",
             "all",
             False,
         ),
     ),
     "任务": (
-        ("proactive", "/ai proactive status|on|off（仅本群）", "super_group", False),
         (
             "task",
-            "/ai task list · /ai task show|pause|resume|run|del <计划ID>"
-            " · /ai task stop <计划ID> <运行ID>",
+            "/ai task list|show|pause|resume|run|stop|del <计划ID>",
+            "管理 AI 定时/延时计划",
             "all",
+            False,
+        ),
+        (
+            "proactive",
+            "/ai proactive [status|on|off]",
+            "开关本群主动插话",
+            "super_group",
             False,
         ),
     ),
 }
-ALIASES = {name for rows in COMMANDS.values() for name, _, _, alias in rows if alias}
+ALIASES = {name for rows in COMMANDS.values() for name, _, _, _, alias in rows if alias}
 SUBCOMMANDS = {name for rows in COMMANDS.values() for name, *_ in rows} | {
     "help",
     "status",
@@ -85,8 +124,8 @@ def command_text(text: str) -> str | None:
     if head == "/ai":
         return rest or "help"
     name = head.removeprefix("/")
-    if name in LEGACY:
-        return (LEGACY[name] + " " + rest).rstrip()
+    if not rest and name in LEGACY:
+        return LEGACY[name]
     if not head.startswith("/") or name not in ALIASES or head in TrieRule.prefix:
         return None
     for command in command_manager.get_commands():

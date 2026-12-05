@@ -10,7 +10,7 @@ import re
 import jieba
 import numpy as np
 
-BM25_WEIGHT = 0.1
+BM25_WEIGHT = 0.25
 """BM25 归一化分数在融合分中的权重"""
 SEPARATORS = ["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""]
 """切分文本时依次尝试的分隔符"""
@@ -99,12 +99,18 @@ class Hit:
 class _Index:
     """单个知识库的内存索引"""
 
-    def __init__(self, kb_id: int, rows: list[tuple]):
+    def __init__(
+        self,
+        kb_id: int,
+        rows: list[tuple],
+        doc_titles: dict[int, str] | None = None,
+    ):
         self.kb_id = kb_id
         self.ids = [r[0] for r in rows]
         self.doc_ids = [r[1] for r in rows]
         self.contents = [r[2] for r in rows]
         self.images = [r[6] for r in rows]
+        self.doc_titles = dict(doc_titles or {})
         vectors = [_read_vector(r[4]) for r in rows]
         self.dim = next((len(v) for v in vectors if v is not None), 0)
         self.vectors = np.zeros((len(rows), self.dim), dtype=np.float32)
@@ -155,17 +161,17 @@ class _Index:
         self.idf = idf
         self.unseen_idf = float(np.log(1 + max(n - 0.5, 0) / 1.5))
 
-    def scores(
+    def raw_scores(
         self, query: np.ndarray | None, words: list[str]
     ) -> tuple[np.ndarray, np.ndarray]:
-        """计算每行的余弦相似度与归一化 BM25 分
+        """计算每行的余弦相似度与未归一化 BM25 原始分
 
         参数:
             query: 归一化查询向量，为空时余弦相似度全为 0
             words: 查询分词
 
         返回:
-            tuple[np.ndarray, np.ndarray]: 余弦相似度, 0~1 的 BM25 分
+            tuple[np.ndarray, np.ndarray]: 余弦相似度, 原始 BM25 分
 
         异常:
             ValueError: 查询向量维度与索引不一致
@@ -186,9 +192,49 @@ class _Index:
         for tid in {self.vocab[w] for w in words if w in self.vocab}:
             part = slice(self.indptr[tid], self.indptr[tid + 1])
             np.add.at(bm25, self.doc[part], self.weights[part])
-        if n and bm25.max() > 0:
+        return cosine, bm25
+
+    def scores(
+        self, query: np.ndarray | None, words: list[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """计算每行的余弦相似度与归一化 BM25 分"""
+        cosine, bm25 = self.raw_scores(query, words)
+        if len(self.ids) and bm25.max() > 0:
             bm25 = bm25 / bm25.max()
         return cosine, bm25
+
+    def search_candidates(
+        self,
+        query: np.ndarray | None,
+        words: list[str],
+        k: int,
+        automatic: bool = False,
+    ) -> list[tuple[int, float, float]]:
+        """检索并返回候选行的原始余弦分与原始 BM25 分，供跨库统一归一化融合
+
+        参数:
+            query: 归一化查询向量，为空时只用全文检索
+            words: 查询分词
+            k: 返回候选条数
+            automatic: 是否启用自动召回过滤阈值
+
+        返回:
+            list[tuple[int, float, float]]: (行号, 余弦分, 原始 BM25 分)
+        """
+        n = len(self.ids)
+        if not n:
+            return []
+        cosine, raw_bm25 = self.raw_scores(query, words)
+        norm_bm25 = raw_bm25 / raw_bm25.max() if raw_bm25.max() > 0 else raw_bm25
+        score = cosine + BM25_WEIGHT * norm_bm25
+        if automatic:
+            score = np.where((self.coverage(words) >= 0.5) | (cosine >= 0.65), score, 0)
+        k = min(k, n)
+        top = np.argpartition(-score, k - 1)[:k]
+        top = top[np.argsort(-score[top])]
+        return [
+            (int(i), float(cosine[i]), float(raw_bm25[i])) for i in top if score[i] > 0
+        ]
 
     def coverage(self, words: list[str]) -> np.ndarray:
         """每行命中的查询词按 idf 加权占全部查询词的比例，没出现在索引中的词

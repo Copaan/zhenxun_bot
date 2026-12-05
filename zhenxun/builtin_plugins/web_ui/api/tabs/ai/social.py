@@ -34,8 +34,14 @@ class StickerMerge(BaseModel):
 
 
 class StickerUpload(StickerUpdate):
-    data: str = Field(min_length=1, max_length=2_900_000)
-    """图片 base64，可带 data URL 前缀"""
+    data: str = Field(min_length=1, max_length=22_000_000)
+    """图片 base64，可带 data URL 前缀（对应 15MB 图片上限）"""
+
+
+class StickerAnalyze(BaseModel):
+    ids: list[int] | None = Field(default=None, max_length=1000)
+    overwrite: bool = False
+    """是否覆盖已有完整说明的表情"""
 
 
 async def _sticker_item(sticker: Any) -> dict[str, Any]:
@@ -114,6 +120,7 @@ async def list_stickers(
             "total": await AISticker.all().count(),
             "blocked": await AIStickerBlock.all().count(),
             "limit": int(Config.get_config(MODULE, "STICKER_LIMIT") or 0),
+            "analyzing": Stickers.analyze_status(),
         }
     )
 
@@ -172,6 +179,65 @@ async def import_qq_stickers() -> Result:
         {"added": added, "total": total},
         info=f"读取到 {total} 个 QQ 收藏表情，新增 {added} 个。",
     )
+
+
+@router.get(
+    "/chat/stickers/analyze",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def sticker_analyze_status() -> Result:
+    from zhenxun.builtin_plugins.ai_chat._stickers import Stickers
+
+    return Result.ok(Stickers.analyze_status())
+
+
+@router.post(
+    "/chat/stickers/analyze",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def start_sticker_analyze(payload: StickerAnalyze) -> Result:
+    from zhenxun.builtin_plugins.ai_chat._stickers import Stickers
+
+    try:
+        state = await Stickers.start_analyze(payload.ids, overwrite=payload.overwrite)
+    except ValueError as e:
+        raise HTTPException(422, detail=str(e)) from e
+    return Result.ok(
+        state,
+        info=f"已开始 AI 分析，共 {state['total']} 个表情。",
+    )
+
+
+@router.post(
+    "/chat/stickers/analyze/stop",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def stop_sticker_analyze() -> Result:
+    from zhenxun.builtin_plugins.ai_chat._stickers import Stickers
+
+    return Result.ok(Stickers.stop_analyze(), info="已停止分析任务。")
+
+
+@router.post(
+    "/chat/stickers/{sticker_id}/analyze",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def analyze_one_sticker(sticker_id: int) -> Result:
+    from zhenxun.builtin_plugins.ai_chat._stickers import Stickers
+
+    try:
+        sticker = await Stickers.auto_describe(sticker_id, force=True)
+    except ValueError as e:
+        raise HTTPException(422, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(422, detail=f"AI 分析失败：{e}") from e
+    if sticker is None:
+        raise HTTPException(404, detail="表情不存在")
+    return Result.ok(await _sticker_item(sticker), info="AI 分析完成。")
 
 
 @router.get(

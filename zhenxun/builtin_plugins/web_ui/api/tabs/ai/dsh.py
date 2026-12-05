@@ -1,22 +1,20 @@
 """桌面能力查询及只接受当前运行凭据的执行授权。"""
 
 import asyncio
-import ipaddress
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from nonebot import get_driver
 from pydantic import BaseModel, Field
 
 from zhenxun.services.ai.run.dsh import DshRuntime, DshSessions, DshSettings
+from zhenxun.services.ai.run.dsh_connection import DshConnection, callback_router
 from zhenxun.services.ai.run.dsh_install import SdkInstallError, sdk_installer
-from zhenxun.services.log import logger
 
 from ....base_model import Result
 from ....utils import authentication
 
 router = APIRouter()
-sdk_installer.bind_lifecycle(get_driver())
+router.include_router(callback_router)
 
 
 class DshInstallAction(BaseModel):
@@ -150,7 +148,7 @@ async def desktop_sessions(
     settings = dsh_settings()
     list_error = None
     try:
-        items = await DshControl.list(settings, owner)
+        items = await DshControl.list(settings, owner, prepare=settings.allow_tools)
     except (DshUnavailable, RunInterrupted):
         items = []
         list_error = "已有会话列表暂不可读；新建会话将单独核验。"
@@ -229,19 +227,6 @@ async def choose_desktop_session(payload: DshSessionChoice, request: Request) ->
     )
 
 
-class DshAuthorization(BaseModel):
-    sessionId: str = Field(max_length=128)
-    runId: str = Field(max_length=64)
-    revision: str = Field(min_length=64, max_length=64)
-    mode: str = Field(max_length=8)
-    tools: list[str] = Field(max_length=8)
-    tool: str | None = Field(default=None, max_length=80)
-    model: dict | None = None
-    scope: str | None = Field(default=None, max_length=16)
-    requestId: str | None = Field(default=None, max_length=128)
-    retry: int | None = Field(default=None, ge=1, le=4)
-
-
 @router.get("/dsh/status", dependencies=[authentication()], response_model=Result)
 async def desktop_status() -> Result:
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
@@ -252,37 +237,12 @@ async def desktop_status() -> Result:
     )
 
 
-class DesktopConfigure(BaseModel):
-    model_config = {"extra": "forbid"}
-    expected_settings: DshSettings
-
-
-@router.post(
-    "/dsh/desktop/configure", dependencies=[authentication()], response_model=Result
-)
-async def configure_desktop(payload: DesktopConfigure) -> Result:
-    """为所选桌面配置当前真寻接入项，并读取真实加载状态，不启动或重启桌面。"""
-    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
-
-    settings = dsh_settings()
-    if settings.transport != "desktop" or payload.expected_settings != settings:
-        raise HTTPException(
-            409, detail={"message": "桌面连接配置已变化，请刷新后重试。"}
-        )
-    status = await DshRuntime.desktop_connection(settings, "configure")
-    profile = status.get("desktop_profile") or {}
-    if profile.get("state") != "current":
-        raise HTTPException(
-            409, detail={"message": profile.get("reason") or status["reason"]}
-        )
-    return await _with_sessions(settings, status)
-
-
 async def _with_sessions(settings: DshSettings, status: dict) -> Result:
     from zhenxun.services.ai.run import shared_agent
     from zhenxun.services.ai.run.dsh_control import DshControl
 
     clients = {}
+    status["last_check"] = DshConnection.last_check(settings)
     try:
         status["sessions"] = list(
             DshSessions.for_settings(settings)._read()["owners"].values()
@@ -391,86 +351,3 @@ async def sdk_host_action(
         else "已请求停止，宿主退出结果待核验，请刷新状态。"
     )
     return Result.ok(result, info=info)
-
-
-@router.post("/dsh/authorize")
-async def authorize_desktop(payload: DshAuthorization, request: Request) -> dict:
-    """桌面工具使用单轮短期凭据；不接受前端 JWT 代替执行归属。"""
-    try:
-        if (
-            request.client is None
-            or not ipaddress.ip_address(request.client.host).is_loopback
-        ):
-            raise ValueError
-        header = request.headers.get("Authorization", "")
-        if not header.startswith("Bearer ") or len(header) > 100:
-            raise ValueError
-        return await DshRuntime.authorize(header[7:], payload.model_dump())
-    except (Exception, asyncio.CancelledError) as exc:
-        raise HTTPException(403, detail={"code": "dsh_execution_denied"}) from exc
-
-
-def local_dsh_token(request: Request) -> str:
-    """读取本机守卫请求的运行凭据。"""
-    header = request.headers.get("Authorization", "")
-    if (
-        not request.client
-        or request.client.host not in {"127.0.0.1", "::1"}
-        or not header.startswith("Bearer ")
-        or not header.isascii()
-        or len(header) > 100
-    ):
-        raise HTTPException(403, detail="dsh_tool_denied")
-    return header[7:]
-
-
-class DshManifest(BaseModel):
-    sessionId: str = Field(min_length=1, max_length=128)
-    runId: str = Field(min_length=1, max_length=64)
-    requestId: str = Field(min_length=1, max_length=64)
-    definitions: dict[str, dict]
-    nativeSearch: bool = Field(strict=True)
-
-
-@router.post("/dsh/manifest")
-async def dsh_manifest(payload: DshManifest, request: Request) -> dict:
-    """只接受本机守卫对本轮工具注册结果的确认。"""
-    from zhenxun.services.ai.run.dsh_tools import owned_bridge
-
-    token = local_dsh_token(request)
-    try:
-        _, bridge = owned_bridge(token, payload)
-        instructions = bridge.confirm(payload.definitions, payload.nativeSearch)
-        return {
-            "instructions": instructions,
-            "userData": bridge.confirmed_data(instructions),
-        }
-    except PermissionError as exc:
-        raise HTTPException(403, detail="dsh_manifest_denied") from exc
-
-
-class DshToolCall(BaseModel):
-    sessionId: str = Field(min_length=1, max_length=128)
-    runId: str = Field(min_length=1, max_length=64)
-    requestId: str = Field(min_length=1, max_length=64)
-    callId: str = Field(min_length=1, max_length=180)
-    name: str = Field(min_length=1, max_length=128)
-    arguments: dict
-    replyProtocol: int = Field(default=0, ge=0, le=1)
-
-
-@router.post("/dsh/tool")
-async def dsh_tool(payload: DshToolCall, request: Request) -> dict:
-    """仅接受本机执行器持本轮凭据发起的工具调用。"""
-    from zhenxun.services.ai.run.dsh_tools import invoke_bridge
-
-    token = local_dsh_token(request)
-    try:
-        return await invoke_bridge(token, payload)
-    except asyncio.CancelledError as exc:
-        raise HTTPException(409, detail="dsh_tool_cancelled") from exc
-    except PermissionError as exc:
-        raise HTTPException(403, detail="dsh_tool_denied") from exc
-    except Exception as exc:
-        logger.warning(f"DSH 工具调用未完成: {type(exc).__name__}", "WebUi")
-        raise HTTPException(409, detail="dsh_tool_failed") from exc

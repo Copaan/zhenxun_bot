@@ -202,6 +202,16 @@ CONFIGS = [
     ),
     _config(
         "回复",
+        "VOICE_MAX_CHARS",
+        500,
+        int,
+        "语音朗读字数上限",
+        "单条语音回复或按需朗读的最大字数，超过时自动改发文字；0 为不限制",
+        unit="字",
+        min=0,
+    ),
+    _config(
+        "回复",
         "VOICE_SOURCE",
         "auto",
         str,
@@ -293,7 +303,7 @@ CONFIGS = [
     _config(
         "主动插话",
         "PROACTIVE_MAX_UNANSWERED",
-        3,
+        0,
         int,
         "没人理就停",
         "同一个群连续插话这么多次都没人 @ 或回复 Bot 时暂停插话，有人叫 Bot 后恢复；"
@@ -729,7 +739,9 @@ CONFIGS = [
         model_dump(DshSettings()),
         dict,
         "DeepSeek Harness 设置",
-        "transport：desktop 或 sdk，不自动互相回退。"
+        "transport：desktop 或 sdk。"
+        "fallback_to_local：DSH 不可用时普通聊天自动降级到本地模型（默认开启）；"
+        "fallback_notice：降级回复时是否在末尾附简短提示（默认开启）。"
         "desktop_install：桌面安装目录或 EXE；desktop_url：桌面回环 HTTP 地址；"
         "home：桌面数据目录。留空按运行中的桌面自动发现。"
         "在 WebUI 的 DSH 设置中配置并连接，可备份、补齐并核验桌面接入项；"
@@ -738,7 +750,7 @@ CONFIGS = [
         "allow_tools：允许当前超管和管理控制台从已开启的入口使用 DSH 原生 Agent，"
         "不授予其他用户权限，也不限制 DSH 自身的宿主工具。"
         "桌面无需 API Key；sdk_bin 指向已安装 SDK，sdk_home 为独立宿主目录，"
-        "sdk_provider 引用已配置的官方 DeepSeek 提供商，"
+        "sdk_provider 引用已配置的模型提供商（支持官方 DeepSeek 及自定义兼容地址），"
         "sdk_model、sdk_thinking 为新会话默认选择。"
         "SDK 原生 Agent 在 Bot 退出后继续运行；只停止转发，不补发旧消息。"
         "两种后端分别继承会话，不迁移或共用桌面运行目录。"

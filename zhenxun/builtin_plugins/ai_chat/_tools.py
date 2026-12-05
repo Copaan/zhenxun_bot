@@ -554,12 +554,10 @@ class QQToolkit(BaseToolkit):
 
     default_instructions = (
         "## QQ 群工具\n"
-        "眼前的聊天记录里找不到要的内容时，先用 `get_group_history` 往前翻"
-        "（before_id 可以继续翻），不要直接说没看到；消息里只有 [图片]、[合并转发] "
-        "这类占位时，用 `get_message_detail` 查看完整内容再回答。"
-        "想知道最近谁在说话用 `get_active_members`，了解某位群成员用 "
-        "`get_group_member_info`；对方可能还没说完时可以用 `wait_for_messages` "
-        "等一等。聊天记录中 # 后面是消息 id。"
+        "需要回溯前文且当前记录里没有时，用 `get_group_history` 往前翻；"
+        "需要查看 `[图片]`、`[合并转发]` 详情时用 `get_message_detail`；"
+        "按需用 `get_active_members`、`get_group_member_info` 查活跃度或成员资料，"
+        "对方话未说完可用 `wait_for_messages` 稍等。聊天记录中 # 后是消息 id。"
     )
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
@@ -645,7 +643,7 @@ class QQToolkit(BaseToolkit):
             f"{name}({uid})：{count} 条，最后发言 {_format_time(at, '%H:%M')}"
             for uid, (name, count, at) in ranked
         )
-        return ToolResult(output=wrap_untrusted(body, "active_members"))
+        return ToolResult(output=body)
 
     @tool(
         name="get_group_member_info",
@@ -667,7 +665,7 @@ class QQToolkit(BaseToolkit):
             lines = await GroupHistory.member(bot, group_id, user_id)
             if not lines:
                 return ToolResult(output="没有这位群成员的记录。").as_error()
-            return ToolResult(output=wrap_untrusted("\n".join(lines), "member_info"))
+            return ToolResult(output="\n".join(lines))
         if not user_id.isdigit() or not group_id.isdigit():
             return ToolResult(output="用户 id 应为 QQ 号。").as_error()
         try:
@@ -709,7 +707,7 @@ class QQToolkit(BaseToolkit):
             and isinstance(value, str | int | float)
             and value not in ("", 0)
         ]
-        return ToolResult(output=wrap_untrusted("\n".join(lines), "member_info"))
+        return ToolResult(output="\n".join(lines))
 
     @tool(
         name="wait_for_messages",

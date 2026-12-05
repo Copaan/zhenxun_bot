@@ -155,13 +155,22 @@ async def resolve_console_session(
     context.state["_personal_scene"] = personal
     mode = "agent" if personal else "chat"
     records = DshSessions.for_settings(dsh_settings())
-    item = records._read()["owners"].get(records.owner(context, mode))
+    store = records._read()
+    item = store["owners"].get(records.owner(context, mode))
+    from zhenxun.services.ai.run import shared_agent
+
+    unmapped_agent = bool(
+        mode == "agent"
+        and item is None
+        and any(row.get("owner") == shared_agent.OWNER for row in store["archives"])
+    )
     return Result.ok(
         {
             "session_id": item["local_id"] if item else None,
             **data,
             "mode": mode,
             "revision": item["revision"] if item else None,
+            "unmapped_agent": unmapped_agent,
         }
     )
 
@@ -327,6 +336,8 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
 
     context.state["_dsh_ask"] = ask_dsh
     runner = agent_runner()
+    snapshot = None
+    binding = None
     try:
         if payload.executor and payload.executor != runner:
             raise ValueError("执行器已变化")
@@ -359,10 +370,18 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         if payload.session_id and payload.session_id != context.session_id:
             raise ValueError("会话已变化")
     except (Exception, RunInterrupted) as exc:
+        stale = isinstance(exc, ValueError) and str(exc) in {
+            "执行器已变化",
+            "共享对话已变化",
+            "DSH 会话已变化",
+            "会话已变化",
+            "管理登录或控制台入口已变化，请刷新后重新发送。",
+        }
         await queue.put(
             {
                 "type": "done",
                 "error": admission_issue(exc),
+                "stale_session": stale,
                 "outcome": "interrupted"
                 if isinstance(exc, RunInterrupted)
                 else "failed",
@@ -390,11 +409,21 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         usage_id=f"webui:{subject}" if runner == "dsh" else None,
     )
     AIChatManager.configuration(context, None, persona, runner)
+
+    def current_revision() -> int | None:
+        active_binding = context.state.get("_dsh_binding") or binding
+        if active_binding:
+            return active_binding.get("revision")
+        if snapshot:
+            return snapshot.get("revision")
+        return None
+
     await queue.put(
         {
             "type": "accepted",
             "run_id": turn.run_id,
             "session_id": context.session_id,
+            "revision": current_revision(),
             "executor": runner,
             "phase": "queued",
         }
@@ -555,6 +584,8 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             {
                 "type": "settled",
                 "run_id": turn.run_id,
+                "session_id": context.session_id,
+                "revision": current_revision(),
                 "outcome": context.run.outcome,
                 "phase": "finished",
                 "details": session_manager.details(context),

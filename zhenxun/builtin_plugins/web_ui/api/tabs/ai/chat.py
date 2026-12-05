@@ -33,6 +33,7 @@ async def chat_switch_state() -> Result:
             "enabled": state["switches"].get(MODULE, False),
             "revision": state["revision"],
             "executor": Config.get_config(MODULE, "AGENT_RUNNER", "local"),
+            "verify_dsh_before_save": True,
         }
     )
 

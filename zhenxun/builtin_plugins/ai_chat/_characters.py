@@ -17,7 +17,6 @@ import httpx
 from PIL import Image
 
 from zhenxun.configs.config import Config
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -373,7 +372,7 @@ class CharacterRecognizer:
             str: 说明文字
         """
         if not recognition.candidates:
-            return "没有识别到角色。除非非常确定，不要断言图中是某个具体角色。"
+            return "未识别出明确的角色。"
         items = []
         for c in recognition.candidates:
             basis = "、".join(
@@ -411,7 +410,9 @@ class CharacterRecognizer:
             found = None
             for item in (response.json().get("data") or [])[:5]:
                 if not _named(item, key[0]) or (
-                    not key[1] and not (item.get("summary") or "").strip()
+                    not key[1]
+                    and not (item.get("summary") or "").strip()
+                    and not item.get("infobox")
                 ):
                     continue
                 r = await client.get(f"/v0/characters/{item['id']}/subjects")
@@ -486,9 +487,10 @@ class CharacterToolkit(BaseToolkit):
     """AI 聊天的角色识别与资料工具，开启角色识别时提供"""
 
     default_instructions = (
-        "## 角色识别\n别人问图里的动漫、游戏角色是谁时，先用 `recognize_character` "
-        "识别，不要凭画风猜；结果只是候选，按把握程度说“可能是”。问到角色的作品、"
-        "设定、声优、生日等资料时用 `character_info` 查，不要凭印象回答。"
+        "## 角色识别\n"
+        "对方询问图片中的动漫/游戏角色是谁时，用 `recognize_character` 识别"
+        "并按把握程度说明；需要核对二次元角色资料时可用 `character_info`"
+        "（Bangumi），未收录时可配合联网搜索。"
     )
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
@@ -571,7 +573,6 @@ class CharacterToolkit(BaseToolkit):
             return ToolResult(output=f"Bangumi 查询失败：{e}")
         if not text:
             return ToolResult(
-                output="Bangumi 没有收录该角色。如果有联网搜索工具可以改用搜索，"
-                "否则如实说不知道，不要编造。"
+                output="Bangumi 未收录该角色，可改用联网搜索查询，查不到再如实说明。"
             )
-        return ToolResult(output=wrap_untrusted(text, "bangumi"))
+        return ToolResult(output=text)

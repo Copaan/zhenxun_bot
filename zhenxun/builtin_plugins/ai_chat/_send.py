@@ -1,6 +1,6 @@
 import asyncio
 from collections import deque
-import os
+from pathlib import Path
 import time
 from typing import Any, ClassVar, Literal
 
@@ -230,13 +230,17 @@ class ReplyCompletion:
         record = delivery_record(context, self.target)
         if record["uncertain"] or record["failed"]:
             return "本轮有未完整确认的发送，不能声明答复已完成。"
-        stream = context.state.get("_attachment_export_stream")
+        export_path = context.state.get("_attachment_export_path")
         try:
-            pending_export = (
-                stream is not None and os.fstat(stream.fileno()).st_size > 0
+            target = Path(export_path) if export_path else None
+            pending_export = bool(
+                target
+                and target.exists()
+                and not target.is_symlink()
+                and target.stat().st_size > 0
             )
-        except (OSError, ValueError):
-            return "无法复核附件导出状态，不能提前结束答复。"
+        except OSError:
+            pending_export = False
         if pending_export or context.state.get("_qq_attachment"):
             return "附件尚未交付，请在最终回复中提交附件声明，不要提前结束答复。"
         if any(
@@ -311,7 +315,7 @@ async def deliver_tool_message(
 
 
 async def can_speak(context) -> bool:
-    """仅向具有可用语音路由的定向 QQ 会话提供朗读。"""
+    """判断当前 QQ 会话是否具备可用的语音合成能力。"""
     from zhenxun.services.ai.core.exceptions import ConfigurationException
     from zhenxun.services.ai.llm.deepseek_tools import api_key
     from zhenxun.services.ai.llm.manager import resolve_routes
@@ -323,7 +327,6 @@ async def can_speak(context) -> bool:
         context
         and context.run.source == "qq"
         and not context.run.parent_run_id
-        and Config.get_config(MODULE, "SEND_TOOLS", True)
         and Config.get_config(MODULE, "SPEAK_ENABLED", True)
         and PlatformUtils.get_platform_scope(context.get_bot())
         in {"qq_api", "qq_client"}
@@ -338,11 +341,13 @@ async def can_speak(context) -> bool:
     bot = context.get_bot()
     if PlatformUtils.get_platform_scope(bot) == "qq_client":
         if "_can_send_record" not in context.state:
+            supported = True
             try:
                 answer = await asyncio.wait_for(bot.call_api("can_send_record"), 1.5)
-                supported = isinstance(answer, dict) and answer.get("yes") is True
+                if isinstance(answer, dict) and answer.get("yes") is False:
+                    supported = False
             except Exception:
-                supported = False
+                supported = True
             context.state["_can_send_record"] = supported
         return context.state["_can_send_record"]
     return True
@@ -355,33 +360,33 @@ class QQSendToolkit(BaseToolkit):
 
     default_instructions = (
         "## QQ 发送工具\n"
-        "需要先说一句（比如“我查一下”）或想连发几条时用 `send_message`，"
-        "第一条可以引用消息（reply_to）或 @ 一位本群成员（at）；"
-        "`poke` 戳一戳某人。发送只会到当前会话，次数有限，不要刷屏。"
-        "send_message 必须选择 purpose：progress 是中途发言，final 是完整最终答复。"
-        "最终答复可一次分多条发送；final 确认成功后不要再发消息或总结。"
-        "其他发送工具已经交付全部答案时调用 finish_reply，不要回复已回复或已发送。"
-        "子代理只能中途发送，由父任务收尾；未确认成功时不要声称完成。"
-        "戳一戳、收藏表情等操作本身不算回复，做完仍要正常回一句。"
+        "需要中途发言或分段连发时用 `send_message`（`purpose=progress` 为中途消息，"
+        "`purpose=final` 为最终答复，第一条支持 `reply_to` 或 `at`）；`poke` 可戳对方。"
+        "用 `purpose=final` 发完直接结束，不要复述；戳一戳或收藏表情后仍需正常回复。"
     )
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
-        if not Config.get_config(MODULE, "SEND_TOOLS", True):
+        send_enabled = bool(Config.get_config(MODULE, "SEND_TOOLS", True))
+        speak_enabled = await can_speak(context)
+        if not send_enabled and not speak_enabled:
             return ResolvedToolPayload()
         payload = await super().resolve(context)
-        # 朗读是可选工具，不能影响其余发送工具原有的说明。
+        if not send_enabled:
+            payload.tools = [t for t in payload.tools if t.name == "speak"]
+        elif not speak_enabled:
+            payload.tools = [t for t in payload.tools if t.name != "speak"]
         required = {t.name for t in payload.tools if t.name != "speak"}
         instructions = self.get_instructions()
-        payload.instruction_builders = [
-            lambda names: [instructions] if instructions and required <= names else []
-        ]
-        if not await can_speak(context):
-            payload.tools = [t for t in payload.tools if t.name != "speak"]
-        else:
+        payload.instruction_builders = []
+        if send_enabled and instructions and required:
+            payload.instruction_builders.append(
+                lambda names: [instructions] if required <= names else []
+            )
+        if speak_enabled:
             payload.instruction_builders.append(
                 lambda names: [
-                    "用户想听朗读或语音答复时用 speak(text)；指定原文则照读。"
-                    "仅讨论语音或要求文字时不用。"
+                    "用户想听朗读或语音回复时调用 `speak(text)` 发送语音；"
+                    "语音发完后不必再用文字重复相同内容。"
                 ]
                 if "speak" in names
                 else []
@@ -390,26 +395,24 @@ class QQSendToolkit(BaseToolkit):
 
     @tool(
         name="speak",
-        description="用户要求语音时，将最多 200 字的正文朗读为当前会话的最终答复。",
-        rules=ToolOptions(metadata={"reply_action": "finish"}),
+        description="向当前会话发送一段语音消息（用于用户要求朗读或语音回复）。",
+        rules=ToolOptions(metadata={"reply_action": "media"}),
     )
     async def speak(self, context: RunContext, text: str) -> ToolResult:
-        from ._reply import VOICE_MAX_CHARS, voice_segment
+        from ._reply import voice_max_chars, voice_segment
 
         control = reply_completion(context)
         scene = Scene.of(context)
         if not scene or not await can_speak(context) or control.closed:
-            return ToolResult(output="当前会话不能按需朗读。").as_error(False)
-        if reason := control.check(context):
-            return ToolResult(output=reason).as_error(False)
+            return ToolResult(output="当前会话暂不支持发送语音。").as_error(False)
         text = text.strip()
-        if not text or len(text) > VOICE_MAX_CHARS:
-            return ToolResult(
-                output=f"请提供 1 到 {VOICE_MAX_CHARS} 字的朗读正文。"
-            ).as_error()
+        limit = voice_max_chars()
+        if not text or (limit and len(text) > limit):
+            tip = f"最多 {limit} 字" if limit else "不能为空"
+            return ToolResult(output=f"请提供合适的朗读文本（{tip}）。").as_error()
         safe, blocked = Safety.filter_output(text)
         if blocked or not safe.strip():
-            return ToolResult(output="正文未通过输出检查。").as_error(False)
+            return ToolResult(output="这段内容不太适合转成语音发送。").as_error(False)
         if reason := SendQuota.take(scene.key):
             return ToolResult(output=reason).as_error(False)
         sending = False
@@ -420,7 +423,7 @@ class QQSendToolkit(BaseToolkit):
                 safe, False, "always", scene.bot, context=context, explicit=True
             )
             if voice is None:
-                return ToolResult(output="未能生成语音，不要声称已经发送。").as_error(
+                return ToolResult(output="语音合成失败，请改用文字回复。").as_error(
                     False
                 )
             sending = True
@@ -429,10 +432,10 @@ class QQSendToolkit(BaseToolkit):
             )
             sending = bool(result.attempted and not result.reused)
             if result.status != "sent":
-                return ToolResult(output="语音未确认送达。").as_error(
+                return ToolResult(output="语音发送未成功，请改用文字回复。").as_error(
                     False, uncertain=result.uncertain
                 )
-            return control.finish(context)
+            return ToolResult(output="语音已发送，无需用文字重复相同内容。")
         finally:
             if not sending:
                 SendQuota.refund(scene.key, 1)
@@ -547,8 +550,7 @@ class QQSendToolkit(BaseToolkit):
                 SendQuota.refund(scene.key, max(0, len(texts) - result.attempted))
             if result.status != "sent":
                 notice = (
-                    f"共 {len(texts)} 条，已确认 {len(result.parts)} 条。"
-                    "其余未确认，勿重发。"
+                    f"共 {len(texts)} 条，已发送 {len(result.parts)} 条，其余发送失败。"
                 )
                 return ToolResult(output=notice).as_error(
                     False, uncertain=result.uncertain
@@ -576,7 +578,7 @@ class QQSendToolkit(BaseToolkit):
 
     @tool(
         name="finish_reply",
-        description="全部答案已通过工具发送成功时结束本轮答复，不发送消息；没有收据、发送未知或子任务未结束时不能使用。",
+        description="已通过 send_message 等工具完整回复后调用，结束本轮不再补充文字。",
         rules=ToolOptions(metadata={"reply_action": "finish"}),
     )
     async def finish_reply(self, context: RunContext) -> ToolResult:

@@ -343,7 +343,6 @@ async def _read_file(seg: File) -> TextPart | None:
         TextPart | None: 文件内容，未开启、类型不支持或读取失败时为空
     """
     from zhenxun.services.ai.config import get_llm_config
-    from zhenxun.services.ai.core.templates import wrap_untrusted
     from zhenxun.services.ai.utils.doc_parse import (
         DOC_TYPES,
         PLAIN_TYPES,
@@ -373,7 +372,7 @@ async def _read_file(seg: File) -> TextPart | None:
         return None
     if len(text) > limit:
         text = f"{text[:limit]}\n……（后面还有 {len(text) - limit} 字未读取）"
-    return TextPart(text=f"[文件: {name}]\n" + wrap_untrusted(text, "file"))
+    return TextPart(text=f"[文件内容: {name}]\n{text}\n[文件结束]")
 
 
 @MessageBuilder.register_segment_handler(File, scope="global")

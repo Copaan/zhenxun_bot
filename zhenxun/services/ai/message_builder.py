@@ -369,7 +369,7 @@ async def _handle_image(
         raw, mime, animated = result
         part = ImagePart(raw=raw, mime_type=mime)
         if animated:
-            return [TextPart(text="[动图，按时间顺序抽取 9 帧拼成 3×3]"), part]
+            return [TextPart(text="[动图，按时间顺序抽取的关键帧拼图]"), part]
         return part
     return ImagePart(raw=data, mime_type=kwargs["mime_type"])
 
@@ -398,6 +398,7 @@ async def _download_segment(
         if e.too_large:
             limit = MEDIA_MAX_BYTES // 1024 // 1024
             return TextPart(text=f"[{label}: 超过 {limit}MB，未读取]")
+        return TextPart(text=f"[{label}: 下载失败，未能读取]")
     return None
 
 

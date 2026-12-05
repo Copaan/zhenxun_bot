@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 19
+SDK_CONNECTION_REVISION = 20
 
 
 class RpcRejected(ValueError):
@@ -140,9 +141,10 @@ class Worker:
         self.credential_hash = None
         self.defaults = None
         self.api_base = None
+        self._http: httpx.AsyncClient | None = None
 
     def outdated(self, params, permission):
-        """权限、运行文件或凭据变化后，工具组合需要重新启动
+        """权限、运行文件、接口地址或凭据变化后，工具组合需要重新启动
 
         参数:
             params: 本次启动参数
@@ -151,9 +153,11 @@ class Worker:
         返回:
             bool: 是否需要重新启动
         """
+        target_api_base = params.get("api_base") or SDK_API_BASE
         return (
             (self.mode == "agent" and self.permission != permission)
             or self.runtime_identity not in {None, str(Path(params["bin"]).resolve())}
+            or self.api_base not in {None, target_api_base}
             or self.credential_hash
             not in {None, hashlib.sha256(params["api_key"].encode()).hexdigest()}
         )
@@ -206,6 +210,13 @@ class Worker:
             return False
         return (await self.control("workerIdle")).get("idle") is True
 
+    def _ensure_http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                timeout=10, trust_env=False, follow_redirects=False
+            )
+        return self._http
+
     async def control(self, method, args=None):
         if self.process is None or self.process.returncode is not None:
             raise ValueError("SDK 进程已退出；不会重放原输入。")
@@ -216,18 +227,85 @@ class Worker:
                     raise ValueError("SDK 控制进程已变化。")
             except psutil.Error as error:
                 raise ValueError("SDK 控制进程已退出。") from error
-        async with httpx.AsyncClient(
-            timeout=10, trust_env=False, follow_redirects=False
-        ) as client:
-            response = await client.post(
-                f"http://127.0.0.1:{self.control_port}/control",
-                headers={"Authorization": "Bearer " + self.control_token},
-                json={"method": method, "args": args or {}},
-            )
-            if response.status_code != 200:
-                self.last_error = {"control": response.json()}
-                raise ValueError("SDK 控制操作未完成，请检查会话状态。")
-            return response.json()["result"]
+        readonly = method in {
+            "state",
+            "list",
+            "describe",
+            "historyState",
+            "workerIdle",
+            "capabilities",
+            "inspect",
+        }
+        client = self._ensure_http()
+        response = None
+        for attempt in range(2 if readonly else 1):
+            try:
+                response = await client.post(
+                    f"http://127.0.0.1:{self.control_port}/control",
+                    headers={"Authorization": "Bearer " + self.control_token},
+                    json={"method": method, "args": args or {}},
+                )
+                break
+            except httpx.TransportError:
+                if attempt == 0 and readonly:
+                    await asyncio.sleep(0.15)
+                    continue
+                raise
+        assert response is not None
+        if response.status_code != 200:
+            detail = {}
+            with contextlib.suppress(ValueError):
+                detail = response.json()
+            self.last_error = {"control": detail}
+            raw = str(detail.get("error") or "")
+            mapped = {
+                "Callback unavailable": (
+                    "SDK 守卫无法连回真寻本机回调端口，请检查本机回环连接。"
+                ),
+                "Invalid callback challenge": "SDK 守卫回调校验参数无效。",
+                "Invalid callback receipt": "SDK 守卫未收到有效本机回执。",
+                "Session not idle": (
+                    "SDK 会话正在执行或未空闲，请等待本轮结束后再试。"
+                ),
+                "Session is running": "SDK 会话正在执行中，无法修改设置。",
+                "Session not found": "SDK 会话不存在，请刷新列表。",
+                "Session changed": "SDK 会话在读取期间已变化，请刷新重试。",
+                "Another session is being restored": (
+                    "SDK 正在恢复其他会话，请稍后重试。"
+                ),
+                "Missing model selection": "SDK 缺少有效的模型选择。",
+            }.get(raw)
+            raise ValueError(mapped or "SDK 控制操作未完成，请检查会话状态。")
+        return response.json()["result"]
+
+    def _stale_control_alive(self, root: Path, previous: dict) -> bool:
+        """核验残留 control.json 中的进程是否仍属于当前 SDK 目录，防止 PID 复用死锁。"""
+        pid = previous.get("pid")
+        if type(pid) is not int or pid <= 0:
+            return True
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running():
+                return False
+            home = self.home.resolve()
+            patch = (root / "profile.patch.yml").resolve()
+            for candidate in (proc, proc.parent()):
+                if candidate is None:
+                    continue
+                with contextlib.suppress(psutil.Error, OSError):
+                    if Path(candidate.cwd()).resolve() == home:
+                        return True
+                with contextlib.suppress(psutil.Error, OSError):
+                    for arg in candidate.cmdline():
+                        if arg and (
+                            "dsh_sdk_guard.mjs" in arg or Path(arg).resolve() == patch
+                        ):
+                            return True
+            return False
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.AccessDenied:
+            return True
 
     async def launch(self, params):
         """启动独立工具组合，握手和控制契约通过后才允许提交输入。"""
@@ -239,17 +317,33 @@ class Worker:
                 await self.initialize(params)
             return
         if self.process is not None:
-            raise ValueError("SDK 已退出，请先核对未决记录再显式重启宿主。")
+            if self.control_identity and not self.control_exited():
+                raise ValueError("原 SDK 控制进程仍在运行，未启动替代进程。")
+            await self.close()
+            for row in self.runs.values():
+                row["attached"] = False
+                row.pop("bridge_pending", None)
+            self.save_receipts()
+            self.process = None
+            self.transport_closed = False
+            self.control_port = None
+            self.control_identity = None
+            self.loaded.clear()
+            self.pending.clear()
+            self.questions.clear()
+            self.reservations.clear()
         self.home.mkdir(parents=True, exist_ok=True)
         root = self.home / "zhenxun-control"
         root.mkdir(exist_ok=True)
         endpoint_file = root / "control.json"
         if endpoint_file.exists():
-            previous = json.loads(endpoint_file.read_text("utf8"))
-            pid = previous.get("pid")
-            if type(pid) is not int or pid <= 0 or psutil.pid_exists(pid):
+            try:
+                previous = json.loads(endpoint_file.read_text("utf8"))
+            except (OSError, ValueError):
+                previous = None
+            if isinstance(previous, dict) and self._stale_control_alive(root, previous):
                 raise ValueError("原 SDK 控制进程仍在或身份待核验，未启动替代进程。")
-            endpoint_file.unlink()
+            endpoint_file.unlink(missing_ok=True)
         if self.mode == "chat" and any(
             r.get("bridge_pending") for r in self.runs.values()
         ):
@@ -273,11 +367,12 @@ class Worker:
         patch_path.write_text(
             yaml.safe_dump(patch, allow_unicode=True), encoding="utf8"
         )
+        api_base = params.get("api_base") or SDK_API_BASE
         env = {
             **os.environ,
             "DSH_HOME": str(self.home),
             "DEEPSEEK_API_KEY": params["api_key"],
-            "DEEPSEEK_BASE_URL": SDK_API_BASE,
+            "DEEPSEEK_BASE_URL": api_base,
             "ZHENXUN_SDK_CONTROL_TOKEN": self.control_token,
             "DSH_PERMISSION_MODE": "danger-full-access"
             if self.permission == "full"
@@ -296,7 +391,7 @@ class Worker:
             limit=LIMIT,
         )
         self.runtime_identity = str(executable)
-        self.api_base = SDK_API_BASE
+        self.api_base = api_base
         self.credential_hash = hashlib.sha256(params["api_key"].encode()).hexdigest()
         self.tasks = {
             asyncio.create_task(self.read()),
@@ -411,14 +506,22 @@ class Worker:
                 )
                 await self.rpc("session/resume", args)
             finally:
+                restore_error = None
                 try:
                     await self.initialize(
                         {"model": defaults[0], "thinking": defaults[1]}
                     )
-                    await self.control("restoreEnd", args)
-                except BaseException:
+                except BaseException as exc:
+                    restore_error = exc
                     self.transport_closed = True
-                    raise
+                try:
+                    await self.control("restoreEnd", args)
+                except BaseException as exc:
+                    self.transport_closed = True
+                    if restore_error is None:
+                        restore_error = exc
+                if restore_error is not None:
+                    raise restore_error
         return {"history": "ready"}
 
     async def drain_stderr(self):
@@ -447,6 +550,9 @@ class Worker:
                 {"jsonrpc": "2.0", "id": ident, "method": method, "params": params}
             )
             return await asyncio.wait_for(future, 30)
+        except RpcRejected as exc:
+            exc.rpc_method = method
+            raise
         finally:
             self.pending.pop(ident, None)
 
@@ -586,13 +692,7 @@ class Worker:
                     "prepare", {"sessionId": session_id, "model": params["model"]}
                 )
             if not params.get("inherited") and session_id not in self.loaded:
-                workspace = self.home / "workspace" / session_id
-                workspace.mkdir(parents=True, exist_ok=True)
-                await self.rpc(
-                    "session/working-directory/set",
-                    {"sessionId": session_id, "path": str(workspace)},
-                )
-                self.loaded.add(session_id)
+                await self.create_managed(session_id)
             if session_id in self.feeds:
                 raise ValueError("SDK 会话仍有转发订阅。")
             self.feeds[session_id] = SessionFeed(run_id)
@@ -631,6 +731,24 @@ class Worker:
                     },
                 )
             return dict(run)
+
+    async def create_managed(self, session_id):
+        """创建 SDK 托管会话并核验其独立工作区，不提交用户输入。"""
+        if not re.fullmatch(r"zx-[0-9a-f]{32}", session_id):
+            raise ValueError("无效的托管会话标识。")
+        workspace = self.home / "workspace" / session_id
+        workspace.mkdir(parents=True, exist_ok=True)
+        result = await self.rpc(
+            "session/working-directory/set",
+            {"sessionId": session_id, "path": str(workspace)},
+        )
+        if (
+            not isinstance(result, dict)
+            or not result.get("cwd")
+            or Path(result["cwd"]).resolve() != workspace.resolve()
+        ):
+            raise ValueError("SDK 未确认候选工作区，未提交输入。")
+        self.loaded.add(session_id)
 
     def save_receipts(self):
         atomic(
@@ -743,6 +861,10 @@ class Worker:
         for task in list(self.tasks):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.tasks.clear()
+        if self._http and not self._http.is_closed:
+            await self._http.aclose()
+        self._http = None
 
 
 class Host:
@@ -758,7 +880,7 @@ class Host:
         self.start_lock = asyncio.Lock()
 
     async def dispatch(self, method, params):
-        if method in {"start", "reserve", "prompt", "resume"} or (
+        if method in {"start", "reserve", "prompt", "resume", "create_managed"} or (
             method == "control" and params.get("method") == "prepare"
         ):
             worker = self.workers.get(params.get("mode"))
@@ -794,6 +916,7 @@ class Host:
             finally:
                 self.admissions -= 1
         if method == "control" and params.get("method") not in {
+            "checkConnection",
             "list",
             "describe",
             "historyState",
@@ -854,7 +977,15 @@ class Host:
         if method == "start":
             permission = params.get("permission") or "sandbox"
             worker = self.workers.get(mode)
-            if worker and worker.exited_cleanly():
+            if worker and (
+                worker.exited_cleanly()
+                or (
+                    worker.process is not None
+                    and worker.process.returncode is not None
+                    and (not worker.control_identity or worker.control_exited())
+                )
+            ):
+                await worker.close()
                 worker = None
             if worker and worker.outdated(params, permission):
                 async with worker.lock:
@@ -914,10 +1045,28 @@ class Host:
             and params["generation"] != worker.generation
         ):
             raise ValueError("SDK 工作进程已切换；旧请求未转交新进程。")
-        if worker.transport_closed and method in {"prompt", "resume", "reserve"}:
+        if worker.transport_closed and method in {
+            "prompt",
+            "resume",
+            "reserve",
+            "create_managed",
+        }:
             raise ValueError("SDK 通道状态不可核验，不再接纳新输入。")
         if method == "prompt":
             return await worker.prompt(params)
+        if method == "create_managed":
+            async with worker.lock:
+                ident = params["session_id"]
+                args = {"sessionId": ident}
+                if (
+                    ident in worker.loaded
+                    or (await worker.history_state(args))["history"] != "missing"
+                ):
+                    raise ValueError("SDK 候选标识已占用，未创建。")
+                await worker.create_managed(ident)
+                if sdk_foreground(await worker.control("state", args)) != "idle":
+                    raise ValueError("SDK 候选会话未就绪。")
+                return {"session_id": ident, "ready": True}
         if method == "reserve":
             key = (worker.generation, params["session_id"], params["run_id"])
             worker.reservations[key] = time.monotonic() + 45
@@ -1017,6 +1166,8 @@ class Host:
                 else "SDK 宿主请求未完成，结果待核验。"
             )
             response = {"error": message[:250], "boot": self.boot}
+            if isinstance(error, RpcRejected):
+                response["rpc_method"] = getattr(error, "rpc_method", None)
         try:
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode())
             await writer.drain()
@@ -1050,6 +1201,7 @@ class Host:
                 {
                     "port": server.sockets[0].getsockname()[1],
                     "pid": os.getpid(),
+                    "create_time": psutil.Process().create_time(),
                     "token": self.token,
                     "boot": self.boot,
                     "contract": 1,

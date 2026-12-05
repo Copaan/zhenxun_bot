@@ -95,6 +95,7 @@ class CustomEnvOperation(BaseModel):
 
 class ConfigurationFileUpdate(BaseModel):
     expected_revision: str = Field(min_length=64, max_length=64)
+    verify_dsh: bool = False
     content: str | None = None
     fields: dict[str, Any] | None = None
     custom_operations: list[CustomEnvOperation] | None = None
@@ -1113,6 +1114,50 @@ def _render_update(current: str, file: str, payload: ConfigurationFileUpdate) ->
     return content
 
 
+async def _verify_dsh_change(current, content, payload):
+    """配置并连接或切到 DSH 时核验将要写入的配置，而非运行中的旧配置。"""
+    if not payload.verify_dsh and payload.content is None:
+        keys = set((payload.fields or {}).get("ai_chat", {}))
+        keys.update(
+            p[1] for p in payload.unset_fields if len(p) == 2 and p[0] == "ai_chat"
+        )
+        if not {"DSH", "AGENT_RUNNER"}.intersection(str(key).upper() for key in keys):
+            return None
+
+    from zhenxun.services.ai.run.dsh import DshSettings, DshUnavailable
+    from zhenxun.services.ai.run.dsh_connection import DshConnection
+
+    def selection(text):
+        group = (_yaml_parser().load(text) or {}).get("ai_chat") or {}
+        fields = {str(k).upper(): v for k, v in group.items()}
+        return fields.get("AGENT_RUNNER") or "local", fields.get("DSH") or {}
+
+    previous, target = selection(current), selection(content)
+    if not payload.verify_dsh and (target == previous or target[0] != "dsh"):
+        return None
+    target_is_dsh = target[0] == "dsh"
+    try:
+        settings = DshSettings.model_validate(target[1])
+        return await DshConnection.verify(
+            settings,
+            configure_desktop=payload.verify_dsh and settings.transport == "desktop",
+            enforce_entries=target_is_dsh,
+            allow_pending_reload=not target_is_dsh,
+        )
+    except DshUnavailable as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "message": f"未更改配置。{exc.message}",
+                "stage": exc.details.get("stage"),
+                "method": exc.details.get("method"),
+                "category": exc.details.get("category"),
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail="DSH 连接配置无效，未更改配置。") from exc
+
+
 @router.put(
     "/files/{file}",
     dependencies=[authentication()],
@@ -1130,15 +1175,24 @@ async def update_configuration_file(
         raise HTTPException(
             status_code=409, detail="配置文件已被外部修改，请重新加载。"
         )
+    only_check = (
+        file == "simple"
+        and payload.verify_dsh
+        and payload.content is None
+        and not payload.fields
+        and not payload.unset_fields
+        and not payload.custom_operations
+    )
     if (
-        payload.content is None
+        not only_check
+        and payload.content is None
         and payload.fields is None
         and not payload.custom_operations
         and not payload.unset_fields
     ):
         raise HTTPException(status_code=422, detail="没有可保存的配置内容。")
     try:
-        content = _render_update(current, file, payload)
+        content = current if only_check else _render_update(current, file, payload)
     except Exception as error:
         raise _validation_error(file, error) from error
 
@@ -1147,6 +1201,22 @@ async def update_configuration_file(
         previous = dict(dotenv_values(stream=StringIO(current)))
         if any(values.get(key) != previous.get(key) for key in PROXY_KEYS):
             await proxy_runtime.prepare(ProxyPolicy.from_values(values))
+    connection = (
+        await _verify_dsh_change(current, content, payload)
+        if file == "simple"
+        else None
+    )
+    if _revision(_read(current_path)) != payload.expected_revision:
+        raise HTTPException(409, detail="核验期间配置已变化，未覆盖；请刷新后重试。")
+    if only_check:
+        return Result.ok(
+            apply_result_data(
+                apply_mode=APPLY_NO_CHANGE,
+                revision=payload.expected_revision,
+                dsh_check=connection,
+            ),
+            info="DSH 连接已核验，配置未更改。",
+        )
     original = target.read_bytes() if target.exists() else None
     operation: RuntimeOperation | None = None
     env_operation = None
@@ -1225,6 +1295,8 @@ async def update_configuration_file(
         access_targets=access_targets(access_urls),
         revision=_revision(content),
     )
+    if connection:
+        data["dsh_check"] = connection
     if apply_mode == APPLY_NO_CHANGE:
         info = "配置已保存，没有需要应用的运行时变化。"
     elif restart_required:

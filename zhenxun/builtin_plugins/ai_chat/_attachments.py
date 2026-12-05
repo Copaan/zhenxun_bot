@@ -19,7 +19,7 @@ MAX_BYTES = 8 * 1024 * 1024
 
 @contextmanager
 def export_slot(context, binding):
-    """仅为本轮 OneBot 定向 Agent 分配可写文件，始终从原文件描述符读取。"""
+    """为本轮 OneBot 定向 Agent 预留临时导出路径，关闭句柄避免阻塞覆盖写入。"""
     caller = context.run.caller
     if not (
         caller
@@ -41,18 +41,16 @@ def export_slot(context, binding):
         if cwd and not binding.get("cwd"):
             cwd.mkdir(parents=True, exist_ok=True)
         fd, path = tempfile.mkstemp(prefix=".zx-export-", dir=cwd)
+        os.close(fd)
     except OSError:
         logger.warning("本轮无法创建附件导出文件", "ai_chat")
         yield None
         return
+    context.state["_attachment_export_path"] = path
     try:
-        with os.fdopen(fd, "rb") as stream:
-            context.state["_attachment_export_stream"] = stream
-            try:
-                yield stream, path
-            finally:
-                context.state.pop("_attachment_export_stream", None)
+        yield None, path
     finally:
+        context.state.pop("_attachment_export_path", None)
         try:
             Path(path).unlink(missing_ok=True)
         except OSError:
@@ -60,52 +58,71 @@ def export_slot(context, binding):
 
 
 def export_instruction(path):
-    """生成该轮附件的显式导出约定。"""
+    """生成该轮附件的导出约定。"""
     return (
-        "仅当当前用户明确要求发文件或图片时，将一份成品的原始字节写入已有临时文件 "
-        f"{path}（原地写入，不要重命名替换，最多 8 MiB）。成功后最终回复最后一行仅写 "
-        '{"qq_attachment":"展示文件名.扩展名"}；由机器人实际投递。'
-        "不要输出临时路径、不要声称已经发送。无附件时照常回答。"
-        "有附件时不要调用 finish_reply 或发送 purpose=final 的消息提前结束；"
-        "先提交上述附件声明，由机器人核对实际交付。"
+        f"仅当用户明确要求发文件或图片时，将成品写入 {path}（最多 8 MiB），"
+        '并在回复最后一行单独写 {"qq_attachment":"文件名.扩展名"} 由机器人发送；'
+        "无附件时直接正常回复，不要提及临时路径。"
     )
 
 
+def _valid_attachment_name(name: object) -> bool:
+    """校验附件展示文件名，禁止路径穿越、控制字符和系统保留名。"""
+    if not isinstance(name, str):
+        return False
+    name = name.strip()
+    if not 1 <= len(name) <= 120 or name in {".", ".."} or name[-1] in ". ":
+        return False
+    if any(c in name for c in '/\\:*?"<>|\x00\r\n') or any(ord(c) < 32 for c in name):
+        return False
+    if PureWindowsPath(name).is_reserved():
+        return False
+    return not Safety.filter_output(name)[1]
+
+
 def collect_export(context, slot, text):
-    """校验交付声明并截取有限字节；文件名只用于展示，不用于读取宿主路径。"""
-    stream, path = slot
-    line = text.strip().rsplit("\n", 1)[-1]
+    """校验交付声明并读取预留路径的有限字节，保留模型伴随正文。"""
+    _, path = slot
+    target = Path(path)
+    stripped = text.strip()
+    body, _, line = (
+        stripped.rpartition("\n") if "\n" in stripped else ("", "", stripped)
+    )
     declared = line.startswith("{") and '"qq_attachment"' in line
-    size = os.fstat(stream.fileno()).st_size
+    try:
+        size = (
+            0 if not target.exists() or target.is_symlink() else target.stat().st_size
+        )
+    except OSError:
+        size = 0
     if not size and not declared:
         return text.replace(path, "[临时文件]")
     try:
         obj = json.loads(line) if declared else {}
-        name = obj["qq_attachment"]
-        if not (
-            set(obj) == {"qq_attachment"}
-            and isinstance(name, str)
-            and re.fullmatch(r"[\w\-][\w .()\-]{0,95}", name)
-            and name[-1] not in ". "
-            and not PureWindowsPath(name).is_reserved()
-            and not Safety.filter_output(name)[1]
-        ):
+        name = (
+            str(obj.get("qq_attachment") or "").strip() if isinstance(obj, dict) else ""
+        )
+        if not _valid_attachment_name(name):
             raise ValueError
-        if not 0 < size <= MAX_BYTES:
+        if target.is_symlink() or not 0 < size <= MAX_BYTES:
             raise ValueError
-        data = stream.read(MAX_BYTES + 1)
-        if len(data) != size:
+        with target.open("rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+        if not 0 < len(data) <= MAX_BYTES:
             raise ValueError
     except (KeyError, TypeError, ValueError, OSError):
         context.run.operations["attachment"] = {"status": "invalid"}
-        return "附件未发送：请导出一个不超过 8 MiB 的非空文件，并提供有效文件名。"
+        kept = (body if declared else stripped).replace(path, "[临时文件]").strip()
+        notice = "（附件未能发送：请确保文件非空、不超过 8 MiB 且文件名有效。）"
+        return f"{kept}\n\n{notice}" if kept else notice
     context.state["_qq_attachment"] = (name, data)
     if context.run.reply_control and context.run.reply_control.closed:
         context.run.reply_control.closed = False
         context.run.operations.setdefault("dsh", {})["reply_completion_reopened"] = (
             "pending_attachment"
         )
-    return f"[附件：{name}]"
+    kept = body.replace(path, "[临时文件]").strip()
+    return kept or f"[附件：{name}]"
 
 
 async def send_export(context, payload, result: DeliveryResult):

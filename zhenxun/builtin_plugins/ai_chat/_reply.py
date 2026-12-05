@@ -26,8 +26,9 @@ from ._data_source import MODULE
 from ._safety import Safety
 
 FORWARD_MAX_NODES = 20
-VOICE_MAX_CHARS = 200
-"""超过该长度的回复不转语音"""
+VOICE_MAX_CHARS = 500
+"""默认的语音回复字数上限"""
+_URL_RE = re.compile(r"https?://\S+")
 _SILENT = re.compile(r"[\[【]\s*silent\s*[\]】]", re.IGNORECASE)
 _THINK = re.compile(r"<(think|thinking)>.*?</\1>\s*", re.S | re.I)
 _OPEN_THINK = re.compile(r"<(?:think|thinking)>", re.I)
@@ -526,11 +527,6 @@ async def _deliver(
     """同一投递目标的分段回复依次发送，等待结束后释放队列。"""
     key = target or (getattr(bot, "self_id", ""), "current")
     claim = context.state.get("_interjection") if context else None
-    if claim:
-        from ._proactive import Proactive
-
-        await Proactive.review(context.get_bot(), claim, text)
-    draft = text
     lock, users = _delivery_queues.get(key, (asyncio.Lock(), 0))
     _delivery_queues[key] = (lock, users + 1)
     try:
@@ -589,7 +585,6 @@ async def _deliver(
                     chunks=chunks,
                     voice_chunks=voice_chunks,
                     claim=claim,
-                    draft=draft,
                 )
             finally:
                 if record is not None:
@@ -607,9 +602,20 @@ async def _deliver(
                         }
                         for index, part in enumerate(result.parts[start:], start)
                     )
+                    is_media_tool = (
+                        origin == "tool"
+                        and isinstance(request_key, tuple)
+                        and len(request_key) >= 2
+                        and request_key[1] == "media"
+                    )
                     record["uncertain"] |= result.uncertain
-                    record["failed"] |= result.status in {"failed", "partial"}
-                    if origin == "tool" and result.status in {"failed", "partial"}:
+                    if result.status == "partial" or (
+                        result.status == "failed" and not is_media_tool
+                    ):
+                        record["failed"] = True
+                    if origin == "tool" and (
+                        result.status == "partial" or result.uncertain
+                    ):
                         record["tool_delivery_failure"] = (
                             f"这次共 {len(chunks)} 条，"
                             f"平台已确认 {len(result.parts)} 条，其余未确认送达。"
@@ -636,7 +642,6 @@ async def _deliver_unlocked(
     chunks=None,
     voice_chunks=False,
     claim=None,
-    draft="",
 ) -> DeliveryResult:
     """按相同规则发送语音、长消息或文字，逐段保存平台确认结果。"""
     result = result if result is not None else DeliveryResult()
@@ -674,7 +679,8 @@ async def _deliver_unlocked(
         for index, (message, visible) in enumerate(chunks):
             if index and (delay := split_delay()):
                 await asyncio.sleep(delay)
-            if voice_chunks and len(text) <= VOICE_MAX_CHARS and "```" not in text:
+            limit = voice_max_chars()
+            if voice_chunks and (not limit or len(text) <= limit) and "```" not in text:
                 segment = await voice_segment(
                     visible, voice_input, voice_mode, bot, context=context
                 )
@@ -689,7 +695,7 @@ async def _deliver_unlocked(
             if claim:
                 from ._proactive import Proactive
 
-                if not Proactive.sendable(claim, draft):
+                if not Proactive.sendable(claim):
                     result.status = "partial" if result.parts else "skipped"
                     return result
             sending = True
@@ -940,6 +946,19 @@ def parse_silent(text: str) -> str | None:
     return "".join(pieces).strip() or None
 
 
+def voice_max_chars() -> int:
+    """读取语音合成字数上限，0 表示不限制。"""
+    raw = Config.get_config(MODULE, "VOICE_MAX_CHARS", VOICE_MAX_CHARS)
+    return max(0, int(VOICE_MAX_CHARS if raw is None else raw))
+
+
+def _clean_for_speech(text: str) -> str:
+    """清理不适合口播的 Markdown 与网址链接。"""
+    cleaned = clean_markdown(text)
+    cleaned = _URL_RE.sub("", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
 def voice_route(context=None):
     """按场景与全局配置选择语音来源。"""
     from zhenxun.services.ai.config import get_llm_config
@@ -979,19 +998,19 @@ async def voice_segment(
     mode = mode or str(Config.get_config(MODULE, "VOICE_REPLY") or "off")
     if mode != "always" and not (mode == "voice" and voice_input):
         return None
-    text = text.strip()
+    raw_text = text.strip()
+    if not explicit and "```" in raw_text:
+        return None
+    spoken = _clean_for_speech(raw_text)
+    limit = voice_max_chars()
     model, deepseek_tts = voice_route(context)
-    if (
-        len(text) > VOICE_MAX_CHARS
-        or (not explicit and "```" in text)
-        or not (model or deepseek_tts)
-    ):
+    if not spoken or (limit and len(spoken) > limit) or not (model or deepseek_tts):
         return None
     bot = bot or current_bot.get()
     qq_api = PlatformUtils.get_platform_scope(bot) == "qq_api"
     try:
         speech = await create_speech(
-            text,
+            spoken,
             model=None if deepseek_tts else model,
             source="deepseek" if deepseek_tts else "model",
             config=TTSConfig(

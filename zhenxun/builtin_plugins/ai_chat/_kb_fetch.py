@@ -1,25 +1,27 @@
-"""授权来源的公网读取、栏目发现及正文抽取。"""
+"""知识库资料来源抓取：网页 / 游戏 Wiki 正文与链接抽取、RSS/JSON 榜单解析与目录读取。"""
+
+from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 import ipaddress
-import os
+import json
 from pathlib import Path
 import posixpath
 import re
-import socket
-import stat
 import time
 from urllib.parse import parse_qsl, unquote, urldefrag, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 import aiohttp
-from aiohttp.abc import AbstractResolver
 
-AGENT = "ZhenxunKnowledge/1.0"
-MAX_BYTES = 4 * 1024 * 1024
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+MAX_BYTES = 6 * 1024 * 1024
 VOID = set(
     "area base br col embed hr img input link meta param source track wbr".split()
 )
@@ -27,9 +29,7 @@ SKIP = {
     "script",
     "style",
     "noscript",
-    "header",
     "footer",
-    "nav",
     "aside",
     "form",
     "template",
@@ -37,96 +37,122 @@ SKIP = {
     "iframe",
     "button",
 }
-BLOCK = {"p", "br", "li", "div", "tr", "section", "h1", "h2", "h3", "h4", "dt", "dd"}
+BLOCK = {"p", "br", "li", "div", "tr", "section", "dt", "dd"}
+HEADINGS = {"h1": "# ", "h2": "## ", "h3": "### ", "h4": "#### "}
+CONTENT_IDS = {"mw-content-text", "wiki-content", "article-content", "content"}
+CONTENT_CLASSES = {
+    "mw-parser-output",
+    "wiki-content",
+    "article-content",
+    "content-detail",
+    "doc-content",
+    "markdown-body",
+}
+SKIP_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".css",
+    ".js",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".mp4",
+    ".mp3",
+    ".zip",
+    ".rar",
+    ".7z",
+    ".exe",
+}
+WIKI_SKIP_PREFIXES = (
+    "special:",
+    "file:",
+    "image:",
+    "media:",
+    "user:",
+    "user_talk:",
+    "talk:",
+    "template:",
+    "template_talk:",
+    "module:",
+    "help:",
+    "特殊:",
+    "文件:",
+    "用户:",
+    "讨论:",
+    "模板:",
+)
 
 
 def safe_url(value: str) -> str:
-    """仅接受无凭据、无歧义路径的公网 HTTP 入口。"""
+    """校验 HTTP(S) 来源地址，屏蔽内嵌凭据与云元数据地址。"""
+    value = (value or "").strip()
     if not value or len(value) > 2048 or re.search(r"[\s\\\x00-\x1f]", value):
         raise ValueError("来源地址无效。")
     url = urldefrag(value)[0]
     p = urlsplit(url)
     if p.scheme not in {"https", "http"} or not p.hostname or p.username is not None:
-        raise ValueError("只接受公开 HTTP(S) 地址，不允许内嵌凭据。")
-    if p.port not in {None, 80, 443}:
-        raise ValueError("来源只支持标准 Web 端口。")
+        raise ValueError("只接受 HTTP(S) 地址，不允许内嵌凭据。")
     if any(
-        k.lower()
-        in {
-            "access_token",
-            "token",
-            "api_key",
-            "apikey",
-            "password",
-            "signature",
-            "authorization",
-        }
+        k.lower() in {"password", "secret", "authorization"}
         for k, _ in parse_qsl(p.query)
     ):
-        raise ValueError("来源 URL 不可包含凭据。")
-    path = unquote(p.path)
-    if "\\" in path or "%" in path or any(x in {".", ".."} for x in path.split("/")):
-        raise ValueError("栏目路径不明确。")
+        raise ValueError("来源 URL 不可包含敏感凭据。")
     try:
         ip = ipaddress.ip_address(p.hostname)
     except ValueError:
         pass
     else:
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError("不允许非公网地址。")
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError("不允许访问链路本地或保留地址。")
     return url
 
 
 def within(url: str, scope: str) -> bool:
+    """判断目标 URL 是否在授权的同站路径范围内。"""
     try:
         a, b = urlsplit(safe_url(url)), urlsplit(safe_url(scope))
     except ValueError:
         return False
+    if (a.scheme, a.netloc.lower()) != (b.scheme, b.netloc.lower()):
+        return False
     base = unquote(b.path).rstrip("/")
     path = unquote(a.path)
-    if not set(parse_qsl(b.query, keep_blank_values=True)).issubset(
-        parse_qsl(a.query, keep_blank_values=True)
-    ):
+    if base and not (path == base or path.startswith(base + "/")):
         return False
-    return (a.scheme, a.netloc.lower()) == (b.scheme, b.netloc.lower()) and (
-        path == base or path.startswith(base + "/")
+    return set(parse_qsl(b.query, keep_blank_values=True)).issubset(
+        parse_qsl(a.query, keep_blank_values=True)
     )
 
 
-class _Resolver(AbstractResolver):
-    async def resolve(self, host, port=0, family=socket.AF_INET):
-        rows = await asyncio.get_running_loop().getaddrinfo(
-            host, port, family=family, type=socket.SOCK_STREAM
-        )
-        result = []
-        for af, _, proto, _, addr in rows:
-            ip = ipaddress.ip_address(addr[0])
-            if not ip.is_global or ip.is_multicast:
-                raise ValueError("来源解析到非公网地址。")
-            result.append(
-                {
-                    "hostname": host,
-                    "host": str(ip),
-                    "port": port,
-                    "family": af,
-                    "proto": proto,
-                    "flags": socket.AI_NUMERICHOST,
-                }
-            )
-        if not result:
-            raise ValueError("来源域名未解析。")
-        return result
-
-    async def close(self):
-        pass
+def _skip_link(url: str) -> bool:
+    """过滤非正文页面（编辑页、历史对比、图片/静态资源、MediaWiki 特殊命名空间）。"""
+    p = urlsplit(url)
+    path_lower = unquote(p.path).lower()
+    if Path(path_lower).suffix in SKIP_EXTENSIONS:
+        return True
+    base = posixpath.basename(path_lower.rstrip("/"))
+    if any(base.startswith(prefix) for prefix in WIKI_SKIP_PREFIXES):
+        return True
+    params = dict(parse_qsl(p.query))
+    if params.get("action") in {"edit", "history", "raw", "info", "purge"}:
+        return True
+    if "oldid" in params or "diff" in params or "veaction" in params:
+        return True
+    title = params.get("title", "").lower()
+    return any(title.startswith(prefix) for prefix in WIKI_SKIP_PREFIXES)
 
 
 class Withdrawn(ValueError):
-    """来源明确撤稿或不再允许收录。"""
+    """来源已下线或返回 410。"""
 
 
 class Backoff(ValueError):
-    """服务端暂缓处理本来源。"""
+    """服务端限流，等待指定秒数后重试。"""
 
     def __init__(self, value):
         try:
@@ -137,150 +163,69 @@ class Backoff(ValueError):
                     60, int(parsedate_to_datetime(value).timestamp() - time.time())
                 )
             except (ValueError, TypeError, OverflowError):
-                self.seconds = 900
-        self.seconds = min(self.seconds, 365 * 86400)
+                self.seconds = 600
+        self.seconds = min(self.seconds, 86400)
         super().__init__(f"来源限流，至少等待 {self.seconds} 秒。")
 
 
-class Robots:
-    """使用匹配的代理分组及最长路径规则，等长时允许项优先。"""
-
-    def __init__(self, text):
-        groups = []
-        agents = []
-        rules = []
-        for line in text.splitlines():
-            field, sep, value = line.partition("#")[0].partition(":")
-            field, value = field.strip().lower(), value.strip()
-            if not sep:
-                continue
-            if field == "user-agent":
-                if rules:
-                    groups.append((agents, rules))
-                    agents, rules = [], []
-                agents.append(value.lower())
-            elif agents and field in {
-                "allow",
-                "disallow",
-                "crawl-delay",
-                "request-rate",
-            }:
-                rules.append((field, value))
-        groups.append((agents, rules))
-        relevant = [
-            rules
-            for agents, rules in groups
-            if any(a and a != "*" and a in AGENT.lower() for a in agents)
-        ]
-        if not relevant:
-            relevant = [rules for agents, rules in groups if "*" in agents]
-        self.patterns = []
-        self.delay = 0.0
-        for group in relevant:
-            for field, pattern in group:
-                if not pattern:
-                    continue
-                if field in {"crawl-delay", "request-rate"}:
-                    try:
-                        seconds = (
-                            float(pattern)
-                            if field == "crawl-delay"
-                            else float(pattern.split("/")[1])
-                            / float(pattern.split("/")[0])
-                        )
-                        self.delay = max(self.delay, seconds)
-                    except (ValueError, IndexError, ZeroDivisionError):
-                        raise ValueError("无法核实网站读取频率。") from None
-                    continue
-                self.patterns.append((pattern, field == "allow"))
-
-    def allowed(self, url):
-        import fnmatch
-
-        p = urlsplit(url)
-        path = unquote(p.path or "/") + ("?" + p.query if p.query else "")
-        best = (0, True)
-        for pattern, allow in self.patterns:
-            pattern = unquote(pattern)
-            exact = pattern.endswith("$")
-            pattern = pattern.removesuffix("$").replace("[", "[[]").replace("?", "[?]")
-            if fnmatch.fnmatchcase(path, pattern if exact else pattern + "*"):
-                weight = len(pattern.replace("*", ""))
-                best = max(best, (weight, allow))
-        return best[1]
-
-
 class Reader:
-    """连接时校验地址，独立匿名会话，不复用 Bot 的代理、Cookie 或授权头。"""
+    """HTTP 抓取器：走系统代理、温和限速、支持条件请求与常见站点头。"""
 
     def __init__(self):
-        self.rules = {}
-        self.last = {}
+        self.last: dict[str, float] = {}
 
     async def __aenter__(self):
         self.client = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(resolver=_Resolver(), use_dns_cache=False),
-            cookie_jar=aiohttp.DummyCookieJar(),
-            trust_env=False,
-            headers={"User-Agent": AGENT},
-            timeout=aiohttp.ClientTimeout(total=18),
+            trust_env=True,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": (
+                    "text/html,application/xhtml+xml,application/xml,"
+                    "application/json;q=0.9,*/*;q=0.8"
+                ),
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            },
+            timeout=aiohttp.ClientTimeout(total=20),
         )
         return self
 
     async def __aexit__(self, *_):
         await self.client.close()
 
-    async def raw(self, url, headers=None):
+    async def raw(self, url: str, headers: dict | None = None):
         async with self.client.get(
             safe_url(url), headers=headers, allow_redirects=False
         ) as r:
             body = bytearray()
             async for part in r.content.iter_chunked(65536):
                 if len(body) + len(part) > MAX_BYTES:
-                    raise ValueError("响应超过来源大小限制。")
+                    raise ValueError("响应超过大小限制。")
                 body.extend(part)
             return r.status, r.headers, bytes(body)
 
-    async def robots(self, url):
-        p = urlsplit(url)
-        root = f"{p.scheme}://{p.netloc}"
-        if root not in self.rules:
-            status, _, body = await self.raw(root + "/robots.txt")
-            if status not in {200, 404, 410} or (
-                status == 200 and body.lstrip().startswith(b"<")
-            ):
-                raise ValueError("无法核实站点的 robots 规则。")
-            self.rules[root] = Robots(
-                body.decode("utf-8-sig", "replace") if status == 200 else ""
-            )
-        return self.rules[root]
-
-    async def get(self, url, scope, headers=None):
-        for _ in range(4):
-            if not within(url, scope):
-                raise ValueError("目标超出授权范围。")
-            rules = await self.robots(url)
-            if not rules.allowed(url):
-                raise Withdrawn("站点禁止读取。")
+    async def get(self, url: str, scope: str, headers: dict | None = None):
+        for _ in range(5):
+            if scope and not within(url, scope):
+                raise ValueError("目标超出设定范围。")
             origin = urlsplit(url).netloc
-            if rules.delay > 30:
-                raise ValueError("站点要求更长的访问间隔，当前连接器未启用。")
             elapsed = time.monotonic() - self.last.get(origin, 0.0)
-            await asyncio.sleep(max(0.0, max(0.3, rules.delay) - elapsed))
+            if elapsed < 0.4:
+                await asyncio.sleep(0.4 - elapsed)
             self.last[origin] = time.monotonic()
             status, h, data = await self.raw(url, headers)
             if status in {301, 302, 303, 307, 308}:
-                url = urljoin(url, h.get("Location", ""))
+                location = h.get("Location", "")
+                if not location:
+                    raise ValueError("来源返回空重定向。")
+                url = urljoin(url, location)
                 headers = None
                 continue
             if status == 410:
-                raise Withdrawn("来源已撤稿。")
+                raise Withdrawn("页面已删除（HTTP 410）。")
             if status in {429, 503}:
                 raise Backoff(h.get("Retry-After"))
             if status not in {200, 304}:
                 raise ValueError(f"来源返回 HTTP {status}，未覆盖旧资料。")
-            if re.search(r"noindex|noarchive|none\b", h.get("X-Robots-Tag", ""), re.I):
-                raise Withdrawn("页面不允许索引或归档。")
             return status, h, data, url
         raise ValueError("来源重定向过多。")
 
@@ -301,8 +246,8 @@ class _HTML(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         self.count += 1
-        if self.count > 80000 or len(self.stack) > 200:
-            raise ValueError("网页结构过大。")
+        if self.count > 120000 or len(self.stack) > 250:
+            return
         node = ET.SubElement(self.stack[-1], tag, {k: v or "" for k, v in attrs})
         if tag not in VOID:
             self.stack.append(node)
@@ -321,91 +266,137 @@ class _HTML(HTMLParser):
             node.text = (node.text or "") + data
 
 
+def _find_content_root(root: ET.Element) -> ET.Element:
+    """优先定位游戏 Wiki 与文档站的正文容器。"""
+    for node in root.iter():
+        if node.get("id", "").lower() in CONTENT_IDS:
+            return node
+        classes = set(node.get("class", "").lower().split())
+        if classes & CONTENT_CLASSES:
+            return node
+    for tag in ("article", "main"):
+        if found := next(root.iter(tag), None):
+            return found
+    return next(root.iter("body"), root)
+
+
+def _xml_text(node: ET.Element, *names: str) -> str:
+    for child in node:
+        tag = child.tag.split("}")[-1].lower()
+        if tag in names:
+            text = (child.text or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _xml_link(node: ET.Element, base_url: str) -> str:
+    for child in node:
+        tag = child.tag.split("}")[-1].lower()
+        if tag == "link":
+            href = (child.get("href") or child.text or "").strip()
+            if href:
+                return urljoin(base_url, href)
+    return ""
+
+
 def extract(data: bytes, url: str, scope: str) -> Page:
-    """发现索引和栏目中的链接；只把有实质正文的页面用作资料。"""
+    """抽取 Sitemap、RSS/Atom 或游戏 Wiki/文档网页的正文与同范围链接。"""
     if b"<!entity" in data.lower():
         raise ValueError("不支持带自定义实体的 XML。")
+    head = data.lstrip(b"\xef\xbb\xbf")
     if re.match(
         rb"\s*(?:<\?xml[^>]*>\s*)?<(?:urlset|sitemapindex|rss|feed)\b",
-        data.lstrip(b"\xef\xbb\xbf"),
+        head,
         re.I,
     ):
-        root = ET.fromstring(data)
+        root = ET.fromstring(head)
+        tag_name = root.tag.split("}")[-1].lower()
+        if tag_name in {"urlset", "sitemapindex"}:
+            links = []
+            for item in root.iter():
+                if item.tag.split("}")[-1].lower() == "loc":
+                    target = urljoin(url, (item.text or "").strip())
+                    if within(target, scope) and not _skip_link(target):
+                        links.append(
+                            (target, unquote(posixpath.basename(urlsplit(target).path)))
+                        )
+            return Page(links=list(dict.fromkeys(links)))
+        # RSS / Atom
+        items_text = []
         links = []
-        for item in root.iter():
-            tag = item.tag.split("}")[-1]
-            if tag in {"loc", "link"}:
-                target = urljoin(url, (item.get("href") or item.text or "").strip())
-                if within(target, scope):
-                    links.append((target, posixpath.basename(urlsplit(target).path)))
-        return Page(links=links)
+        feed_title = _xml_text(root, "title")
+        for node in root.iter():
+            t = node.tag.split("}")[-1].lower()
+            if t in {"item", "entry"}:
+                title = _xml_text(node, "title")
+                link = _xml_link(node, url)
+                desc = _xml_text(node, "description", "summary", "content")
+                if link and within(link, scope) and not _skip_link(link):
+                    links.append((link, title[:255] or link))
+                if title:
+                    line = f"## {title}"
+                    if desc:
+                        plain = re.sub(r"<[^>]+>", " ", desc)
+                        plain = " ".join(plain.split())[:600]
+                        if plain:
+                            line += f"\n{plain}"
+                    items_text.append(line)
+        return Page(
+            title=feed_title[:255],
+            body="\n\n".join(items_text),
+            links=list(dict.fromkeys(links)),
+        )
+
     parser = _HTML()
     parser.feed(data.decode("utf-8-sig", "replace"))
     root = parser.root
-    for node in root.iter("meta"):
-        if node.get("name", "").lower() in {"robots", "zhenxunknowledge"} and re.search(
-            r"noindex|noarchive|none\b", node.get("content", ""), re.I
-        ):
-            raise Withdrawn("页面不允许索引或归档。")
-    article = next(root.iter("article"), None)
-    if article is None:
-        article = next(root.iter("main"), None)
-    if article is None:
-        article = root
-    links = []
-    lines = []
-    narrative = []
+    article = _find_content_root(root)
 
-    def walk(n, linked=False):
-        if n.tag == "nav":
-            for anchor in n.iter("a"):
-                target = urldefrag(urljoin(url, anchor.get("href", "")))[0]
-                if anchor.get("href") and within(target, scope):
-                    links.append(
-                        (target, " ".join("".join(anchor.itertext()).split())[:255])
-                    )
-            return
+    links: list[tuple[str, str]] = []
+    # 从整页提取同范围链接（Wiki 导航栏和分类表通常在正文容器外）
+    for anchor in root.iter("a"):
+        href = anchor.get("href", "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        target = urldefrag(urljoin(url, href))[0]
+        if within(target, scope) and not _skip_link(target):
+            label = " ".join("".join(anchor.itertext()).split())[:255]
+            links.append((target, label or unquote(posixpath.basename(target))))
+
+    lines: list[str] = []
+
+    def walk(n: ET.Element):
         if n.tag in SKIP or re.search(
-            r"(?:^|[-_\s])(comment[s]?|footer|advert)(?:$|[-_\s])",
+            r"(?:^|[-_\s])(comment[s]?|footer|advert|navbox-edit|mw-editsection)(?:$|[-_\s])",
             n.get("id", "") + " " + n.get("class", ""),
             re.I,
         ):
             return
-        if n.tag == "a":
-            target = urldefrag(urljoin(url, n.get("href", "")))[0]
-            if n.get("href") and within(target, scope):
-                links.append((target, " ".join("".join(n.itertext()).split())[:255]))
-        if n.tag in BLOCK:
+        if n.tag in HEADINGS:
+            lines.append("\n" + HEADINGS[n.tag])
+        elif n.tag in BLOCK:
             lines.append("\n")
         if n.tag in {"td", "th"}:
             lines.append(" | ")
-        if not linked and n.tag not in {"a", "title", "h1", "h2", "h3", "h4"}:
-            narrative.append((n.text or "").strip())
         lines.append(n.text or "")
         for child in n:
-            walk(child, linked or n.tag == "a")
-            if not linked and n.tag != "a":
-                narrative.append((child.tail or "").strip())
+            walk(child)
             lines.append(child.tail or "")
-        if n.tag in BLOCK:
+        if n.tag in BLOCK or n.tag in HEADINGS:
             lines.append("\n")
 
     walk(article)
-    h1 = next(article.iter("h1"), None)
+    h1 = next(article.iter("h1"), None) or next(root.iter("h1"), None)
     title = (
         "".join(h1.itertext()).strip()
         if h1 is not None
         else root.findtext(".//title", "")
     )
-    lines = [" ".join(s.split()) for s in "".join(lines).splitlines()]
-    end = next(
-        (i for i, s in enumerate(lines) if s in {"评论", "全部评论", "相关推荐"}),
-        len(lines),
-    )
-    body = "\n".join(s for s in lines[:end] if s)
+    cleaned = [" ".join(s.split()) for s in "".join(lines).splitlines()]
+    body = "\n".join(s for s in cleaned if s)
     title = " ".join(title.split())
     if title.casefold() in {
-        "sina visitor system",
         "just a moment...",
         "安全验证",
         "访问验证",
@@ -413,90 +404,118 @@ def extract(data: bytes, url: str, scope: str) -> Page:
         "访问受限",
     } or any(n.get("type", "").lower() == "password" for n in article.iter("input")):
         raise ValueError("来源返回登录或验证页面，未取得正文。")
-    if h1 is not None and title in lines[:end]:
-        body = "\n".join(s for s in lines[lines.index(title) : end] if s)
-    if len("".join(narrative)) < 24 or (
-        article is root and next(root.iter("p"), None) is None
-    ):
-        body = ""
     return Page(
-        title[:255], body if len(body) >= 45 else "", list(dict.fromkeys(links))
+        title=title[:255],
+        body=body if len(body) >= 20 else "",
+        links=list(dict.fromkeys(links)),
     )
 
 
+def parse_feed(data: bytes, base_url: str = "") -> dict:
+    """解析 RSS / Atom XML 或常见 JSON 格式的榜单与资讯源
+
+    参数:
+        data: 响应字节
+        base_url: 源地址，用于补全相对链接
+
+    返回:
+        dict: {"as_of": int, "items": [{"rank": int, "title": str, "url": str}]}
+    """
+    head = data.lstrip(b"\xef\xbb\xbf")
+    now_ts = int(time.time())
+    # 1. RSS / Atom XML
+    if re.match(rb"\s*(?:<\?xml[^>]*>\s*)?<(?:rss|feed)\b", head, re.I):
+        if b"<!entity" in head.lower():
+            raise ValueError("不支持带自定义实体的 XML。")
+        try:
+            root = ET.fromstring(head)
+        except ET.ParseError as ex:
+            raise ValueError("RSS/Atom 格式无效。") from ex
+        rows = []
+        for node in root.iter():
+            if node.tag.split("}")[-1].lower() in {"item", "entry"}:
+                title = " ".join(_xml_text(node, "title").split())
+                if not title:
+                    continue
+                link = _xml_link(node, base_url)
+                rows.append({"rank": len(rows) + 1, "title": title[:200], "url": link})
+                if len(rows) >= 100:
+                    break
+        if not rows:
+            raise ValueError("RSS/Atom 源中没有可用条目。")
+        return {"as_of": now_ts, "items": rows}
+
+    # 2. JSON 榜单/资讯（兼容 items / data / list / 顶层数组）
+    try:
+        value = json.loads(head.decode("utf-8-sig"))
+    except (ValueError, UnicodeDecodeError) as ex:
+        raise ValueError("资讯/榜单源必须是有效的 RSS/Atom XML 或 JSON。") from ex
+
+    at = now_ts
+    raw_items: list = []
+    if isinstance(value, list):
+        raw_items = value
+    elif isinstance(value, dict):
+        if isinstance(value.get("as_of"), int) and value["as_of"] > 0:
+            at = value["as_of"]
+        for key_name in ("items", "data", "list", "results", "hot", "realtime"):
+            candidate = value.get(key_name)
+            if isinstance(candidate, list):
+                raw_items = candidate
+                break
+            if isinstance(candidate, dict):
+                for sub in ("items", "list", "realtime"):
+                    if isinstance(candidate.get(sub), list):
+                        raw_items = candidate[sub]
+                        break
+                if raw_items:
+                    break
+    rows = []
+    for row in raw_items[:100]:
+        if isinstance(row, str) and row.strip():
+            rows.append({"rank": len(rows) + 1, "title": row.strip()[:200], "url": ""})
+            continue
+        if not isinstance(row, dict):
+            continue
+        title = ""
+        for field_name in ("title", "name", "keyword", "word", "note", "desc"):
+            val = row.get(field_name)
+            if isinstance(val, str) and val.strip():
+                title = " ".join(val.split())
+                break
+        if not title:
+            continue
+        link = ""
+        for url_field in ("url", "link", "href", "mobileUrl"):
+            val = row.get(url_field)
+            if isinstance(val, str) and val.strip():
+                link = urljoin(base_url, val.strip()) if base_url else val.strip()
+                break
+        rows.append({"rank": len(rows) + 1, "title": title[:200], "url": link})
+    if not rows:
+        raise ValueError("JSON 源中没有解析出有效的榜单条目。")
+    return {"as_of": at, "items": rows}
+
+
 def folder_path(root: Path, rel: str) -> Path:
-    """目录入口只接受相对路径，每一层排除链接及 Windows 重解析点。"""
+    """解析根目录内的相对路径并防止目录穿越。"""
     p = Path(rel)
-    if (
-        p.is_absolute()
-        or p.drive
-        or ".." in p.parts
-        or any(x.startswith(".") or ":" in x for x in p.parts)
-    ):
-        raise ValueError("不允许此资料路径。")
-    cur = root
-    for name in ("", *p.parts):
-        cur = cur / name
-        st = cur.lstat()
-        if (
-            stat.S_ISLNK(st.st_mode)
-            or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
-            raise ValueError("不跟踪符号链接或目录联接。")
-    if not cur.resolve().is_relative_to(root.resolve()):
-        raise ValueError("超出资料根目录。")
-    return cur
+    if p.is_absolute() or p.drive or ".." in p.parts:
+        raise ValueError("资料路径必须为根目录内的相对路径。")
+    root_resolved = root.expanduser().resolve()
+    target = (root_resolved / p).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ValueError("路径超出资料根目录。")
+    if not target.exists():
+        raise ValueError("资料路径不存在。")
+    return target
 
 
 def read_folder_file(root: Path, rel: str) -> bytes:
-    """在已核验的根目录内打开普通文件，再根据实际文件句柄校验后读取。"""
+    """读取已核验根目录内的资料文件。"""
     path = folder_path(root, rel)
     if not path.is_file():
         raise ValueError("不是普通资料文件。")
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-
-        file = path.open("rb")
-        try:
-            name = ctypes.create_unicode_buffer(32768)
-            get_name = ctypes.windll.kernel32.GetFinalPathNameByHandleW
-            size = get_name(
-                wintypes.HANDLE(msvcrt.get_osfhandle(file.fileno())), name, len(name), 0
-            )
-            if not 0 < size < len(name):
-                raise ValueError("无法核验已打开的资料文件。")
-            actual = name.value.removeprefix("\\\\?\\")
-            if actual.startswith("UNC\\"):
-                actual = "\\\\" + actual[4:]
-            if os.path.normcase(actual) != os.path.normcase(str(path.absolute())):
-                raise ValueError("资料文件路径发生变化。")
-        except BaseException:
-            file.close()
-            raise
-    else:
-        flags = os.O_RDONLY | os.O_NOFOLLOW
-        fd = os.open(root, flags | os.O_DIRECTORY)
-        try:
-            parts = path.relative_to(root).parts
-            for part in parts[:-1]:
-                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
-                os.close(fd)
-                fd = child
-            file = os.fdopen(os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd), "rb")
-        finally:
-            os.close(fd)
-    with file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("不跟踪设备或硬链接。")
-        data = file.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            raise ValueError("资料超过单条同步上限。")
-        if (info.st_size, info.st_mtime_ns) != (
-            len(data),
-            os.fstat(file.fileno()).st_mtime_ns,
-        ):
-            raise ValueError("资料正在写入，等待下次同步。")
-        return data
+    if path.stat().st_size > MAX_BYTES * 5:
+        raise ValueError("文件超过单文件大小限制。")
+    return path.read_bytes()

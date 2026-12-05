@@ -344,7 +344,18 @@ async def _refresh_model_data() -> None:
 
 async def _shutdown_ai_runtime() -> None:
     """在共享关闭预算内独立清理 AI 资源，并报告未完成步骤。"""
+    from zhenxun.services.ai.run.session import session_manager
+    from zhenxun.services.lifecycle import lifecycle_kernel
     from zhenxun.services.lifecycle.deadline import remaining_timeout, shutdown_budget
+
+    if not lifecycle_kernel.shutdown_requested and session_manager.runs:
+        tasks = [
+            task
+            for _, task in list(session_manager.runs.values())
+            if task is not None and not task.done()
+        ]
+        if tasks:
+            await asyncio.wait(tasks, timeout=min(3.0, remaining_timeout(3.0)))
 
     async def close_mcp():
         from zhenxun.services.ai.tools.providers.mcp.provider import mcp_provider
@@ -436,9 +447,9 @@ async def _cleanup_chat_history() -> None:
 
 
 @PriorityLifecycle.on_startup(
-    priority=10,
-    stage="warmup",
-    timeout=60,
+    priority=80,
+    stage="runtime",
+    timeout=30,
     parallel_safe=True,
     failure_policy="degrade",
     component_id="warmup:ai",
@@ -458,7 +469,6 @@ async def _init_llm_config_on_startup(context):
             "可在 WebUI 的 AI 配置页使用“修复失效引用”或重新选择模型:\n"
             + "\n".join(problems)
         )
-    context.add_finalizer(_shutdown_ai_runtime)
     scheduler.add_job(
         _cleanup_chat_history,
         "cron",
@@ -469,15 +479,28 @@ async def _init_llm_config_on_startup(context):
     )
     await health_manager.initialize()
     ModelStats.start()
-    try:
-        await mcp_provider.initialize()
-    except Exception as e:
-        logger.error(f"MCP 工具配置初始化失败: {e}", e=e)
+
+    async def _init_mcp():
+        try:
+            await mcp_provider.initialize()
+        except Exception as e:
+            logger.error(f"MCP 工具配置初始化失败: {e}", e=e)
+
+    context.spawn_task(_init_mcp(), name="ai-mcp-init", degrade_on_error=False)
     global _model_refresh_task
     if _model_refresh_task is None or _model_refresh_task.done():
         _model_refresh_task = context.spawn_task(
             _refresh_model_data(), name="ai-model-refresh", degrade_on_error=False
         )
+
+
+@PriorityLifecycle.on_shutdown(
+    priority=80,
+    timeout=10,
+    component_id="warmup:ai",
+)
+async def _stop_ai_runtime() -> None:
+    await _shutdown_ai_runtime()
 
 
 @PriorityLifecycle.on_startup(
@@ -490,8 +513,18 @@ async def _init_llm_config_on_startup(context):
 async def _start_ai_sandbox(context) -> None:
     from zhenxun.services.ai.sandbox.manager import SandboxManager
 
-    context.add_finalizer(SandboxManager.shutdown)
     if get_llm_config().sandbox.enable_sandbox:
         context.spawn_task(
             SandboxManager.prune(), name="sandbox-prune", degrade_on_error=False
         )
+
+
+@PriorityLifecycle.on_shutdown(
+    priority=81,
+    timeout=10,
+    component_id="warmup:ai_sandbox",
+)
+async def _stop_ai_sandbox() -> None:
+    from zhenxun.services.ai.sandbox.manager import SandboxManager
+
+    await SandboxManager.shutdown()

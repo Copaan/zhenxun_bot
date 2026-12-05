@@ -14,6 +14,20 @@ const TOOL_NAMES = {
 const RETRY_DELAYS = [2000, 5000, 10000, 20000]
 const RETRY_CODES = new Set(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
 
+/** 守卫只向本机固定握手路由回送一次性凭据，不能借预检执行工具。 */
+export async function checkConnection(args, revision) {
+  if (!Number.isInteger(args.port) || args.port < 1 || args.port > 65535 ||
+      !/^[a-zA-Z0-9_-]{43}$/.test(args.token) || !['chat','agent'].includes(args.mode)) throw new Error('Invalid callback challenge')
+  const response = await fetch('http://127.0.0.1:' + args.port + '/zhenxun/api/ai/dsh/check', {
+    method:'POST', redirect:'error', signal:AbortSignal.timeout(4500),
+    headers:{Authorization:'Bearer ' + args.token}
+  })
+  if (!response.ok) throw new Error('Callback unavailable')
+  const receipt = await response.json()
+  if (receipt.mode !== args.mode || !/^[0-9a-f]{48}$/.test(receipt.proof)) throw new Error('Invalid callback receipt')
+  return {...receipt, revision}
+}
+
 /** 桥接工具只在匹配的 Agent、运行和轮次内有效。 */
 export function chatTools(ctx, desktopChat = false, recordWarning) {
   const active = new WeakMap()
@@ -250,6 +264,22 @@ async function installForwardingRetry(ctx, config, revision) {
   let readWarning = false
   const marker = path.join(config.root, 'forwarding-ready.json')
   await fs.mkdir(config.root, { recursive: true })
+  const connection = ctx.get('connection')
+  if (connection?.fetch?.register) ctx.effect(() => connection.fetch.register({
+    path:'/api/zhenxun/check', methods:['POST'], requestBody:'buffered',
+    async fetch(request) {
+      try {
+        const {challenge} = await request.json()
+        if (typeof challenge !== 'string' || !/^[0-9a-f]{32}$/.test(challenge)) return Response.json({code:'invalid_challenge'},{status:400})
+        const lease = JSON.parse(await fs.readFile(path.join(config.root,'checks',challenge+'.json'),'utf8'))
+        if (lease.pid !== process.pid || !(lease.expires > Date.now()/1000)) return Response.json({code:'lease_expired'},{status:403})
+        return Response.json(await checkConnection(lease,revision))
+      } catch (error) {
+        const code = error?.message === 'Callback unavailable' ? 'callback_unavailable' : 'check_failed'
+        return Response.json({code},{status:409})
+      }
+    }
+  }))
   await fs.writeFile(marker, JSON.stringify({ pid: process.pid, revision }))
   ctx.effect(() => async () => {
     try {
@@ -311,7 +341,6 @@ export async function apply(ctx, config) {
     let run = runs.get(agent)
     if (!run || run.id !== lease.runId) {
       run = { id: lease.runId, model: { ...(lease.modelSelection || ctx.agentDefaultModel.currentSelection()) }, writes: new Map(), uncertain: false }
-      if (!['deepseek', 'deepseek-official', 'deepseek-account'].includes(run.model.provider)) throw new Error('Unverified Zhenxun model transport')
       runs.set(agent, run)
       if (!lease.modelSelection) agent.model.select(run.model)
     }

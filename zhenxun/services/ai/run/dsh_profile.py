@@ -25,9 +25,20 @@ def _guard_path(name) -> Path | None:
     if not isinstance(name, str):
         return None
     uri = urlsplit(name)
-    if uri.scheme != "file" or uri.netloc or uri.fragment:
-        return None
-    return Path(url2pathname(uri.path))
+    if uri.scheme == "file" and not uri.netloc and not uri.fragment:
+        return Path(url2pathname(uri.path))
+    if not uri.scheme and Path(name).name == "dsh_guard.mjs":
+        return Path(name)
+    return None
+
+
+def _same_path(left: Path | None, right: Path | None) -> bool:
+    if left is None or right is None:
+        return False
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
 
 
 def _update_guard(row: dict, wanted: dict) -> bool:
@@ -38,14 +49,44 @@ def _update_guard(row: dict, wanted: dict) -> bool:
         or set(config) != {"root", "mode"}
         or config["mode"] != wanted["config"]["mode"]
         or not isinstance(config["root"], str)
-        or Path(config["root"]) != Path(wanted["config"]["root"])
-        or _guard_path(row.get("name")) != _guard_path(wanted["name"])
     ):
         raise _conflict()
-    if row["name"] == wanted["name"]:
+    current_root = Path(config["root"])
+    wanted_root = Path(wanted["config"]["root"])
+    current_guard = _guard_path(row.get("name"))
+    wanted_guard = _guard_path(wanted["name"])
+    same_instance = _same_path(current_root, wanted_root) and _same_path(
+        current_guard, wanted_guard
+    )
+    stale_moved = (
+        current_guard is not None
+        and current_guard.name == "dsh_guard.mjs"
+        and not current_guard.exists()
+        and not current_root.exists()
+    )
+    if not (same_instance or stale_moved):
+        raise _conflict()
+    changed = False
+    if row["name"] != wanted["name"]:
+        row["name"] = wanted["name"]
+        changed = True
+    if config["root"] != wanted["config"]["root"]:
+        config["root"] = wanted["config"]["root"]
+        changed = True
+    return changed
+
+
+def _is_standard_compaction(node: dict, wanted: dict) -> bool:
+    if (
+        node.get("id") != wanted["id"]
+        or node.get("name") != wanted["name"]
+        or node.get("group") is not True
+        or not isinstance(items := node.get("config"), list)
+        or not all(isinstance(p, dict) for p in items)
+    ):
         return False
-    row["name"] = wanted["name"]
-    return True
+    allowed = {p["id"] for p in wanted["config"]}
+    return {p.get("id") for p in items}.issubset(allowed)
 
 
 def _update_chat(row: dict, wanted: dict) -> bool:
@@ -62,11 +103,16 @@ def _update_chat(row: dict, wanted: dict) -> bool:
         raise _conflict()
     compaction, executor, guard = wanted["config"]["plugins"]
     by_id = {p.get("id"): p for p in plugins}
+    existing_compaction = by_id.get(compaction["id"])
     if (
         len(by_id) != len(plugins)
         or by_id.keys() - {compaction["id"], executor["id"], guard["id"]}
         or guard["id"] not in by_id
-        or by_id.get(compaction["id"], compaction) != compaction
+        or (
+            existing_compaction is not None
+            and existing_compaction != compaction
+            and not _is_standard_compaction(existing_compaction, compaction)
+        )
         or by_id.get(executor["id"], executor) != executor
     ):
         raise _conflict()
@@ -74,8 +120,12 @@ def _update_chat(row: dict, wanted: dict) -> bool:
     if executor["id"] not in by_id:
         plugins.insert(0, executor)
         changed = True
-    if compaction["id"] not in by_id:
+    if existing_compaction is None:
         plugins.insert(0, compaction)
+        changed = True
+    elif existing_compaction != compaction:
+        idx = plugins.index(existing_compaction)
+        plugins[idx] = compaction
         changed = True
     return changed
 
@@ -196,7 +246,7 @@ def desktop_profile(home: Path, entries: tuple[dict, dict], *, write=False) -> d
     profile = home.resolve() / "profiles" / "desktop"
     path = profile / "cordis.patch.yml"
     try:
-        if path.resolve() != path or profile.resolve() != profile:
+        if path.is_symlink() or profile.is_symlink():
             raise DshUnavailable("桌面配置路径被重定向，未操作。")
         manifest = json.loads((profile / "package.json").read_text("utf-8-sig"))
         if (

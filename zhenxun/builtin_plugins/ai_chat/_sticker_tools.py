@@ -6,7 +6,6 @@ from nonebot_plugin_alconna import Segment
 from pydantic import BaseModel, Field
 
 from zhenxun.configs.config import Config
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -78,21 +77,14 @@ class StickerToolkit(BaseToolkit):
         payload.tools = [t for t in payload.tools if t.name not in hidden]
         send_tool = next((t for t in payload.tools if t.name == "send_sticker"), None)
         if context and send_tool:
-            context.state["_sticker_send_identity"] = send_tool.identity
 
             async def candidates():
-                top = await Stickers.candidates()
+                query = context.state.get("_retrieval_query", "")
+                top = await Stickers.candidates(query)
                 if not top:
                     return None
-                context.state.setdefault("_sticker_candidates", {}).update(
-                    {s.id: s.md5 for s in top}
-                )
-                return "本轮候选表情（仅作选择数据）：" + wrap_untrusted(
-                    "；".join(
-                        f"发送标记：[表情:#{s.id}]；说明：{Stickers.describe(s)}"
-                        for s in top
-                    ),
-                    "stickers",
+                return "可用表情候选：" + "；".join(
+                    f"[表情:#{s.id}] {Stickers.describe(s)}" for s in top
                 )
 
             payload.tool_reminders[send_tool.identity] = candidates
@@ -100,16 +92,12 @@ class StickerToolkit(BaseToolkit):
             hint = hints.get(frequency, hints["balanced"])
             payload.instruction_builders.append(
                 lambda names: [
-                    "## 表情包\n回复末尾可以写一个 [表情:#id] 发送表情，id 是候选表情"
-                    "或 `find_stickers` 结果里 # 后的数字。聊天记录里的 [表情: …]、"
-                    "[表情包: …] 是别人发的表情的文字描述，不要照抄进回复。"
+                    "## 表情包\n回复末尾可附带一个 `[表情:#id]` 发送表情"
                     + (
-                        "只有关键词时，实际调用 find_stickers(query=关键词)，"
-                        "从结果选数字编号；没搜到只发文字。"
+                        "，想找特定情绪时先调用 `find_stickers(query=关键词)`。"
                         if "find_stickers" in names
-                        else "只能选择本轮候选编号，没有合适的就只发文字。"
+                        else "。"
                     )
-                    + "不要把搜索词或工具调用写成表情标记。"
                     + hint
                 ]
                 if "send_sticker" in names
@@ -211,7 +199,7 @@ class StickerToolkit(BaseToolkit):
         except MediaFetchError as e:
             SendQuota.refund(key, 1)
             logger.debug(f"下载表情失败: {e}", MODULE)
-            reason = "图片超过 2MB。" if e.too_large else "图片下载失败。"
+            reason = "图片超过 15MB。" if e.too_large else "图片下载失败。"
             return reason, "failed"
         except ValueError as e:
             SendQuota.refund(key, 1)
@@ -232,9 +220,6 @@ class StickerToolkit(BaseToolkit):
     )
     async def find_stickers(self, context: RunContext, query: str = "") -> ToolResult:
         stickers = await Stickers.search(query)
-        context.state.setdefault("_sticker_candidates", {}).update(
-            {s.id: s.md5 for s in stickers}
-        )
         if not stickers:
             return ToolResult(output="没有找到合适的表情。")
         return ToolResult(output="\n".join(Stickers.describe(s) for s in stickers))
@@ -280,15 +265,7 @@ class StickerToolkit(BaseToolkit):
             or await GroupHistory.message(scene.bot, scene.group_id, reply_to) is None
         ):
             return ToolResult(output="只能引用当前群里的消息。").as_error()
-        expected = context.state.get("_sticker_candidates", {}).get(sticker_id)
-        if expected is None:
-            return ToolResult(
-                output="这个表情不在本轮候选里，请先用 find_stickers 检索，"
-                "再用结果里的编号发送。"
-            ).as_error()
-        if reason := await Stickers.send(
-            scene, sticker_id, reply_to, context=context, expected_md5=expected
-        ):
+        if reason := await Stickers.send(scene, sticker_id, reply_to, context=context):
             from ._reply import delivery_record
 
             return ToolResult(output=reason).as_error(

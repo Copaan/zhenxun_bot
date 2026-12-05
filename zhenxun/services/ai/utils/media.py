@@ -18,12 +18,12 @@ SILK_SAMPLE_RATE = 24000
 FFMPEG_TIMEOUT = 60
 """单次 ffmpeg 调用的超时秒数"""
 _DURATION = re.compile(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
-IMAGE_TARGET_BYTES = 512 * 1024
-"""压缩后图片的目标大小，超过时继续缩小"""
-IMAGE_MIN_SIDE = 256
+IMAGE_TARGET_BYTES = 1536 * 1024
+"""压缩后图片的目标大小（1.5MB），超过时继续缩小"""
+IMAGE_MIN_SIDE = 512
 """继续缩小时长边的下限"""
 GIF_FRAMES = 9
-"""动图抽取的帧数，拼成 3×3"""
+"""动图最多抽取的帧数"""
 
 
 def compress_image(data: bytes, max_side: int) -> tuple[bytes, str, bool] | None:
@@ -47,8 +47,9 @@ def compress_image(data: bytes, max_side: int) -> tuple[bytes, str, bool] | None
         width, height = img.size
         bound = _long_side(width, height, max_side)
         if frames > 1:
+            count = min(frames, GIF_FRAMES)
             picks = sorted(
-                {round(i * (frames - 1) / (GIF_FRAMES - 1)) for i in range(GIF_FRAMES)}
+                {round(i * (frames - 1) / max(1, count - 1)) for i in range(count)}
             )
             tiles = []
             for index in picks:
@@ -58,9 +59,11 @@ def compress_image(data: bytes, max_side: int) -> tuple[bytes, str, bool] | None
                 tile.paste(frame, mask=frame.getchannel("A"))
                 tiles.append(tile)
             width, height = tiles[0].size
-            img = Image.new("RGB", (width * 3, height * 3), "white")
+            cols = 2 if len(tiles) <= 4 else 3
+            rows = math.ceil(len(tiles) / cols)
+            img = Image.new("RGB", (width * cols, height * rows), "white")
             for index, tile in enumerate(tiles):
-                img.paste(tile, ((index % 3) * width, (index // 3) * height))
+                img.paste(tile, ((index % cols) * width, (index // cols) * height))
             alpha = False
         else:
             if (
