@@ -215,6 +215,12 @@ class DshConnection:
                         "/api/zhenxun/check", json={"challenge": challenge}, timeout=8
                     )
                     if response.status_code != 200:
+                        if response.status_code == 404:
+                            raise DshUnavailable(
+                                "桌面握手接口未找到（HTTP 404），"
+                                "请重启 DSH 桌面后重新点击配置并连接。",
+                                {"category": "desktop_check_not_found"},
+                            )
                         code = None
                         try:
                             code = (response.json() or {}).get("code")

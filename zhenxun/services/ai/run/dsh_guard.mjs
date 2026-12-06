@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -264,28 +264,39 @@ async function installForwardingRetry(ctx, config, revision) {
   let readWarning = false
   const marker = path.join(config.root, 'forwarding-ready.json')
   await fs.mkdir(config.root, { recursive: true })
-  const connection = ctx.get('connection')
-  if (connection?.fetch?.register) ctx.effect(() => connection.fetch.register({
-    path:'/api/zhenxun/check', methods:['POST'], requestBody:'buffered',
-    async fetch(request) {
-      try {
-        const {challenge} = await request.json()
-        if (typeof challenge !== 'string' || !/^[0-9a-f]{32}$/.test(challenge)) return Response.json({code:'invalid_challenge'},{status:400})
-        const lease = JSON.parse(await fs.readFile(path.join(config.root,'checks',challenge+'.json'),'utf8'))
-        if (lease.pid !== process.pid || !(lease.expires > Date.now()/1000)) return Response.json({code:'lease_expired'},{status:403})
-        return Response.json(await checkConnection(lease,revision))
-      } catch (error) {
-        const code = error?.message === 'Callback unavailable' ? 'callback_unavailable' : 'check_failed'
-        return Response.json({code},{status:409})
+  ctx.inject(['connection'], scope => {
+    if (!scope.connection?.fetch?.register) return
+    scope.effect(() => scope.connection.fetch.register({
+      path:'/api/zhenxun/check', methods:['POST'], requestBody:'buffered',
+      async fetch(request) {
+        try {
+          const {challenge} = await request.json()
+          if (typeof challenge !== 'string' || !/^[0-9a-f]{32}$/.test(challenge)) return Response.json({code:'invalid_challenge'},{status:400})
+          const lease = JSON.parse(await fs.readFile(path.join(config.root,'checks',challenge+'.json'),'utf8'))
+          if (lease.pid !== process.pid || !(lease.expires > Date.now()/1000)) return Response.json({code:'lease_expired'},{status:403})
+          return Response.json(await checkConnection(lease,revision))
+        } catch (error) {
+          const code = error?.message === 'Callback unavailable' ? 'callback_unavailable' : 'check_failed'
+          return Response.json({code},{status:409})
+        }
       }
-    }
-  }))
-  await fs.writeFile(marker, JSON.stringify({ pid: process.pid, revision }))
-  ctx.effect(() => async () => {
-    try {
-      const value = JSON.parse(await fs.readFile(marker, 'utf8'))
-      if (value.pid === process.pid && value.revision === revision) await fs.unlink(marker)
-    } catch (error) { if (error.code !== 'ENOENT') ctx.logger.warn('Zhenxun forwarding marker cleanup failed') }
+    }))
+    const stamp = JSON.stringify({pid: process.pid, revision, instance: randomUUID()})
+    scope.effect(() => {
+      const tmp = marker + '.' + randomUUID() + '.tmp'
+      try {
+        writeFileSync(tmp, stamp)
+        renameSync(tmp, marker)
+      } catch (error) {
+        try { unlinkSync(tmp) } catch {}
+        throw error
+      }
+      return () => {
+        try {
+          if (readFileSync(marker,'utf8') === stamp) unlinkSync(marker)
+        } catch (error) { if (error.code !== 'ENOENT') scope.logger.warn('Zhenxun forwarding marker cleanup failed') }
+      }
+    })
   })
   async function leaseFor(agent) {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(agent.id)) return null

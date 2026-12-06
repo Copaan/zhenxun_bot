@@ -295,6 +295,31 @@ def discover_desktop(
         probed = [e for e in matches if _probe_dsh_http(e.url)]
         if probed:
             matches = probed
+            if len({(e.identity, urlsplit(e.url).port) for e in matches}) > 1:
+                from .dsh import DSH_PATH, INTEGRATION, DshRuntime
+
+                revision = hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
+                owned = [
+                    e for e in matches if DshRuntime._forwarding_ready(e, revision)
+                ]
+                if not owned:
+                    marker_path = DSH_PATH / "forwarding-ready.json"
+                    try:
+                        mtime = marker_path.stat().st_mtime
+                        marker = json.loads(marker_path.read_bytes())
+                        marker_pid = (
+                            marker.get("pid") if isinstance(marker, dict) else None
+                        )
+                    except (ValueError, OSError):
+                        mtime, marker_pid = 0.0, None
+                    if type(marker_pid) is int:
+                        owned = [
+                            e
+                            for e in matches
+                            if e.identity[0] == marker_pid and mtime >= e.identity[1]
+                        ]
+                if owned:
+                    matches = owned
     if len({(e.identity, urlsplit(e.url).port) for e in matches}) != 1:
         raise DshUnavailable("发现多个桌面监听地址，请指定安装路径或桌面回环地址。")
     target = next(
