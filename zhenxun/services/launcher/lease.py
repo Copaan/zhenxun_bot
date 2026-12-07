@@ -27,6 +27,24 @@ def sdk_registration(project: Path, boot: str) -> Path:
     return project / LEASE_DIR / ("sdk-" + uuid.UUID(hex=boot).hex + ".json")
 
 
+def same_birth(process: psutil.Process, created) -> bool:
+    """按创建时间核对进程身份，容忍系统时钟校准带来的一秒内偏差"""
+    return isinstance(created, int | float) and (
+        abs(process.create_time() - created) <= 1
+    )
+
+
+def _matches(process: psutil.Process | None, record) -> bool:
+    """核对进程与登记的 [PID, 创建时间] 是否一致"""
+    return (
+        process is not None
+        and isinstance(record, list)
+        and len(record) == 2
+        and process.pid == record[0]
+        and same_birth(process, record[1])
+    )
+
+
 def registered_sdk_host(process, *, boot=None, home=None) -> bool:
     """校验真实解释器、宿主脚本、项目和启动前登记的代际。"""
     import json
@@ -64,14 +82,8 @@ def registered_sdk_host(process, *, boot=None, home=None) -> bool:
             # 创建进程和写入其出生时间之间只允许 launcher 暂缓回收。
             if boot is not None:
                 return False
-            return any(
-                [p.pid, p.create_time()] == receipt.get("issuer")
-                for p in process.parents()
-            )
-        if [process.pid, process.create_time()] == spawn:
-            return True
-        parent = process.parent()
-        return parent is not None and [parent.pid, parent.create_time()] == spawn
+            return any(_matches(p, receipt.get("issuer")) for p in process.parents())
+        return _matches(process, spawn) or _matches(process.parent(), spawn)
     except (FileNotFoundError, ValueError, psutil.NoSuchProcess):
         return False
 

@@ -48,10 +48,21 @@ LOG_NAME = "dsh"
 DSH_PATH = DATA_PATH / "ai" / "dsh"
 BOOT_ID = uuid.uuid4().hex
 INTEGRATION = Path(__file__).with_name("dsh_guard.mjs")
-PRESETS = {"chat": "zhenxun-chat", "agent": "zhenxun-agent"}
-TOOLS = {"chat": [], "agent": ["zx_list", "zx_read", "zx_write", "ask_user_question"]}
+PRESETS = {"chat": "zhenxun-chat"}
 Approver = Callable[[str, str], Awaitable[bool]]
 Asker = Callable[[str], Awaitable[str]]
+
+
+NEW_KEYS = (
+    "desktop_url",
+    "desktop_install",
+    "home",
+    "sdk_bin",
+    "sdk_home",
+    "sdk_provider",
+    "sdk_model",
+)
+"""新格式 DSH 设置才有的字段"""
 
 
 class DshSettings(BaseModel):
@@ -67,9 +78,9 @@ class DshSettings(BaseModel):
     sdk_model: str = ""
     sdk_thinking: str = ""
     permission: Literal["sandbox", "full"] = "sandbox"
-    allow_tools: bool = False
     fallback_to_local: bool = True
     fallback_notice: bool = True
+    auto_restart: bool = True
     migration_required: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="before")
@@ -86,10 +97,13 @@ class DshSettings(BaseModel):
                 ):
                     if old in value and new not in value:
                         value[new] = value[old]
+            # 新格式字段都为空或默认值的旧配置才需要迁移，留下的旧键不影响新配置。
             value["migration_required"] = (
                 value.get("transport", "desktop") == "desktop"
-                and not value.get("desktop_url")
-                and not value.get("desktop_install")
+                and not any(
+                    value.get(key) not in (None, "", cls.model_fields[key].default)
+                    for key in NEW_KEYS
+                )
                 and any(
                     value.get(key)
                     for key in ("bin", "api_provider", "base_url", "provider", "model")
@@ -303,7 +317,7 @@ class DshSessions:
                     "quarantined": None,
                     "preset": ("sdk-native" if cls.TRANSPORT == "sdk" else "standard")
                     if mode == "agent"
-                    else PRESETS[mode],
+                    else PRESETS["chat"],
                     "native": mode == "agent",
                     "identity": {
                         "source": caller.source,
@@ -392,6 +406,13 @@ class DshSessions:
                 )
             ):
                 raise DshUnavailable("不能接入无可信归属或结果待核验的普通聊天。")
+            if (
+                mode == "chat"
+                and selected
+                and not owned.get("created")
+                and owned is not current
+            ):
+                raise DshUnavailable("该会话未在桌面创建成功，请新建会话。")
             if selected and any(
                 row["remote_id"] == remote_id and row.get("unresolved_run")
                 for row in data["archives"]
@@ -480,7 +501,7 @@ class DshSessions:
                     if key in owned:
                         item[key] = owned[key]
             if selected and mode == "agent":
-                for key in ("desktop_home", "sdk_home", "home_identity"):
+                for key in ("desktop_home", "sdk_home", "home_identity", "permission"):
                     if key in selected:
                         item[key] = selected[key]
             data["owners"][owner] = item
@@ -988,17 +1009,15 @@ class DshRuntime:
         return yaml.safe_dump([{"insert": [cls.desktop_entries()[0]]}], sort_keys=False)
 
     @staticmethod
-    def verify_preset(document: dict, mode: str) -> str:
-        """核对专用预设的完整组成与守卫文件修订，不接受同名替代能力。"""
+    def verify_preset(document: dict) -> str:
+        """核对聊天专用预设的完整组成与守卫文件修订，不接受同名替代能力。"""
         try:
             rows = yaml.safe_load(document["content"])
-            if mode == "chat" and isinstance(rows, list):
+            if isinstance(rows, list):
                 group = DshRuntime._compaction_group()
                 if group in rows:
                     rows.remove(group)
             wanted = {"native-executor", "zhenxun-guard"}
-            if mode == "agent":
-                wanted.add("ask-user")
             if (
                 not isinstance(rows, list)
                 or len(rows) != len(wanted)
@@ -1011,12 +1030,6 @@ class DshRuntime:
                 name, config = row["name"], row.get("config") or {}
                 if row["id"] == "native-executor":
                     if name != "@deepseek-ai/dsh-tool-executor-native":
-                        raise ValueError
-                elif row["id"] == "ask-user":
-                    if (
-                        name != "@deepseek-ai/dsh-tool-ask-user"
-                        or config.get("mode", "legacy") != "legacy"
-                    ):
                         raise ValueError
                 else:
                     uri = urlsplit(name)
@@ -1036,7 +1049,7 @@ class DshRuntime:
                         raise ValueError
                     if (
                         set(config) != {"root", "mode"}
-                        or config["mode"] != mode
+                        or config["mode"] != "chat"
                         or Path(config["root"]).resolve() != DSH_PATH.resolve()
                     ):
                         raise ValueError
@@ -1049,7 +1062,10 @@ class DshRuntime:
             AttributeError,
             yaml.YAMLError,
         ) as exc:
-            raise DshUnavailable("DSH 专用预设或守卫组成不符，未提交问题。") from exc
+            raise DshUnavailable(
+                "DSH 专用预设或守卫组成不符，未提交问题。",
+                {"category": "desktop_reload_required"},
+            ) from exc
 
     @staticmethod
     async def desktop_login(client):
@@ -1093,7 +1109,7 @@ class DshRuntime:
                 "agentPresets/read", args={"agentPreset": PRESETS["chat"]}
             )
             try:
-                cls.verify_preset(document, "chat")
+                cls.verify_preset(document)
             except DshUnavailable:
                 ready["presets"]["chat"] = False
                 ready["chat_preset_issue"] = "普通聊天预设与当前真寻守卫不一致。"
@@ -1119,6 +1135,73 @@ class DshRuntime:
         return await cls.desktop_connection(
             settings, "check" if inspect_profile else None
         )
+
+    @classmethod
+    def _desktop_busy(cls) -> bool:
+        """本进程是否有进行中的桌面运行"""
+        return any(
+            t.binding.get("transport") == "desktop" and not t.revoked
+            for t in list(cls._turns.values())
+        )
+
+    @classmethod
+    async def ensure_idle(cls, client, message: str) -> None:
+        """确认桌面所有会话都未运行且本进程没有进行中的桌面运行
+
+        参数:
+            client: 桌面连接
+            message: 不空闲时的提示
+        """
+        listing = await client.rpc("session/list", {})
+        if (
+            not isinstance(listing, dict)
+            or not isinstance(listing.get("items"), list)
+            or any(
+                not isinstance(row, dict) or row.get("running") is not False
+                for row in listing["items"]
+            )
+            or cls._desktop_busy()
+        ):
+            raise DshUnavailable(message)
+
+    RESTART_COOLDOWN = 600
+    """两次自动重启桌面的最短间隔（秒）"""
+    _restarted_at: ClassVar[float] = float("-inf")
+    _restarting: ClassVar[bool] = False
+
+    @classmethod
+    async def restart_desktop(cls, client, settings: DshSettings) -> None:
+        """桌面空闲时重启以加载新的接入组件，冷却期内不重复重启
+
+        参数:
+            client: 桌面连接，重启前会被关闭
+            settings: 当前 DSH 设置
+        """
+        from .dsh_desktop import restart_desktop
+
+        if not settings.auto_restart:
+            raise DshUnavailable("未开启自动重启桌面。")
+        if cls._restarting:
+            raise DshUnavailable("DSH 桌面正在自动重启，请稍后再试。")
+        if time.monotonic() - cls._restarted_at < cls.RESTART_COOLDOWN:
+            raise DshUnavailable("桌面刚自动重启过，请手动重启 DSH 桌面。")
+        busy = "桌面有任务正在运行，未自动重启。"
+        cls._restarting = True
+        try:
+            await cls.ensure_idle(client, busy)
+            identity = client.identity
+            await client.close()
+
+            def stopping():
+                if cls._desktop_busy():
+                    raise DshUnavailable(busy)
+                cls._restarted_at = time.monotonic()
+
+            logger.info("DSH 桌面需要加载新的接入组件，正在自动重启桌面", LOG_NAME)
+            await restart_desktop(identity, before_stop=stopping)
+            logger.info("DSH 桌面已自动重启", LOG_NAME)
+        finally:
+            cls._restarting = False
 
     @classmethod
     async def desktop_connection(
@@ -1201,24 +1284,9 @@ class DshRuntime:
                         await asyncio.to_thread(desktop_profile, client.home, entries)
                     )
                     if action == "configure" and profile.get("state") == "needs_config":
-                        listing = await client.rpc("session/list", {})
-                        if (
-                            not isinstance(listing, dict)
-                            or not isinstance(listing.get("items"), list)
-                            or any(
-                                not isinstance(row, dict)
-                                or row.get("running") is not False
-                                for row in listing["items"]
-                            )
-                            or any(
-                                t.binding.get("transport") == "desktop"
-                                and not t.revoked
-                                for t in cls._turns.values()
-                            )
-                        ):
-                            raise DshUnavailable(
-                                "桌面有活动或尚未确认空闲，未重新加载接入配置。"
-                            )
+                        await cls.ensure_idle(
+                            client, "桌面有活动或尚未确认空闲，未重新加载接入配置。"
+                        )
                         profile.update(
                             await asyncio.to_thread(
                                 desktop_profile, client.home, entries, write=True
@@ -1350,23 +1418,24 @@ class DshRuntime:
             raise DshUnavailable("SDK 不使用桌面工具授权。")
         if binding.get("native"):
             raise DshUnavailable("原生转发仅提供本轮重试授权。")
-        execution_mode = "chat" if binding["preset"] == PRESETS["chat"] else "agent"
-        if payload.get("mode") != execution_mode or sorted(
-            payload.get("tools") or []
-        ) != sorted(TOOLS[execution_mode]):
+        if (
+            binding["preset"] != PRESETS["chat"]
+            or payload.get("mode") != "chat"
+            or payload.get("tools")
+        ):
             raise DshUnavailable("桌面工具清单不匹配")
         check = context.state.get("_dsh_authorization_check")
         if check is None or await check() != binding["mode"]:
             raise DshUnavailable("DSH 模式或当前授权已变化")
         name = payload.get("tool")
-        if name == "web_search" and execution_mode == "chat":
+        if name == "web_search":
             from zhenxun.services.ai.config import get_llm_config
 
             if context.state.get("_dsh_search_source") != "native" or (
                 get_llm_config().web_search.mode not in {"native", "auto"}
             ):
                 raise DshUnavailable("本轮未授权桌面原生搜索")
-        elif name and name not in TOOLS[execution_mode]:
+        elif name:
             raise DshUnavailable("工具未授权")
         model = payload.get("model") or {}
         provider = model.get("provider")
@@ -1424,20 +1493,20 @@ class DshRuntime:
         turn = _Turn(context, binding, client, approve, ask)
         cls._turns[context.run.run_id] = turn
         try:
+            if cls._restarting:
+                raise DshUnavailable("DSH 桌面正在自动重启，请稍后再试。")
             if issue := desktop_version_issue(client.version):
                 raise DshUnavailable(issue)
             if await cls.desktop_login(client) != "credential-stored":
                 raise DshUnavailable("桌面未登录，未提交问题。")
             guard_revision = hashlib.sha256(INTEGRATION.read_bytes()).hexdigest()
             DshControl.verify_home(binding, client)
-            if binding.get("desktop_home") not in {None, str(client.home)}:
-                raise DshUnavailable("桌面数据目录已变化，未切换。")
 
             observed = None
 
             async def recover(reason):
                 nonlocal binding, observed
-                if binding.get("desktop_home") != str(client.home):
+                if not binding.get("desktop_home"):
                     raise DshUnavailable("无法确认原桌面数据目录，未自动更换。")
                 candidate = await DshControl.recover(context, binding, client, reason)
                 turn.previous = binding
@@ -1515,6 +1584,16 @@ class DshRuntime:
                 DshSessions.for_binding(binding).update(
                     binding, inflight=None, unresolved_run=None, quarantined=None
                 )
+            if (
+                not binding.get("created")
+                and binding.get("creation") != "before_prompt"
+                and await client.rpc(
+                    "session/projections", {"sessionId": binding["remote_id"]}
+                )
+                is not None
+            ):
+                # 桌面对已存在且不可复用的同名会话会另起新 ID，先换用新会话 ID。
+                await recover("partial_create")
             if binding.get("native"):
                 await cls._start_native(turn, settings, guard_revision, observed)
                 await commit()
@@ -1522,8 +1601,9 @@ class DshRuntime:
             document = await client.rpc(
                 "agentPresets/read", args={"agentPreset": binding["preset"]}
             )
-            execution_mode = "chat" if binding["preset"] == PRESETS["chat"] else "agent"
-            preset_revision = cls.verify_preset(document, execution_mode)
+            if binding["preset"] != PRESETS["chat"]:
+                raise DshUnavailable("此会话不是真寻聊天预设，请新建会话。")
+            preset_revision = cls.verify_preset(document)
             if binding["created"] and not binding.get("inherited"):
                 if binding.get("guard_revision") != guard_revision:
                     await recover("guard_changed")
@@ -1545,7 +1625,7 @@ class DshRuntime:
                     await recover("workspace_changed")
             workspace.mkdir(parents=True, exist_ok=True)
             turn.write_lease(
-                mode=execution_mode,
+                mode="chat",
                 modelSelection=binding.get("model")
                 if binding.get("inherited")
                 else None,
@@ -1610,7 +1690,8 @@ class DshRuntime:
         binding, client, context = turn.binding, turn.client, turn.context
         if not cls._forwarding_ready(client, revision):
             raise DshUnavailable(
-                "桌面未加载转发组件，请在 WebUI 的 DSH 设置中配置并连接。未发送问题。"
+                "桌面未加载转发组件，请在 WebUI 的 DSH 设置中配置并连接。未发送问题。",
+                {"category": "desktop_reload_required"},
             )
         if not binding["created"]:
             presets = await client.rpc("agentPresets/list", args={})
@@ -1634,7 +1715,10 @@ class DshRuntime:
                     "agentPreset": "standard",
                 },
             )
-            if created.get("sessionId") != binding["remote_id"]:
+            if (
+                not isinstance(created, dict)
+                or created.get("sessionId") != binding["remote_id"]
+            ):
                 raise DshUnavailable("桌面返回了不同会话，未提交问题。")
             turn.update_binding(
                 created=True,

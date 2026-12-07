@@ -1,8 +1,7 @@
 import http from 'node:http'
-import { renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { chatTools, checkConnection, retryModelRequest } from './dsh_guard.mjs'
 
 export const name = 'zhenxun-sdk-control'
@@ -40,18 +39,7 @@ export async function apply(ctx, config) {
     restrictions.set(agent,next)
     if (native) searchAgents.set(agent,native); else searchAgents.delete(agent)
   }
-  // SDK 的 stderr 不持久化，只保留守卫生成的最近一条工具诊断。
-  const lastWarning = path.join(config.root, 'last-tool-warning.log')
-  const bridge = chatTools(ctx, false, warning => {
-    const temporary = lastWarning + '.' + randomUUID() + '.tmp'
-    try {
-      writeFileSync(temporary, warning + '\n', {flag:'wx', mode:0o600})
-      renameSync(temporary, lastWarning)
-    } catch {
-      try { unlinkSync(temporary) } catch {}
-      ctx.logger.warn('Cannot save Zhenxun tool warning')
-    }
-  })
+  const bridge = chatTools(ctx, false)
   const armed = new Map()
   const endpoint = path.join(config.root, 'control.json')
   ctx.on('agent/created', async ({ agent }) => {

@@ -46,11 +46,6 @@ class SdkInstaller:
         self.lock = None
         self.record = {}
         self.closing = False
-        self.driver = None
-
-    def bind_lifecycle(self, driver):
-        """保留兼容入口；安装器启停统一由 PriorityLifecycle 编排。"""
-        self.driver = driver
 
     async def startup(self):
         """开启新生命周期的安装准入，不恢复中断任务。"""
@@ -107,7 +102,7 @@ class SdkInstaller:
         if not identity:
             return False
         try:
-            return psutil.Process(identity[0]).create_time() == identity[1]
+            return abs(psutil.Process(identity[0]).create_time() - identity[1]) <= 1
         except psutil.NoSuchProcess:
             return False
         except (psutil.Error, TypeError, IndexError):

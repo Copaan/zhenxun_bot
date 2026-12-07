@@ -278,7 +278,7 @@ class DshControl:
                 if reason == "partial_create":
                     valid = (
                         binding.get("created") is False
-                        and binding.get("creation") == "before_prompt"
+                        and binding.get("creation") in {"before_prompt", None}
                         and activity in {Foreground.IDLE, Foreground.UNLOADED}
                         and isinstance(projection, dict)
                         and projection.get("kind") == "sequenced"
@@ -317,7 +317,7 @@ class DshControl:
         if settings.transport == "sdk":
             from .dsh_sdk import SdkClient
 
-            if prepare and (mode == "chat" or settings.allow_tools):
+            if prepare:
                 return await SdkClient.ensure(settings, mode)
             return await SdkClient.open(settings, mode)
         return await DesktopClient.open(
@@ -360,7 +360,10 @@ class DshControl:
         records = DshSessions.for_settings(settings)._read()
         if mode == "chat":
             items = {}
-            for row in [*records["archives"], *records["owners"].values()]:
+            for row in [
+                *(row for row in records["archives"] if row.get("created")),
+                *records["owners"].values(),
+            ]:
                 if (
                     row["owner"] == owner
                     and row["mode"] == "chat"
@@ -433,6 +436,13 @@ class DshControl:
                     except DshUnavailable:
                         continue
                 item = row if settings.transport == "sdk" else cls.describe(row)
+                known = [
+                    r["permission"]
+                    for r in claims.get(session_id, [])
+                    if r.get("permission")
+                ]
+                if known:
+                    item = {**item, "permission": known[-1]}
                 if (
                     type(row.get("running")) is not bool
                     or type(item.get("subagent")) is not bool
@@ -629,7 +639,7 @@ class DshControl:
                     state = await client.rpc("session/state", {"sessionId": remote_id})
                     if Foreground.read(settings.transport, state) is Foreground.BUSY:
                         raise DshUnavailable("目标聊天仍有执行，不能切换。")
-                if selected["preset"] in {"zhenxun-chat", "zhenxun-agent"}:
+                if selected["preset"] == "zhenxun-chat":
                     selected["native"] = False
                 else:
                     selected["native"] = True
@@ -977,7 +987,9 @@ class DshControl:
                 )
             else:
                 result["state"] = await client.stop(
-                    item["remote_id"], inflight["request_id"]
+                    item["remote_id"],
+                    inflight["request_id"],
+                    force_cancel=not item.get("native"),
                 )
                 if item.get("native") and result["state"] == "confirmed":
                     result["state"] = "foreground_confirmed"
@@ -1097,11 +1109,14 @@ class DshControl:
         path = DSH_PATH / "chat"
         path.mkdir(parents=True, exist_ok=True)
         result = await client.rpc("workspace/create", {"path": str(path.resolve())})
-        workspace = result["workspace"]
+        workspace = result.get("workspace") if isinstance(result, dict) else None
+        if not isinstance(workspace, dict) or not workspace.get("workspaceId"):
+            raise DshUnavailable("桌面未返回有效的真寻工作区。")
         if workspace.get("title") != "真寻":
             changed = await client.rpc(
                 "workspace/rename",
                 {"workspaceId": workspace["workspaceId"], "title": "真寻"},
             )
-            workspace = changed["workspace"]
+            if isinstance(changed, dict) and isinstance(changed.get("workspace"), dict):
+                workspace = changed["workspace"]
         return workspace

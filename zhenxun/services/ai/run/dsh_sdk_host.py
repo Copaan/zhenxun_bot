@@ -106,6 +106,17 @@ class SessionFeed:
         self.changed.set()
 
 
+def same_birth(process: psutil.Process, created) -> bool:
+    """按创建时间核对进程身份，容忍系统时钟校准带来的一秒内偏差"""
+    return isinstance(created, int | float) and (
+        abs(process.create_time() - created) <= 1
+    )
+
+
+RECEIPT_KEEP = 200
+"""已结束运行的转发收据保留条数"""
+
+
 class Worker:
     def __init__(self, home: Path, mode: str, permission: str = "sandbox"):
         self.home, self.mode = home, mode
@@ -126,8 +137,13 @@ class Worker:
         )
         if not isinstance(previous, dict) or not isinstance(previous.get("runs"), list):
             raise ValueError("SDK 转发收据损坏，不能当作空记录。")
+        # 新执行端进程中没有旧桥接，载入时清除遗留的待清理标记。
         self.runs = {
-            row["run_id"]: {**row, "attached": False} for row in previous["runs"]
+            row["run_id"]: {
+                **{k: v for k, v in row.items() if k != "bridge_pending"},
+                "attached": False,
+            }
+            for row in previous["runs"]
         }
         self.children = {}
         self.loaded = set()
@@ -135,7 +151,6 @@ class Worker:
         self.control_port = None
         self.control_identity = None
         self.version = None
-        self.last_error = None
         self.runtime_identity = None
         self.transport_closed = False
         self.credential_hash = None
@@ -172,7 +187,7 @@ class Worker:
             return False
         pid, created = self.control_identity
         try:
-            if psutil.Process(pid).create_time() == created:
+            if same_birth(psutil.Process(pid), created):
                 return False
         except psutil.NoSuchProcess:
             pass
@@ -223,7 +238,7 @@ class Worker:
         if self.control_identity:
             try:
                 process = psutil.Process(self.control_identity[0])
-                if process.create_time() != self.control_identity[1]:
+                if not same_birth(process, self.control_identity[1]):
                     raise ValueError("SDK 控制进程已变化。")
             except psutil.Error as error:
                 raise ValueError("SDK 控制进程已退出。") from error
@@ -246,17 +261,16 @@ class Worker:
                     json={"method": method, "args": args or {}},
                 )
                 break
-            except httpx.TransportError:
+            except httpx.TransportError as exc:
                 if attempt == 0 and readonly:
                     await asyncio.sleep(0.15)
                     continue
-                raise
+                raise ValueError(f"SDK 控制通道未响应（{method}）。") from exc
         assert response is not None
         if response.status_code != 200:
             detail = {}
             with contextlib.suppress(ValueError):
                 detail = response.json()
-            self.last_error = {"control": detail}
             raw = str(detail.get("error") or "")
             mapped = {
                 "Callback unavailable": (
@@ -274,8 +288,23 @@ class Worker:
                     "SDK 正在恢复其他会话，请稍后重试。"
                 ),
                 "Missing model selection": "SDK 缺少有效的模型选择。",
+                "fetch failed": (
+                    "SDK 守卫无法连回真寻本机回调端口，请检查本机回环连接。"
+                ),
+                "The operation was aborted due to timeout": (
+                    "SDK 守卫连接真寻本机回调超时，请检查本机回环连接。"
+                ),
             }.get(raw)
-            raise ValueError(mapped or "SDK 控制操作未完成，请检查会话状态。")
+            reason = raw.splitlines()[0][:160] if raw else ""
+            status = response.status_code
+            raise ValueError(
+                mapped
+                or (
+                    f"SDK 控制操作 {method} 未完成：{reason}"
+                    if reason
+                    else f"SDK 控制操作 {method} 未完成（HTTP {status}）。"
+                )
+            )
         return response.json()["result"]
 
     def _stale_control_alive(self, root: Path, previous: dict) -> bool:
@@ -317,21 +346,8 @@ class Worker:
                 await self.initialize(params)
             return
         if self.process is not None:
-            if self.control_identity and not self.control_exited():
-                raise ValueError("原 SDK 控制进程仍在运行，未启动替代进程。")
-            await self.close()
-            for row in self.runs.values():
-                row["attached"] = False
-                row.pop("bridge_pending", None)
-            self.save_receipts()
-            self.process = None
-            self.transport_closed = False
-            self.control_port = None
-            self.control_identity = None
-            self.loaded.clear()
-            self.pending.clear()
-            self.questions.clear()
-            self.reservations.clear()
+            # 控制进程已结束的执行端由宿主整体替换，到这里说明控制进程仍在。
+            raise ValueError("原 SDK 控制进程仍在运行，未启动替代进程。")
         self.home.mkdir(parents=True, exist_ok=True)
         root = self.home / "zhenxun-control"
         root.mkdir(exist_ok=True)
@@ -344,9 +360,7 @@ class Worker:
             if isinstance(previous, dict) and self._stale_control_alive(root, previous):
                 raise ValueError("原 SDK 控制进程仍在或身份待核验，未启动替代进程。")
             endpoint_file.unlink(missing_ok=True)
-        if self.mode == "chat" and any(
-            r.get("bridge_pending") for r in self.runs.values()
-        ):
+        if any(r.get("bridge_pending") for r in self.runs.values()):
             for row in self.runs.values():
                 row.pop("bridge_pending", None)
             self.save_receipts()
@@ -559,12 +573,16 @@ class Worker:
     async def read(self):
         try:
             while line := await self.process.stdout.readline():
-                value = json.loads(line)
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(value, dict):
+                    continue
                 if not value.get("method"):
                     future = self.pending.get(value.get("id"))
                     if future and not future.done():
                         if "error" in value:
-                            self.last_error = value["error"]
                             future.set_exception(
                                 RpcRejected("SDK 拒绝请求；未自动重复提交。")
                             )
@@ -751,6 +769,13 @@ class Worker:
         self.loaded.add(session_id)
 
     def save_receipts(self):
+        finished = [
+            key
+            for key, row in self.runs.items()
+            if not row.get("attached") and not row.get("bridge_pending")
+        ]
+        for key in finished[:-RECEIPT_KEEP]:
+            self.runs.pop(key)
         atomic(
             self.home / "forwarding-receipts.json",
             {
@@ -776,7 +801,7 @@ class Worker:
         for question in self.questions.values():
             if question["run_id"] == run["run_id"]:
                 question["answer"].cancel()
-        if self.mode != "chat" or not self.control_exited():
+        if not self.control_exited():
             await self.control(
                 "bridgeClear",
                 {"sessionId": run["session_id"], "runId": run["run_id"]},
@@ -856,8 +881,17 @@ class Worker:
                     with contextlib.suppress(psutil.Error):
                         child.terminate()
                 self.process.terminate()
-                await asyncio.to_thread(psutil.wait_procs, children, timeout=2)
-            await self.process.wait()
+                _, alive = await asyncio.to_thread(
+                    psutil.wait_procs, children, timeout=2
+                )
+                try:
+                    await asyncio.wait_for(self.process.wait(), 5)
+                except asyncio.TimeoutError:
+                    self.process.kill()
+                for child in alive:
+                    with contextlib.suppress(psutil.Error):
+                        child.kill()
+            await asyncio.wait_for(self.process.wait(), 10)
         for task in list(self.tasks):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -1000,6 +1034,7 @@ class Host:
                                     },
                                 )
                                 row.pop("bridge_pending", None)
+                        worker.save_receipts()
                         if not await worker.idle():
                             raise ValueError(
                                 "SDK 权限、运行文件或凭据已修改，但仍有任务在运行；"
@@ -1240,7 +1275,11 @@ if __name__ == "__main__":
                     isinstance(record, dict)
                     and record.get("boot") == host.boot
                     and any(
-                        p and [p.pid, p.create_time()] == record.get("spawn")
+                        p
+                        and isinstance(spawn := record.get("spawn"), list)
+                        and len(spawn) == 2
+                        and p.pid == spawn[0]
+                        and same_birth(p, spawn[1])
                         for p in (this, this.parent())
                     )
                 ):

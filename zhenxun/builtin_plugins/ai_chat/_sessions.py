@@ -73,11 +73,6 @@ class Conversations:
         return entries
 
     @classmethod
-    async def has_agent_entries(cls) -> bool:
-        """只读检查是否有已开启的入口，不把执行器映射当作入口开关。"""
-        return bool(await cls.agent_entries())
-
-    @classmethod
     async def owner_entry(cls, owner, entry, enabled=None):
         """读写可信所有者的入口设置，不变更当前对话。"""
         console = entry.startswith("webui_entry:")

@@ -974,6 +974,7 @@ class AIChatManager:
                     context.state.pop("_dsh_authorization_check", None)
                     context.state.pop("_dsh_input_id", None)
                     context.run.operations.setdefault("dsh", {})["fallback"] = "local"
+                    context.run.budget.pop("deadline", None)
                 else:
                     from ._agent import record_run, start_run
 
@@ -1207,6 +1208,7 @@ class AIChatManager:
                     context.run.user_notice = None
                     context.run.outcome = None
                     context.run.operations.setdefault("dsh", {})["fallback"] = "local"
+                    context.run.budget.pop("deadline", None)
                     cls.configuration(context, setting, persona, "local")
                     turn.result = await agent.run(
                         prompt,

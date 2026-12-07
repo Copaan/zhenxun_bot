@@ -665,7 +665,7 @@ class QQToolkit(BaseToolkit):
             lines = await GroupHistory.member(bot, group_id, user_id)
             if not lines:
                 return ToolResult(output="没有这位群成员的记录。").as_error()
-            return ToolResult(output="\n".join(lines))
+            return ToolResult(output=wrap_untrusted("\n".join(lines), "member_info"))
         if not user_id.isdigit() or not group_id.isdigit():
             return ToolResult(output="用户 id 应为 QQ 号。").as_error()
         try:
@@ -707,7 +707,7 @@ class QQToolkit(BaseToolkit):
             and isinstance(value, str | int | float)
             and value not in ("", 0)
         ]
-        return ToolResult(output="\n".join(lines))
+        return ToolResult(output=wrap_untrusted("\n".join(lines), "member_info"))
 
     @tool(
         name="wait_for_messages",

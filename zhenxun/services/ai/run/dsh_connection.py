@@ -118,6 +118,12 @@ class DshConnection:
     _checking = asyncio.Lock()
     _serving: asyncio.Task | None = None
     _startup: asyncio.Task | None = None
+    _repair: asyncio.Task | None = None
+    _repaired_at = float("-inf")
+    REPAIR_COOLDOWN = 600
+    """两次后台修复桌面接入的最短间隔（秒）"""
+    RECHECK_DELAY = 2
+    """自动重启后等待桌面加载接入组件的复查间隔（秒）"""
     _server = None
     _port = 0
     _closing = False
@@ -258,20 +264,19 @@ class DshConnection:
     @classmethod
     def last_check(cls, settings):
         """读取该配置最近一次主动核验，不代表宿主当前仍在线。"""
-        row = cls._last.get(settings.transport)
-        return dict(row[1]) if row and row[0] == settings else None
+        row = cls._last.get(settings.model_dump_json())
+        return dict(row) if row else None
 
     @classmethod
     async def verify(
         cls,
         settings,
         *,
-        startup=False,
+        track_current=False,
         configure_desktop=True,
-        enforce_entries=True,
         allow_pending_reload=False,
     ):
-        """核验候选传输、普通预设与已启用的 Agent，不请求模型。"""
+        """核验候选传输、普通预设与已开启入口的 Agent，不请求模型。"""
         from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
         from .dsh_control import DshControl
@@ -285,7 +290,7 @@ class DshConnection:
             def current():
                 if cls._closing:
                     raise DshUnavailable("Bot 正在关闭，未建立连接。")
-                if startup:
+                if track_current:
                     from zhenxun.builtin_plugins.ai_chat._runner import (
                         agent_runner,
                         dsh_settings,
@@ -294,31 +299,8 @@ class DshConnection:
                     if agent_runner() != "dsh" or settings != dsh_settings():
                         raise asyncio.CancelledError
 
-            async def entries():
-                if not enforce_entries or settings.allow_tools:
-                    return
-                active = await Conversations.agent_entries()
-                if active:
-                    console_count = sum(
-                        1 for s in active if s.startswith("webui_entry:")
-                    )
-                    qq_count = len(active) - console_count
-                    parts = []
-                    if console_count:
-                        parts.append(f"{console_count} 个控制台入口")
-                    if qq_count:
-                        parts.append(f"{qq_count} 个聊天入口")
-                    summary = "、".join(parts)
-                    warning = (
-                        f"已有共享 Agent 入口（{summary}），但未开启"
-                        "「允许共享 Agent 使用 DSH 原生工具」，普通聊天仍可正常连接。"
-                    )
-                    warnings = receipt.setdefault("warnings", [])
-                    if warning not in warnings:
-                        warnings.append(warning)
-                        logger.warning(warning, "dsh")
-
-            modes = ("chat", "agent") if settings.allow_tools else ("chat",)
+            modes: tuple[str, ...] = ("chat",)
+            rechecks = 0
 
             async def challenge(client, mode):
                 nonlocal stage, method
@@ -327,86 +309,158 @@ class DshConnection:
                 await cls._challenge(client, mode, settings.transport)
                 receipt[mode] = True
 
-            async def check():
-                nonlocal stage, method
+            def agent_failed(message: str) -> None:
+                """共享 Agent 未通过核验时只记警告，不阻断普通聊天"""
+                receipt["agent"] = False
+                warning = f"共享 Agent 未通过核验：{message}"
+                warnings = receipt.setdefault("warnings", [])
+                if warning not in warnings:
+                    warnings.append(warning)
+                    logger.warning(warning, "dsh")
+
+            async def reload(client, restarted: bool) -> str | None:
+                """允许时重启桌面以加载新组件
+
+                参数:
+                    client: 桌面连接
+                    restarted: 本次核验是否已重启过
+
+                返回:
+                    str | None: 已重启或需等待重启后的桌面加载组件时为 None，
+                        否则为未重启的原因（未开启时为空）
+                """
+                nonlocal stage, method, rechecks
+                if not settings.auto_restart:
+                    return ""
+                if restarted:
+                    if rechecks >= 5:
+                        return "重启后仍未加载最新组件"
+                    rechecks += 1
+                    await asyncio.sleep(cls.RECHECK_DELAY)
+                    return None
                 current()
-                await entries()
-                stage, method = "callback", "listen"
-                await cls.listen()
-                if settings.transport == "desktop":
-                    stage, method = "desktop", "settings/describe"
-                    client = await DshControl.client(settings)
-                    try:
-                        stage, method = "preset", "agentPresets/read"
-                        action = (
-                            "configure"
-                            if (configure_desktop and not startup)
-                            else "check"
-                        )
-                        status = await DshRuntime.desktop_connection(
-                            settings, action, client=client
-                        )
-                        profile = status.get("desktop_profile") or {}
-                        if not status.get("logged_in"):
-                            raise DshUnavailable(
-                                status.get("reason") or "请先登录桌面。"
-                            )
-                        if not (
-                            status.get("presets", {}).get("chat")
-                            and profile.get("state") == "current"
-                            and status.get("native_ready")
-                        ):
-                            if profile.get("state") == "current":
-                                pending_msg = (
-                                    "桌面接入配置已写入磁盘，"
-                                    "但当前运行中的 DSH 桌面尚未加载最新组件。"
-                                    "请重启 DSH 桌面后再点击连接或切换执行器。"
-                                )
-                                if allow_pending_reload:
-                                    receipt.update(
-                                        pending_desktop_reload=True,
-                                        stage="desktop",
-                                        method="reload",
-                                        reason=pending_msg,
-                                    )
-                                    return
-                                raise DshUnavailable(
-                                    pending_msg,
-                                    {
-                                        "stage": "desktop",
-                                        "method": "reload",
-                                        "category": "desktop_reload_required",
-                                    },
-                                )
+                stage, method = "desktop", "restart"
+                try:
+                    await DshRuntime.restart_desktop(client, settings)
+                except DshUnavailable as exc:
+                    return exc.message
+                return None
+
+            async def desktop(restarted: bool) -> bool | None:
+                """核验桌面一次
+
+                参数:
+                    restarted: 本次核验是否已重启过桌面
+
+                返回:
+                    bool | None: 通过为 True；已重启需重新核验为 False；
+                        配置已写入、按调用方要求等待重启为 None
+                """
+                nonlocal stage, method
+                stage, method = "desktop", "settings/describe"
+                client = await DshControl.client(settings)
+                try:
+                    stage, method = "preset", "agentPresets/read"
+                    status = await DshRuntime.desktop_connection(
+                        settings,
+                        "configure" if configure_desktop else "check",
+                        client=client,
+                    )
+                    profile = status.get("desktop_profile") or {}
+                    if not status.get("logged_in"):
+                        raise DshUnavailable(status.get("reason") or "请先登录桌面。")
+                    if not (
+                        status.get("presets", {}).get("chat")
+                        and profile.get("state") == "current"
+                        and status.get("native_ready")
+                    ):
+                        if profile.get("state") != "current":
                             raise DshUnavailable(
                                 profile.get("reason")
                                 or status.get("chat_preset_issue")
                                 or "桌面尚未加载当前转发组件，请检查配置后重试。"
                             )
-                        if settings.allow_tools and not status.get("standard_ready"):
-                            raise DshUnavailable(
-                                "桌面未提供共享 Agent 所需的 standard 预设。"
+                        if (issue := await reload(client, restarted)) is None:
+                            return False
+                        pending_msg = (
+                            "桌面接入配置已写入磁盘，"
+                            "但当前运行中的 DSH 桌面尚未加载最新组件。"
+                            "请重启 DSH 桌面后再点击连接或切换执行器。"
+                            + (f"（未自动重启：{issue}）" if issue else "")
+                        )
+                        if allow_pending_reload:
+                            receipt.update(
+                                pending_desktop_reload=True,
+                                stage="desktop",
+                                method="reload",
+                                reason=pending_msg,
                             )
-                        for mode in modes:
+                            return None
+                        raise DshUnavailable(
+                            pending_msg,
+                            {
+                                "stage": "desktop",
+                                "method": "reload",
+                                "category": "desktop_reload_required",
+                            },
+                        )
+                    checked = modes
+                    if "agent" in modes and not status.get("standard_ready"):
+                        agent_failed("桌面未提供共享 Agent 所需的 standard 预设。")
+                        checked = ("chat",)
+                    for mode in checked:
+                        try:
                             await challenge(client, mode)
-                    finally:
-                        await client.close()
+                        except DshUnavailable as exc:
+                            if exc.details.get("category") != "desktop_check_not_found":
+                                if mode == "agent":
+                                    agent_failed(exc.message)
+                                    continue
+                                raise
+                            if (issue := await reload(client, restarted)) is None:
+                                return False
+                            if not issue:
+                                raise
+                            raise DshUnavailable(
+                                f"{exc.message}（未自动重启：{issue}）", exc.details
+                            ) from exc
+                    return True
+                finally:
+                    await client.close()
+
+            async def check():
+                nonlocal stage, method, modes
+                current()
+                if await Conversations.agent_entries():
+                    modes = ("chat", "agent")
+                stage, method = "callback", "listen"
+                await cls.listen()
+                if settings.transport == "desktop":
+                    restarted = False
+                    while (result := await desktop(restarted)) is False:
+                        restarted = True
+                        receipt["desktop_restarted"] = True
+                    if result is None:
+                        return
                 else:
                     for mode in modes:
                         current()
                         stage, method = mode, "initialize"
-                        client = await SdkClient.ensure(settings, mode)
                         try:
-                            await challenge(client, mode)
-                        finally:
-                            await client.close()
-                stage, method = "entry", "entries"
-                await entries()
+                            client = await SdkClient.ensure(settings, mode)
+                            try:
+                                await challenge(client, mode)
+                            finally:
+                                await client.close()
+                        except DshUnavailable as exc:
+                            if mode != "agent":
+                                raise
+                            agent_failed(exc.message)
                 current()
                 receipt["verified"] = True
 
             try:
-                await asyncio.wait_for(check(), 100)
+                await asyncio.wait_for(check(), 240 if settings.auto_restart else 100)
                 record_result = True
             except (Exception, RunInterrupted) as exc:
                 details = getattr(exc, "details", {})
@@ -426,7 +480,10 @@ class DshConnection:
             finally:
                 if record_result:
                     receipt["checked_at"] = int(time.time())
-                    cls._last[settings.transport] = settings, receipt
+                    cls._last.pop(key := settings.model_dump_json(), None)
+                    cls._last[key] = receipt
+                    while len(cls._last) > 4:
+                        cls._last.pop(next(iter(cls._last)))
             return receipt.copy()
 
     @classmethod
@@ -445,8 +502,12 @@ class DshConnection:
                         "ai_chat"
                     )
                 ):
+                    settings = dsh_settings()
                     await cls.verify(
-                        dsh_settings(), startup=True, configure_desktop=False
+                        settings,
+                        track_current=True,
+                        configure_desktop=settings.transport == "desktop"
+                        and settings.auto_restart,
                     )
             except (Exception, RunInterrupted) as exc:
                 details = getattr(exc, "details", {})
@@ -467,13 +528,47 @@ class DshConnection:
                 cls._startup = asyncio.create_task(warmup())
 
     @classmethod
+    def repair(cls) -> None:
+        """运行中发现桌面未加载当前接入组件时，在后台重新写入配置并按需重启桌面"""
+        from zhenxun.builtin_plugins.ai_chat._runner import agent_runner, dsh_settings
+
+        settings = dsh_settings()
+        if (
+            cls._closing
+            or not settings.auto_restart
+            or settings.transport != "desktop"
+            or agent_runner() != "dsh"
+            or (cls._repair and not cls._repair.done())
+            or time.monotonic() - cls._repaired_at < cls.REPAIR_COOLDOWN
+        ):
+            return
+        cls._repaired_at = time.monotonic()
+
+        async def run():
+            try:
+                receipt = await cls.verify(
+                    settings, track_current=True, configure_desktop=True
+                )
+                if receipt.get("desktop_restarted"):
+                    logger.info("DSH 桌面已自动重新加载接入组件", "dsh")
+            except (Exception, RunInterrupted) as exc:
+                logger.warning(
+                    f"DSH 桌面接入自动修复未完成："
+                    f"{getattr(exc, 'message', type(exc).__name__)}",
+                    "dsh",
+                )
+
+        cls._repair = asyncio.create_task(run())
+
+    @classmethod
     async def close(cls):
         """撤销启动预检并释放本轮生命周期的回调入口。"""
         cls._closing = True
-        if cls._startup:
-            cls._startup.cancel()
-            await asyncio.gather(cls._startup, return_exceptions=True)
-            cls._startup = None
+        for task in (cls._startup, cls._repair):
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        cls._startup = cls._repair = None
         async with cls._lock:
             if cls._server and cls._serving:
                 cls._server.should_exit = True

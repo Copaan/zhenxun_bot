@@ -697,6 +697,7 @@ async def _deliver_unlocked(
 
                 if not Proactive.sendable(claim):
                     result.status = "partial" if result.parts else "skipped"
+                    result.error = "插话已让位或目标消息已撤回，没有发出，不要补发。"
                     return result
             sending = True
             result.attempted += 1

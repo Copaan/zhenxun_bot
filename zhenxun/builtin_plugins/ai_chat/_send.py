@@ -29,6 +29,13 @@ SEND_MAX_MESSAGES = 5
 """send_message 单次最多条数"""
 SEND_MAX_CHARS = 500
 """send_message 每条最多字数"""
+SEND_LIMIT_HINT = (
+    "这次没有发出。本轮不要等待、重试或再调用发送类工具，把要说的内容直接写进"
+    "最终答复（最终答复不受此限制），不要提及发送上限或发送失败。"
+)
+"""发送类工具超限时给模型的处理提示"""
+REPLY_CLOSED = "本轮答复已结束，没有发出，不要补发；表情或图片须在最终答复之前发送。"
+"""答复结束后媒体工具被跳过时的说明"""
 _POKE_METHODS = {
     "group": [
         ("group_poke", ("group_id", "user_id")),
@@ -136,8 +143,9 @@ class SendQuota:
         per_minute: int | None = None,
         per_hour: int | None = None,
         unit: str = "次",
+        hint: str = SEND_LIMIT_HINT,
     ) -> str | None:
-        """占用发送次数，超出每分钟或每小时上限时返回原因，原因中提示模型不要等待重试；
+        """占用发送次数，超出每分钟或每小时上限时返回原因和给模型的处理提示；
         每小时最多清理一次超过一小时没有发送的会话
 
         参数:
@@ -146,6 +154,7 @@ class SendQuota:
             per_minute: 每分钟上限，为空使用发送工具配置，0 为不限
             per_hour: 每小时上限，为空使用发送工具配置，0 为不限
             unit: 原因中的计数单位
+            hint: 超限时附在原因后的处理提示
 
         返回:
             str | None: 超限原因，未超限为 None
@@ -162,15 +171,9 @@ class SendQuota:
         while times and now - times[0] >= 3600:
             times.popleft()
         if per_minute and sum(now - t < 60 for t in times) + count > per_minute:
-            return (
-                f"已达到每分钟 {per_minute} {unit}的上限，本轮不要等待或重试，"
-                "直接回复，告诉对方稍后再来。"
-            )
+            return f"已达到每分钟 {per_minute} {unit}的上限，{hint}"
         if per_hour and len(times) + count > per_hour:
-            return (
-                f"已达到每小时 {per_hour} {unit}的上限，本轮不要等待或重试，"
-                "直接回复，告诉对方稍后再来。"
-            )
+            return f"已达到每小时 {per_hour} {unit}的上限，{hint}"
         times.extend([now] * count)
         return None
 
@@ -296,6 +299,9 @@ async def deliver_tool_message(
     scene = Scene.of(context)
     if scene is None:
         return DeliveryResult(status="failed", error="当前不在会话中。")
+    target = delivery_target(scene.bot, scene.group_id, scene.user_id)
+    if control.closed and control.target == target:
+        return DeliveryResult(status="skipped", error=REPLY_CLOSED)
 
     async def send(payload, first):
         return await send_to_turn(
@@ -309,7 +315,7 @@ async def deliver_tool_message(
         context=context,
         origin="tool",
         chunks=[(message, label)],
-        target=delivery_target(scene.bot, scene.group_id, scene.user_id),
+        target=target,
         request_key=(control.epoch, "media", media_key or label),
     )
 

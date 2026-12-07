@@ -1141,7 +1141,6 @@ async def _verify_dsh_change(current, content, payload):
         return await DshConnection.verify(
             settings,
             configure_desktop=payload.verify_dsh and settings.transport == "desktop",
-            enforce_entries=target_is_dsh,
             allow_pending_reload=not target_is_dsh,
         )
     except DshUnavailable as exc:

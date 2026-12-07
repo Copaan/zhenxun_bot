@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -192,6 +193,122 @@ def desktop_endpoints() -> list[DesktopEndpoint]:
         except (psutil.Error, OSError, ValueError):
             continue
     return endpoints
+
+
+def _desktop_main(process: psutil.Process) -> psutil.Process:
+    """从监听进程向上找到桌面主进程（同名进程链最顶端的 Electron 主进程）。"""
+    current = process
+    for _ in range(4):
+        parent = current.parent()
+        if parent is None or parent.name().casefold() != _DESKTOP_EXE.casefold():
+            break
+        current = parent
+    if (
+        current.name().casefold() != _DESKTOP_EXE.casefold()
+        or any(arg.startswith("--type=") for arg in current.cmdline()[1:])
+        or current.environ().get("ELECTRON_RUN_AS_NODE")
+    ):
+        raise DshUnavailable("未找到 DSH 桌面主进程，未自动重启。")
+    return current
+
+
+def _relaunch(
+    identity: tuple[int, float], before_stop: Callable[[], None] | None = None
+) -> tuple[Path, set[int]]:
+    """结束桌面进程树，再以原命令行、工作目录与环境变量重新打开桌面
+
+    参数:
+        identity: 当前监听进程的 PID 与创建时间
+        before_stop: 结束进程前的最后确认，抛出异常即放弃重启
+
+    返回:
+        tuple[Path, set[int]]: 桌面可执行文件与已结束的进程 PID
+    """
+    import subprocess
+
+    try:
+        process = psutil.Process(identity[0])
+        if abs(process.create_time() - identity[1]) > 1:
+            raise DshUnavailable("桌面进程已变化，未自动重启。")
+        main = _desktop_main(process)
+        command, cwd, env = main.cmdline(), main.cwd(), main.environ()
+        executable = Path(main.exe()).resolve()
+        tree = [main, *main.children(recursive=True)]
+    except psutil.AccessDenied as exc:
+        raise DshUnavailable(
+            "无权读取 DSH 桌面的启动信息（Bot 与桌面可能不是同一用户运行），"
+            "请手动重启桌面。"
+        ) from exc
+    except psutil.Error as exc:
+        raise DshUnavailable("桌面进程已退出，请重新打开桌面。") from exc
+    if not command or not _installed(executable):
+        raise DshUnavailable("无法确认 DSH 桌面的安装位置，未自动重启。")
+    if os.getpid() in {item.pid for item in tree}:
+        raise DshUnavailable("Bot 运行在 DSH 桌面进程内，未自动重启，请手动重启。")
+    if before_stop:
+        before_stop()
+    for item in tree:
+        try:
+            item.terminate()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(tree, timeout=10)
+    for item in alive:
+        try:
+            item.kill()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(alive, timeout=5)
+    if alive:
+        raise DshUnavailable("DSH 桌面进程未能退出，请手动重启桌面。")
+    options: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen(
+                command,
+                creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                **options,
+            )
+        except OSError:
+            subprocess.Popen(command, creationflags=flags, **options)
+    else:
+        subprocess.Popen(command, start_new_session=True, **options)
+    return executable, {item.pid for item in tree}
+
+
+async def restart_desktop(
+    identity: tuple[int, float],
+    timeout: float = 90,
+    before_stop: Callable[[], None] | None = None,
+) -> None:
+    """重启桌面并等待同一安装重新提供桌面协议；调用方须先确认桌面空闲
+
+    参数:
+        identity: 当前监听进程的 PID 与创建时间
+        timeout: 等待新桌面就绪的秒数
+        before_stop: 结束进程前的最后确认，抛出异常即放弃重启
+    """
+    executable, stopped = await asyncio.to_thread(_relaunch, identity, before_stop)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        endpoints = [
+            e
+            for e in await asyncio.to_thread(desktop_endpoints)
+            if e.executable == executable and e.identity[0] not in stopped
+        ]
+        for endpoint in endpoints:
+            if await asyncio.to_thread(_probe_dsh_http, endpoint.url):
+                return
+    raise DshUnavailable("DSH 桌面重启后未在限定时间内就绪，请检查桌面窗口。")
 
 
 def _probe_dsh_http(url: str) -> bool:
@@ -515,16 +632,34 @@ class DesktopClient:
                     # 远端原文可能包含用户内容、路径或凭据，只记录固定类别。
                     message = str((result.get("error") or {}).get("message", ""))
                     categories = {
-                        "Unowned Zhenxun session": "session_owner",
-                        "Expired or mismatched Zhenxun run": "run_mismatch",
-                        "Invalid authorization target": "callback_target",
-                        "Zhenxun authorization unavailable": "callback_failed",
-                        "Unverified Zhenxun model transport": "model_provider",
-                        "Zhenxun tool manifest mismatch": "tool_manifest",
+                        "Unowned Zhenxun session": (
+                            "session_owner",
+                            "桌面没有按真寻指定的会话创建，目标会话已存在且不可复用",
+                        ),
+                        "Expired or mismatched Zhenxun run": (
+                            "run_mismatch",
+                            "本轮授权已过期或与会话不匹配",
+                        ),
+                        "Invalid authorization target": (
+                            "callback_target",
+                            "守卫回调地址无效",
+                        ),
+                        "Zhenxun authorization unavailable": (
+                            "callback_failed",
+                            "守卫无法向真寻确认本轮授权",
+                        ),
+                        "Unverified Zhenxun model transport": (
+                            "model_provider",
+                            "桌面模型提供方未通过校验",
+                        ),
+                        "Zhenxun tool manifest mismatch": (
+                            "tool_manifest",
+                            "桌面工具清单与真寻不一致",
+                        ),
                     }
-                    category = next(
+                    category, reason = next(
                         (v for k, v in categories.items() if k in message),
-                        "rpc_rejected",
+                        ("rpc_rejected", "桌面拒绝了请求"),
                     )
                     safe_code = (
                         code
@@ -532,7 +667,7 @@ class DesktopClient:
                         else "unknown"
                     )
                     raise DshUnavailable(
-                        f"桌面拒绝 {method}（{safe_code}，{category}）。",
+                        f"桌面拒绝 {method}：{reason}（{safe_code}，{category}）。",
                         {"method": method, "category": category, "stage": "rpc"},
                     )
                 if method == "session/projections" and "value" not in result:
@@ -639,7 +774,7 @@ class DesktopClient:
 
         try:
             return await asyncio.wait_for(drain(), 9)
-        except (Exception, asyncio.CancelledError, RunInterrupted):
+        except (Exception, RunInterrupted):
             return "unknown"
 
     async def close(self):

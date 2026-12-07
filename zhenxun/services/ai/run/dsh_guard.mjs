@@ -7,10 +7,6 @@ import { fileURLToPath } from 'node:url'
 export const name = 'zhenxun-desktop-guard'
 export const inject = ['tools', 'agentDefaultModel']
 
-const TOOL_NAMES = {
-  chat: [],
-  agent: ['ask_user_question', 'zx_list', 'zx_read', 'zx_write']
-}
 const RETRY_DELAYS = [2000, 5000, 10000, 20000]
 const RETRY_CODES = new Set(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
 
@@ -29,14 +25,13 @@ export async function checkConnection(args, revision) {
 }
 
 /** 桥接工具只在匹配的 Agent、运行和轮次内有效。 */
-export function chatTools(ctx, desktopChat = false, recordWarning) {
+export function chatTools(ctx, desktopChat = false) {
   const active = new WeakMap()
   function warnTools(kind, turn, groups) {
     const names = Object.fromEntries(Object.entries(groups).map(([key, values]) =>
       [key, values.filter(name => typeof name === 'string').slice(0,64).map(name => name.slice(0,120))]))
     const warning = 'Zhenxun tool ' + kind + ': ' + JSON.stringify({turn, ...names})
     ctx.logger.warn(warning)
-    recordWarning?.(warning)
   }
   /** 结束动作只接受本批唯一请求，并核对其他调用的真实结果。 */
   function checkFinal(agent, state, name, args, callId) {
@@ -331,14 +326,14 @@ async function installForwardingRetry(ctx, config, revision) {
   }, { prepend: true })
 }
 
-/** 为真寻预设绑定当前运行、逐次授权及有限工作目录工具。 */
+/** 为真寻聊天预设绑定当前运行并逐次授权。 */
 export async function apply(ctx, config) {
   if (!path.isAbsolute(config.root)) throw new Error('Invalid Zhenxun integration root')
   const revision = createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url))).digest('hex')
   if (config.mode === 'bridge') return installForwardingRetry(ctx, config, revision)
-  if (!TOOL_NAMES[config.mode]) throw new Error('Invalid Zhenxun preset')
+  if (config.mode !== 'chat') throw new Error('Invalid Zhenxun preset')
   const approved = new WeakSet()
-  const bridge = chatTools(ctx, config.mode === 'chat')
+  const bridge = chatTools(ctx, true)
   bindDesktopInput(ctx, config, bridge, false)
   const runs = new WeakMap()
 
@@ -348,10 +343,10 @@ export async function apply(ctx, config) {
     if (lease.sessionId !== agent.id || lease.mode !== config.mode || lease.expires <= Date.now() / 1000 || path.resolve(lease.cwd) !== path.resolve(agent.session.header.cwd || '')) throw new Error('Expired or mismatched Zhenxun run')
     const url = new URL(lease.authorize)
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/zhenxun/api/ai/dsh/authorize' || url.search || url.username || url.password) throw new Error('Invalid authorization target')
-    const names = bridge.verify(agent, TOOL_NAMES[config.mode])
+    const names = bridge.verify(agent, [])
     let run = runs.get(agent)
     if (!run || run.id !== lease.runId) {
-      run = { id: lease.runId, model: { ...(lease.modelSelection || ctx.agentDefaultModel.currentSelection()) }, writes: new Map(), uncertain: false }
+      run = { id: lease.runId, model: { ...(lease.modelSelection || ctx.agentDefaultModel.currentSelection()) }, uncertain: false }
       runs.set(agent, run)
       if (!lease.modelSelection) agent.model.select(run.model)
     }
@@ -371,7 +366,7 @@ export async function apply(ctx, config) {
   }
 
   ctx.on('agent/created', async ({ agent, signal }) => {
-    agent.ctx.tools.restrict({ allow: TOOL_NAMES[config.mode] })
+    agent.ctx.tools.restrict({ allow: [] })
     await authorize(agent, undefined, signal)
   })
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -391,7 +386,7 @@ export async function apply(ctx, config) {
     return next()
   }, { prepend: true })
   ctx.tools.guard(exec => {
-    if (!approved.has(exec) || !(TOOL_NAMES[config.mode].includes(exec.name) || bridge.has(exec.agent,exec.name))) return 'Zhenxun tool authorization required'
+    if (!approved.has(exec) || !bridge.has(exec.agent,exec.name)) return 'Zhenxun tool authorization required'
   })
   ctx.on('tools/execute', async (exec, next) => {
     await authorize(exec.agent, executionName(exec), exec.signal)
@@ -401,76 +396,5 @@ export async function apply(ctx, config) {
   function executionName(exec) {
     if (exec.name === 'web_search' && bridge.nativeSearch(exec.agent)) return exec.name
     return bridge.has(exec.agent,exec.name) ? undefined : exec.name
-  }
-
-  async function inside(root, relative, writing = false) {
-    if (typeof relative !== 'string' || path.isAbsolute(relative) || relative.includes(':') || relative.split(/[\\/]/).some(p => p === '..' || p.startsWith('.'))) throw new Error('Only visible relative workspace paths are allowed')
-    const base = await fs.realpath(root)
-    const target = path.resolve(base, relative || '.')
-    if (target !== base && !target.startsWith(base + path.sep)) throw new Error('Path outside workspace')
-    const parts = path.relative(base, target).split(path.sep).filter(Boolean)
-    let cursor = base
-    for (let i = 0; i < parts.length; i++) {
-      cursor = path.join(cursor, parts[i])
-      try {
-        if ((await fs.lstat(cursor)).isSymbolicLink()) throw new Error('Workspace links are not allowed')
-      } catch (error) {
-        if (error.code !== 'ENOENT' || !writing || i !== parts.length - 1) throw error
-      }
-    }
-    return target
-  }
-
-  function register(name, description, properties, required, execute) {
-    ctx.tools.register({
-      name, description,
-      parameters: { type: 'object', properties, required, additionalProperties: false },
-      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-      timeoutMs: 10000,
-      execute
-    })
-  }
-  if (config.mode === 'agent') {
-    const file = { type: 'string', description: 'Relative path in this owner workspace' }
-    register('zx_list', 'List files in your isolated workspace. No host or other session access.', { path: file }, ['path'], async (args, exec) => {
-      const { lease } = await authorize(exec.agent, exec.name, exec.signal)
-      const target = await inside(lease.cwd, args.path)
-      const entries = await fs.readdir(target, { withFileTypes: true })
-      exec.signal.throwIfAborted()
-      return entries.filter(e => !e.name.startsWith('.') && !e.isSymbolicLink()).slice(0, 200).map(e => e.name + (e.isDirectory() ? '/' : '')).join('\n')
-    })
-    register('zx_read', 'Read a text file in your isolated workspace (maximum 128 KiB).', { path: file }, ['path'], async (args, exec) => {
-      const { lease } = await authorize(exec.agent, exec.name, exec.signal)
-      const target = await inside(lease.cwd, args.path)
-      if ((await fs.stat(target)).size > 131072) throw new Error('File too large')
-      const value = await fs.readFile(target, { encoding: 'utf8', signal: exec.signal })
-      exec.signal.throwIfAborted()
-      return value
-    })
-    register('zx_write', 'Write a text file in your isolated workspace (maximum 128 KiB). Never writes outside it.', { path: file, text: { type: 'string' } }, ['path', 'text'], async (args, exec) => {
-      const { lease, run } = await authorize(exec.agent, exec.name, exec.signal)
-      if (typeof args.text !== 'string' || Buffer.byteLength(args.text) > 131072) throw new Error('Invalid text size')
-      const target = await inside(lease.cwd, args.path, true)
-      const operation = createHash('sha256').update(JSON.stringify([target, args.text])).digest('hex')
-      if (run.uncertain) throw new Error('Previous write result unknown; cannot replay')
-      if (run.writes.has(operation)) return run.writes.get(operation)
-      const temporary = path.join(path.dirname(target), '.zx-' + randomUUID())
-      run.uncertain = true
-      try {
-        await fs.writeFile(temporary, args.text, { flag: 'wx', signal: exec.signal })
-        await authorize(exec.agent, exec.name, exec.signal)
-        exec.signal.throwIfAborted()
-        await fs.rename(temporary, target)
-        const result = 'Saved ' + args.path
-        run.writes.set(operation, result)
-        run.uncertain = false
-        return result
-      } catch (error) {
-        exec.agent.cancel({ kind: 'user' }, { keepInbox: true })
-        throw error
-      } finally {
-        await fs.unlink(temporary).catch(() => {})
-      }
-    })
   }
 }

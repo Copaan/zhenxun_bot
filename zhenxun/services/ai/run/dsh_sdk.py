@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from zhenxun.services.ai.core.exceptions import RunInterrupted
 from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 from zhenxun.services.launcher.lease import (
     registered_sdk_host,
+    same_birth,
     sdk_project,
     sdk_registration,
 )
@@ -288,6 +290,10 @@ class SdkClient:
         model = settings.sdk_model or (models[0] if models else "")
         if not model or model not in models:
             raise DshUnavailable("SDK 模型必须来自该提供商已启用的模型列表。")
+        if settings.sdk_thinking and not re.fullmatch(
+            r"[a-zA-Z0-9_-]{1,32}", settings.sdk_thinking
+        ):
+            raise DshUnavailable("新会话思考等级只能是字母、数字、下划线或连字符。")
         executable = shutil.which(settings.sdk_bin) or settings.sdk_bin
         if not executable or not Path(executable).expanduser().is_file():
             raise DshUnavailable(
@@ -336,7 +342,7 @@ class SdkClient:
                 proc = psutil.Process(spawn[0])
                 if (
                     proc.is_running()
-                    and proc.create_time() == spawn[1]
+                    and same_birth(proc, spawn[1])
                     and registered_sdk_host(proc, boot=boot, home=home)
                 ):
                     cls._owned[home] = (boot, proc.pid, proc.create_time())
@@ -389,8 +395,8 @@ class SdkClient:
             if (
                 not self.project_owned
                 and status.get("connection_revision") == 10
-                and (status.get("boot"), status.get("pid"), process.create_time())
-                == self.identity
+                and (status.get("boot"), status.get("pid")) == self.identity[:2]
+                and same_birth(process, self.identity[2])
                 and self.home == home == home.resolve()
                 and Path(process.cwd()).resolve() == home
                 and script == Path(__file__).resolve().with_name("dsh_sdk_host.py")
@@ -855,6 +861,21 @@ class SdkClient:
         home = str(cls.home_for(settings))
         if binding.get("sdk_home") not in {None, home}:
             raise DshUnavailable("SDK home 已变化，请显式选择此后端的会话。")
+        recorded = binding.get("permission")
+        if (
+            binding["mode"] == "agent"
+            and binding["created"]
+            and (
+                recorded != settings.permission
+                if recorded
+                else not binding.get("inherited")
+            )
+        ):
+            # SDK 会话沿用创建时的权限，修改设置不会改变已有会话。
+            raise DshUnavailable(
+                "Agent 权限设置已修改，此会话仍按创建时的权限运行，未提交问题；"
+                "请发送 /new 新建会话后使用新权限。"
+            )
         client = await cls.ensure(
             settings, binding["mode"], deadline=context.run.budget.get("deadline")
         )
@@ -933,6 +954,11 @@ class SdkClient:
                 home_identity=DshControl.home_identity(client),
                 quarantined=None,
                 inflight=turn.inflight(),
+                **(
+                    {"permission": settings.permission}
+                    if binding["mode"] == "agent" and not binding["created"]
+                    else {}
+                ),
             )
         client.context = context
         client.run_id = context.run.run_id

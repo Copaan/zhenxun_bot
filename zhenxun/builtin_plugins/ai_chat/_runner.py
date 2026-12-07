@@ -244,15 +244,14 @@ async def dsh_mode(context: RunContext, persona: AIPersona | None) -> str:
     """从当前来源、超管授权、Agent 开关和人设确定桌面权限上限。"""
     from ._agent import AgentCapability
 
-    enabled = dsh_settings().allow_tools and (
-        persona is None or persona.tools is None or "agent" in persona.tools
-    )
     if not context.state.get("_personal_scene"):
         return "chat"
+    enabled = persona is None or persona.tools is None or "agent" in persona.tools
     if enabled and await AgentCapability().active(context):
         return "agent"
     raise LLMException(
-        "本入口仍为共享 Agent；当前 DSH 权限或人设不允许运行，未转为普通聊天。"
+        "本入口仍为共享 Agent；当前身份或人设不允许运行 Agent，"
+        "可发送 /agent off 恢复普通聊天。"
     )
 
 
@@ -635,6 +634,14 @@ async def _run_dsh(
                 from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
                 error = as_timeout(context, error)
+                if (
+                    isinstance(error, DshUnavailable)
+                    and (error.details or {}).get("category")
+                    == "desktop_reload_required"
+                ):
+                    from zhenxun.services.ai.run.dsh_connection import DshConnection
+
+                    DshConnection.repair()
                 if allow_fallback and should_fallback_to_local(
                     dsh_settings(), binding["mode"], context, error
                 ):
@@ -856,7 +863,7 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
                 settings,
                 owner,
                 mode=mode,
-                prepare=mode == "agent" and settings.allow_tools,
+                prepare=mode == "agent",
             )
         except DshUnavailable:
             return "暂无法读取 DSH 会话列表，请检查宿主连接。"
@@ -879,7 +886,7 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
                         settings,
                         owner,
                         mode=mode,
-                        prepare=mode == "agent" and settings.allow_tools,
+                        prepare=mode == "agent",
                     )
                 except DshUnavailable as exc:
                     raise ValueError(
@@ -908,12 +915,7 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
             authorize=authorize_choice,
         )
         if action == "new":
-            note = (
-                "（操作对象：本群普通对话）"
-                if group and context.state.get("_personal_scene")
-                else ""
-            )
-            return f"已新建会话 {selected['remote_id']}（旧对话和长期记忆保留）。{note}"
+            return f"已新建会话 {selected['remote_id']}（旧对话和长期记忆保留）。"
         return f"已切换到会话 {selected['remote_id']}（原历史与模型设置保留）。"
     if not current:
         raise ValueError("当前没有关联的 DSH 会话，请先新建（/new）或查看列表（/ls）。")

@@ -183,6 +183,7 @@ class StickerToolkit(BaseToolkit):
             int(Config.get_config(MODULE, "STICKER_PER_MINUTE") or 0),
             int(Config.get_config(MODULE, "STICKER_PER_HOUR") or 0),
             unit="张",
+            hint="本轮不要等待或重试，直接回复，告诉对方稍后再来。",
         ):
             return (f"剩下的图片没有收藏：{reason}" if many else reason), "limited"
         try:

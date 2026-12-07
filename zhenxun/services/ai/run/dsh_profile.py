@@ -273,11 +273,14 @@ def desktop_profile(home: Path, entries: tuple[dict, dict], *, write=False) -> d
                     f.flush()
                     os.fsync(f.fileno())
                 if raw is not None:
-                    with tempfile.NamedTemporaryFile(
-                        dir=profile, prefix="cordis.patch.", suffix=".bak", delete=False
-                    ) as saved:
-                        saved.write(raw)
-                        backup = saved.name
+                    backup = str(profile / "cordis.patch.yml.bak")
+                    # 备份只保留第一次接管前的原始文件。
+                    if not Path(backup).exists():
+                        with tempfile.NamedTemporaryFile(
+                            dir=profile, suffix=".tmp", delete=False
+                        ) as saved:
+                            saved.write(raw)
+                        os.replace(saved.name, backup)
                 if _read(path) != raw:
                     raise DshUnavailable("桌面配置已被其他程序修改，请刷新后重试。")
                 os.replace(temporary, path)

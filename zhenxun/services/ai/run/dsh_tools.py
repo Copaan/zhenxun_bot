@@ -21,13 +21,7 @@ IMAGE_LIMIT = 8 * 1024 * 1024
 """单次工具结果中图片的总大小上限"""
 RESULT_LIMIT = 16 * 1024 * 1024
 """一轮内桥接工具结果的总大小上限"""
-EXECUTOR_TOOL_NAMES = {
-    "run_code",
-    "ask_user_question",
-    "zx_list",
-    "zx_read",
-    "zx_write",
-}
+EXECUTOR_TOOL_NAMES = {"run_code", "ask_user_question"}
 """执行端保留或自带的工具名，同名工具不桥接"""
 
 

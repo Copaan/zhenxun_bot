@@ -7,14 +7,13 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from zhenxun.services.ai.run.dsh import DshRuntime, DshSessions, DshSettings
-from zhenxun.services.ai.run.dsh_connection import DshConnection, callback_router
+from zhenxun.services.ai.run.dsh_connection import DshConnection
 from zhenxun.services.ai.run.dsh_install import SdkInstallError, sdk_installer
 
 from ....base_model import Result
 from ....utils import authentication
 
 router = APIRouter()
-router.include_router(callback_router)
 
 
 class DshInstallAction(BaseModel):
@@ -148,7 +147,7 @@ async def desktop_sessions(
     settings = dsh_settings()
     list_error = None
     try:
-        items = await DshControl.list(settings, owner, prepare=settings.allow_tools)
+        items = await DshControl.list(settings, owner, prepare=True)
     except (DshUnavailable, RunInterrupted):
         items = []
         list_error = "已有会话列表暂不可读；新建会话将单独核验。"
