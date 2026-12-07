@@ -49,6 +49,8 @@ DSH_PATH = DATA_PATH / "ai" / "dsh"
 BOOT_ID = uuid.uuid4().hex
 INTEGRATION = Path(__file__).with_name("dsh_guard.mjs")
 PRESETS = {"chat": "zhenxun-chat"}
+MODES = ("chat", "agent")
+"""DSH 会话模式"""
 Approver = Callable[[str, str], Awaitable[bool]]
 Asker = Callable[[str], Awaitable[str]]
 
@@ -154,7 +156,7 @@ class DshSessions:
             if (
                 not isinstance(item, dict)
                 or item.get("owner") != key
-                or item.get("mode") not in PRESETS
+                or item.get("mode") not in MODES
                 or type(item.get("revision")) is not int
                 or not re.fullmatch(
                     r"[a-zA-Z0-9_-]{1,128}", str(item.get("remote_id", ""))
@@ -350,7 +352,7 @@ class DshSessions:
         target_records: list | None = None,
     ) -> dict:
         """按可信所有者和模式切换映射，普通聊天只复用自身记录。"""
-        if mode not in PRESETS:
+        if mode not in MODES:
             raise DshUnavailable("未知的 DSH 模式。")
         owner = (
             previous["owner"]
