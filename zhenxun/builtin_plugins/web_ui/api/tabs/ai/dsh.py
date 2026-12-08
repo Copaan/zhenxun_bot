@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from zhenxun.services.ai.run.dsh import DshRuntime, DshSettings
 from zhenxun.services.ai.run.dsh_connection import DshConnection
 from zhenxun.services.ai.run.dsh_install import SdkInstallError, sdk_installer
+from zhenxun.services.log import logger
 
 from ....base_model import Result
 from ....utils import authentication
@@ -261,16 +262,22 @@ async def _with_sessions(settings: DshSettings, status: dict) -> Result:
     status["last_check"] = DshConnection.last_check(settings)
     try:
         from zhenxun.models.ai_chat_conversation import AIChatConversation
+        from zhenxun.models.ai_chat_scene import AIChatScene
         from zhenxun.models.ai_persona import AIPersona
         from zhenxun.services.ai.run.session import session_manager
 
         status["sessions"] = await DshBindings.active(settings.transport)
         conversations = {
-            session_id: (name, archived)
-            for session_id, name, archived in await AIChatConversation.filter(
+            session_id: (name, archived, scene_id)
+            for session_id, name, archived, scene_id in await AIChatConversation.filter(
                 session_id__in=[item["local_id"] for item in status["sessions"]]
-            ).values_list("session_id", "name", "archived")
+            ).values_list("session_id", "name", "archived", "scene_id")
         }
+        currents = dict(
+            await AIChatScene.filter(
+                scene_id__in={scene for _, _, scene in conversations.values()}
+            ).values_list("scene_id", "current_id")
+        )
         persona_ids = {
             int(tail)
             for item in status["sessions"]
@@ -282,10 +289,12 @@ async def _with_sessions(settings: DshSettings, status: dict) -> Result:
             if persona_ids
             else {}
         )
+        order: dict[str, int] = {}
         for item in status["sessions"]:
-            name, archived = conversations.get(item["local_id"], (None, False))
-            if name is None and item["local_id"].startswith("webui_console:"):
-                tail = item["local_id"].split(":", 1)[1]
+            local_id = item["local_id"]
+            name, archived, scene = conversations.get(local_id, (None, False, None))
+            if name is None and local_id.startswith("webui_console:"):
+                tail = local_id.split(":", 1)[1]
                 name = (
                     "默认人设"
                     if tail == "default"
@@ -294,6 +303,12 @@ async def _with_sessions(settings: DshSettings, status: dict) -> Result:
                     else tail
                 )
             item["name"], item["archived"] = name, archived
+            item["current"] = (
+                currents.get(scene) == local_id
+                if scene
+                else local_id.startswith("webui_console:")
+            )
+            item["_order"] = order.setdefault(scene or local_id, len(order))
             reason, label, actions = (
                 await DshControl.inspect(settings, item, item["mode"], clients=clients)
                 if status.get("connected")
@@ -308,8 +323,12 @@ async def _with_sessions(settings: DshSettings, status: dict) -> Result:
             active = session_manager.runs.get(run_id)
             item["local_running"] = bool(active and not active[1].done())
             item["stop_state_label"] = label
+        status["sessions"].sort(
+            key=lambda item: (item.pop("_order"), not item["current"])
+        )
         status["mapping_trusted"] = True
-    except Exception:
+    except Exception as e:
+        logger.error("读取 DSH 会话绑定失败", "DSH", e=e)
         status["sessions"] = []
         status["mapping_trusted"] = False
         status["reason"] = "会话绑定读取失败，请检查数据库连接。"

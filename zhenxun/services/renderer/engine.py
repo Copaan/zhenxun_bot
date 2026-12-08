@@ -783,7 +783,7 @@ class BlitzEngine(BaseScreenshotEngine):
         return max(math.ceil(bottom), job.min_height, 1)
 
     def _layout(self, job: _RenderJob) -> Any:
-        """按渲染参数排版页面，用于测量元素布局
+        """按渲染参数和渲染倍率排版页面，用于测量元素布局
 
         参数:
             job: 渲染参数
@@ -795,6 +795,7 @@ class BlitzEngine(BaseScreenshotEngine):
             job.html,
             width=job.width,
             height=max(job.min_height, 1),
+            scale=job.scale,
             **self._options(job),
         )
 

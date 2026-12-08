@@ -209,10 +209,6 @@ async def _withdraw(bot: Bot, state: T_State):
     if claim := Proactive.active(bot, group):
         if row := claim.watching.get(message_id):
             row.withdrawn = True
-        for rows in claim.quotes.values():
-            for row in rows:
-                if row.message_id == message_id:
-                    row.withdrawn = True
 
 
 _chat_matcher = on_message(rule=_rule, priority=999, block=False)

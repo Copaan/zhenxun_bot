@@ -619,6 +619,22 @@ class DshBindings:
         return len(rows)
 
     @staticmethod
+    async def active(transport: str, *, running: bool = False) -> list[dict]:
+        """读取指定接入方式下仍然打开的绑定，最近更新的在前
+
+        参数:
+            transport: 接入方式
+            running: 是否只返回有在途远端运行的绑定
+
+        返回:
+            list[dict]: 绑定视图
+        """
+        query = AIDshBinding.filter(transport=transport, open_key__isnull=False)
+        if running:
+            query = query.filter(run_id__isnull=False)
+        return [view(row) for row in await query.order_by("-updated_at")]
+
+    @staticmethod
     async def claimed(transport: str, remote_ids: list[str]) -> dict[str, AIDshBinding]:
         """批量读取远端会话的绑定
 
