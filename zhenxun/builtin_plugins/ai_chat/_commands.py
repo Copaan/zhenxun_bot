@@ -23,11 +23,6 @@ from ._agent import bind_source
 from ._data_source import AIChatManager
 from ._sessions import Conversations
 
-AGENT_PRIVATE = (
-    "群会话请用 /ai ls、/ai new 等普通会话命令；"
-    "实例共享 Agent 请在私聊或管理控制台操作。"
-)
-
 
 class CommandDenied(ValueError):
     """权限不足；群聊中未 @ Bot 的控制命令被拒绝时不回复"""
@@ -48,7 +43,7 @@ async def command_help(
     section: str = "",
     *,
     scope: str = "",
-    personal_in_group: bool = False,
+    personal: bool = False,
 ) -> str:
     """按当前身份、场景和执行器展示简洁直观的命令帮助。"""
     admin = await PermissionUtils.check_superuser(context)
@@ -61,7 +56,6 @@ async def command_help(
         "super_group": admin and bool(group),
         "reset": reset,
         "history": history,
-        "local_history": history and runner == "local",
         "dsh": admin and runner == "dsh",
     }
     usages = {
@@ -79,14 +73,11 @@ async def command_help(
         from ._runner import dsh_settings
 
         sdk = dsh_settings().transport == "sdk"
+        can_edit_model = sdk and (personal or not group)
         overrides = {
-            "new": ["/new", "保留旧历史，新建 DSH 会话"],
-            "ls": ["/ls [页码]", "查看可切换的 DSH 会话列表"],
-            "switch": ["/switch <编号或ID>", "切换到指定 DSH 会话"],
-            "reset": ["/reset", "解除当前 DSH 会话关联（保留远端历史）"],
-            "archive": [
-                "/archive",
-                "解除当前 SDK 会话关联" if sdk else "归档并解除当前桌面会话关联",
+            "reset": [
+                "/reset",
+                "清空当前对话并解除 DSH 远端绑定（远端历史与长期记忆保留）",
             ],
             "provider": [
                 "/provider tts|stt [编号或名称|default] · /provider --inherit",
@@ -94,7 +85,9 @@ async def command_help(
             ],
             "model": [
                 "/model tts|stt [编号|名称|default]",
-                "切换语音模型（DSH 对话模型请用 /ai dsh model）",
+                "切换语音模型（查看或修改 SDK 会话模型请用 /ai dsh model）"
+                if can_edit_model
+                else "切换语音模型（查看 DSH 远端会话模型请用 /ai dsh model）",
             ],
             "memory": [
                 "/ai memory list|search <词>|add <内容>"
@@ -106,17 +99,32 @@ async def command_help(
             if key in usages:
                 usages[key] = value
         if "dsh" in usages:
-            if group:
+            if personal:
                 usages["dsh"] = [
-                    "/ai dsh status|model",
-                    "查看 DSH 连接状态或当前群模型",
+                    "/ai dsh status|ls|switch|model [值]|thinking [值]|mode"
+                    if sdk
+                    else "/ai dsh status|ls|switch|model|thinking|mode",
+                    (
+                        "查看状态、接入已有远端 Agent 会话，"
+                        "或调整空闲 SDK 会话的模型与思考等级"
+                    )
+                    if sdk
+                    else "查看状态、接入已有远端 Agent 会话，或查看当前桌面会话参数",
+                ]
+            elif group:
+                usages["dsh"] = [
+                    "/ai dsh status|model|thinking|mode",
+                    "查看 DSH 状态或当前群远端会话参数（只读）",
+                ]
+            elif sdk:
+                usages["dsh"] = [
+                    "/ai dsh status|model [值]|thinking [值]|mode",
+                    "查看 DSH 状态，或查看/修改空闲 SDK 会话的模型与思考等级",
                 ]
             else:
                 usages["dsh"] = [
-                    "/ai dsh status|model [值]|thinking [值]|mode",
-                    "查看状态，或调整空闲 SDK 会话的模型与思考等级"
-                    if sdk
-                    else "查看 DSH 连接状态及当前桌面会话参数",
+                    "/ai dsh status|model|thinking|mode",
+                    "查看 DSH 状态或当前桌面会话参数（只读）",
                 ]
     for name in ALIASES & usages.keys():
         if command_text("/" + name) is None:
@@ -152,10 +160,6 @@ async def command_help(
         f"分组帮助：{guide}",
         f"当前执行器：{_runner_label(runner)}" + (f"（{scope}）" if scope else ""),
     ]
-    if personal_in_group:
-        tail.append(
-            "提示：本群已开共享 Agent，聊天发往共享 Agent，会话命令作用于本群普通对话。"
-        )
     return "【AI 常用命令】\n" + "\n".join(featured) + "\n\n" + "\n".join(tail)
 
 
@@ -203,7 +207,7 @@ def select_number(key: tuple, items: list[tuple[str, str]], value: str | None):
 async def conversation_pairs(
     scene: str, current: str | None, archived: bool
 ) -> list[tuple[str, str]]:
-    """场景内的本地对话列表
+    """场景内的本地对话列表，新建的在前
 
     参数:
         scene: 场景标识
@@ -214,14 +218,8 @@ async def conversation_pairs(
         list[tuple[str, str]]: 对话 ID 与名称，当前对话带标记
     """
     items = await AIChatConversation.filter(scene_id=scene, archived=archived).order_by(
-        "id"
+        "-id"
     )
-    from zhenxun.services.ai.run import shared_agent
-
-    if scene == shared_agent.SCENE:
-        from ._shared_sessions import candidates
-
-        items.extend(await candidates(archived))
     return [
         (i.session_id, i.name + ("（当前）" if i.session_id == current else ""))
         for i in items
@@ -259,87 +257,145 @@ def native_model_status(settings, binding: dict | None) -> str:
     return text
 
 
-async def stop(context: RunContext, run_id: str = "") -> str:
-    """按发起人和场景停止运行；指定运行时不误停后来的请求。"""
-    from zhenxun.services.ai.run.dsh import DshSessions
+async def stop_runs(owns, receipt, run_id: str = "") -> tuple[list[bool], list[dict]]:
+    """停止归属发起人的本地运行，以及只剩原生在途收据的前台请求
+
+    参数:
+        owns: 判断本地运行上下文是否归属发起人
+        receipt: 判断原生绑定和运行记录（可能为空）是否归属发起人
+        run_id: 指定运行id，为空时停止全部归属运行
+
+    返回:
+        tuple[list[bool], list[dict]]: 本地运行是否收尾完成、原生前台停止结果
+
+    异常:
+        PermissionError: 指定的运行不属于发起人
+    """
+    from zhenxun.models.ai_agent_run import AIAgentRun
     from zhenxun.services.ai.run.dsh_control import DshControl
+    from zhenxun.services.ai.run.dsh_session import DshBindings
     from zhenxun.services.ai.run.session import session_manager
 
     from ._runner import dsh_settings
 
-    caller = context.run.caller
+    if run_id in session_manager.runs and not owns(session_manager.runs[run_id][0]):
+        raise PermissionError("不能停止不属于当前入口的运行。")
+    captured = [
+        (ident, active)
+        for ident, (active, task) in list(session_manager.runs.items())
+        if (not run_id or ident == run_id) and task and not task.done() and owns(active)
+    ]
+    completed = [await session_manager.stop(ident) for ident, _ in captured]
+    results = [
+        {
+            "state": active.run.operations.get("dsh", {}).get(
+                "stop",
+                "not_submitted" if active.run.phase == "queued" else "unknown",
+            )
+        }
+        for _, active in captured
+        if active.state.get("_dsh_binding")
+    ]
+    settings = dsh_settings()
+    captured_ids = {ident for ident, _ in captured}
+    for item in await DshBindings.active(settings.transport, running=True):
+        flight = item["inflight"].get("run_id")
+        if flight in captured_ids or (run_id and flight != run_id):
+            continue
+        row = await AIAgentRun.get_or_none(run_id=flight)
+        if receipt(item, row):
+            results.append(await DshControl.stop_owned(settings, dict(item), flight))
+    return completed, results
 
-    def within(active):
+
+async def stop(context: RunContext, run_id: str = "") -> str:
+    """按发起人和入口停止运行；指定运行时不误停后来的请求。"""
+    caller = context.run.caller
+    entry = context.state.get("_entry_scene")
+    superuser = await PermissionUtils.check_superuser(context)
+
+    def owns(active) -> bool:
         other = active.run.caller
-        return (
+        return bool(
             other
             and other.source == "qq"
             and (other.platform, other.bot_id, other.group_id)
             == (caller.platform, caller.bot_id, caller.group_id)
             and other.user_id == caller.user_id
             and (
-                caller.platform != "qq_api"
-                or active.state.get("_entry_scene") == context.state.get("_entry_scene")
+                caller.platform != "qq_api" or active.state.get("_entry_scene") == entry
             )
         )
 
-    captured = [
-        (ident, active)
-        for ident, (active, task) in list(session_manager.runs.items())
-        if (not run_id or ident == run_id)
-        and task
-        and not task.done()
-        and within(active)
-    ]
-    if run_id in session_manager.runs and not captured:
-        raise ValueError("不能停止不属于当前入口的运行。")
-    completed = [await session_manager.stop(ident) for ident, _ in captured]
-    states = [
-        active.run.operations.get("dsh", {}).get("stop", "unknown")
-        for _, active in captured
-        if active.state.get("_dsh_binding")
-    ]
-    settings = dsh_settings()
-    records = DshSessions.for_settings(settings)
-    owners = {records.owner(context, "chat")}
-    if await PermissionUtils.check_superuser(context):
-        owners.add(records.owner(context, "agent"))
-    captured_ids = {ident for ident, _ in captured}
-    for item in records._read()["owners"].values():
-        flight = item.get("inflight") or {}
-        if (
-            item["owner"] not in owners
-            or not flight
-            or flight.get("run_id") in captured_ids
-        ):
-            continue
-        if run_id and flight.get("run_id") != run_id:
-            continue
-        from zhenxun.models.ai_agent_run import AIAgentRun
+    def receipt(item, row) -> bool:
+        if row is None or row.session_id != item["local_id"]:
+            return False
+        audit = row.details or {}
+        owner = (item.get("identity") or {}) if item["mode"] == "chat" else {}
+        return (
+            (item["mode"] != "agent" or superuser)
+            and row.source == "qq"
+            and audit.get("entry_scene") == entry
+            and audit.get("platform", owner.get("platform")) == caller.platform
+            and audit.get("bot_id", owner.get("bot_id")) == caller.bot_id
+            and row.group_id == caller.group_id
+            and str(row.user_id) == caller.user_id
+        )
 
-        row = await AIAgentRun.get_or_none(run_id=flight.get("run_id"))
-        audit = (row.details or {}) if row else {}
-        receipt_owner = (item.get("identity") or {}) if item["mode"] == "chat" else {}
-        if (
-            not row
-            or row.source != "qq"
-            or row.session_id != item["local_id"]
-            or audit.get("entry_scene") != context.state.get("_entry_scene")
-            or audit.get("platform", receipt_owner.get("platform")) != caller.platform
-            or audit.get("bot_id", receipt_owner.get("bot_id")) != caller.bot_id
-            or row.group_id != caller.group_id
-            or str(row.user_id) != caller.user_id
-        ):
-            continue
-        result = await DshControl.stop_owned(settings, dict(item), flight.get("run_id"))
-        states.append(result["state"])
-    if captured or states:
-        return stop_message(states, all(completed))
-    return "没有当前权限范围内的登记运行；未对无归属的原生活动执行停止。"
+    try:
+        completed, results = await stop_runs(owns, receipt, run_id)
+    except PermissionError as error:
+        raise ValueError(str(error)) from error
+    if completed or results:
+        return stop_message([r["state"] for r in results], all(completed))
+    return "当前没有可停止的进行中对话；其他正在运行的外部任务未受影响。"
+
+
+ACTION_NAMES = {
+    "rename": "重命名",
+    "archive": "归档",
+    "unarchive": "恢复",
+    "del": "删除",
+}
+
+
+async def change_message(scope: str, command: str, result: dict) -> str:
+    """会话操作结果的回复
+
+    参数:
+        scope: 作用范围名称
+        command: 会话命令
+        result: Conversations.change 的结果
+
+    返回:
+        str: 回复文本
+    """
+    if not result.get("changed", True):
+        return "已是当前对话，无需切换。"
+    if command == "reset":
+        extra = (
+            "；已解除当前 DSH 远端绑定（远端历史保留），下次提问将建立新远端会话。"
+            if result.get("dsh_closed")
+            else "。"
+        )
+        return f"已重置当前对话（{scope}）：短期记录已清空，长期记忆保留{extra}"
+    current = await AIChatConversation.get_or_none(session_id=result["current_id"])
+    if command in {"new", "switch"}:
+        name = current.name if current else "新对话"
+        if command == "new":
+            return f"已新建对话「{name}」（{scope}），旧对话和长期记忆保留。"
+        return f"已切换到对话「{name}」（{scope}）。"
+    item = await AIChatConversation.get_or_none(session_id=result["session_id"])
+    label = f"「{item.name}」" if item else ""
+    return (
+        f"已{ACTION_NAMES[command]}对话{label}（{scope}）。当前对话："
+        + (f"「{current.name}」" if current else "无，下次聊天时自动新建")
+        + "。"
+    )
 
 
 def stop_message(states: list[str], local_done: bool) -> str:
-    """分别说明本地收尾与原生前台停止证据。"""
+    """分别说明本地收尾与远端前台停止确认状态。"""
     if not local_done:
         return "停止中，清理尚未完成；请重新查询状态。"
     if any(
@@ -349,12 +405,15 @@ def stop_message(states: list[str], local_done: bool) -> str:
             "foreground_confirmed",
             "foreground_idle",
             "target_removed",
+            "not_submitted",
         }
         for state in states
     ):
-        return "本地停止请求已处理；远端执行结果待核验，未宣称已停止。"
+        return "已发出停止请求，但尚未收到远端确认，请稍后刷新状态。"
+    if states and all(state == "not_submitted" for state in states):
+        return "已取消，请求尚未提交到 DSH。"
     if states:
-        return "所属远端前台请求已停止或已移除；不代表其他原生后台任务结束。"
+        return "已停止当前远端前台请求（若存在其他后台任务，可能仍在运行）。"
     return "已停止本地运行；停止不会撤销已经提交的操作。"
 
 
@@ -404,16 +463,9 @@ async def execute(bot, event, text: str) -> str:
     personal = await Conversations.personal(context, scene)
     group = context.get_group_id()
     scope = (
-        "本群普通对话" if group else "实例共享 Agent" if personal else "本人普通私聊"
+        "实例共享 Agent" if personal else "本群普通对话" if group else "本人普通私聊"
     )
-    destination = "实例共享 Agent" if personal else scope
-    routing = (
-        f"下一条定向消息：{destination}；会话命令：{scope}。"
-        "\n停止范围：仅本人从当前入口发起的运行。"
-    )
-    if group and personal:
-        routing += "\n群回复可能引用其他超管或管理控制台的共享上下文。"
-    if personal and not group:
+    if personal:
         context.state["_personal_scene"] = personal
         scene = personal
     from ._runner import agent_runner
@@ -424,12 +476,17 @@ async def execute(bot, event, text: str) -> str:
             agent_runner(),
             argument,
             scope=scope,
-            personal_in_group=bool(group and personal),
+            personal=bool(personal),
         )
-    local_change = (
-        command in {"new", "switch", "archive", "reset", "unarchive", "del", "rename"}
-        and agent_runner() == "local"
-    )
+    local_change = command in {
+        "new",
+        "switch",
+        "archive",
+        "reset",
+        "unarchive",
+        "del",
+        "rename",
+    }
     if local_change:
         await require_scene(context, reset=command == "reset")
     settings_change = (
@@ -451,7 +508,7 @@ async def execute(bot, event, text: str) -> str:
         inspect_policy=command in {"sid", "status", "llm", "proactive"},
     )
     group, user = context.get_group_id(), context.get_user_id()
-    setting = await AIChatGroup.get_setting(group) if group else None
+    setting = await AIChatGroup.get_setting(group) if group and not personal else None
     from ._runner import dsh_settings, scene_binding
 
     runner = resolved["effective"]["runner"]
@@ -459,18 +516,12 @@ async def execute(bot, event, text: str) -> str:
     session_id = snapshot["session_id"]
     binding = None
     remote = None
-    if runner == "dsh" and command in {"sid", "status", "ls", "history", "stats"}:
-        from zhenxun.utils.atomic_json import AtomicJsonRecordError
-
+    if runner == "dsh" and command in {"sid", "status"}:
         remote = dsh_settings()
-        try:
-            binding = scene_binding(context, remote)
-        except (AtomicJsonRecordError, OSError):
-            return routing + "\nDSH 当前会话记录不可读；未新建或更改会话。"
-        session_id = binding["local_id"] if binding else None
+        binding = await scene_binding(context, remote)
     no_session = (
-        "当前指向失效，未修改历史；请用 /ls 查看已有对话。"
-        if runner == "local" and snapshot["invalid_pointer"]
+        "当前对话已不存在或已归档，请用 /ls 查看并切换已有对话。"
+        if snapshot["invalid_pointer"]
         else "没有当前对话；可用 /ls 查看已有对话。"
     )
     if command in {"sid", "status"}:
@@ -479,7 +530,7 @@ async def execute(bot, event, text: str) -> str:
         active = session_id or no_session
         model_line = f"模型：{context.state['_configuration']['model']}"
         if remote:
-            mode = "agent" if not group and personal else "chat"
+            mode = "agent" if personal else "chat"
             model_line = f"DSH（{mode}）：" + native_model_status(remote, binding)
             if binding and not binding.get("created"):
                 active += "（尚未在 DSH 端建立）"
@@ -493,40 +544,17 @@ async def execute(bot, event, text: str) -> str:
             f" · TTS：{resolved['effective']['tts'] or '默认'}"
             f" · STT：{resolved['effective']['stt'] or '默认'}",
         ]
-        if group and personal:
-            lines.append("提示：本群聊天发往共享 Agent，会话命令作用于本群普通对话。")
         if resolved["overrides"]:
             lines.append(f"场景覆盖：{', '.join(resolved['overrides'])}")
         if resolved["blockers"]:
             lines.append("阻断原因：" + "；".join(resolved["blockers"]))
         return "\n".join(lines)
     if command == "dsh" and runner != "dsh":
-        return "全局执行器为内置，未操作 DSH 会话。"
+        return "当前全局执行器为内置 Agent，未操作 DSH 会话。"
     if command == "dsh":
         from ._runner import dsh_command
 
         return await dsh_command(context, argument)
-    if runner == "dsh" and command in {"new", "ls", "switch", "archive", "reset"}:
-        if command != "ls":
-            await require_scene(context, reset=command == "reset")
-        from ._runner import dsh_command
-
-        return (
-            scope
-            + "：\n"
-            + (no_session + "\n" if command == "ls" and not session_id else "")
-            + await dsh_command(
-                context,
-                command + (" " + argument if argument else ""),
-                current_mode=True,
-            )
-        )
-    if runner == "dsh" and command in {
-        "del",
-        "rename",
-        "unarchive",
-    }:
-        return f"{scope}使用 DSH，不支持此操作；未修改本地或远端历史。"
     if command == "ls":
         archived = "--archived" in argument.split()
         page = argument.replace("--archived", "").strip() or "1"
@@ -569,21 +597,9 @@ async def execute(bot, event, text: str) -> str:
             target=target,
             name=argument or None,
             expected_revision=snapshot["revision"],
-            authorize=authorize_change if personal and not group else None,
+            authorize=authorize_change if personal else None,
         )
-        group_note = (
-            "（操作对象：本群普通对话，非共享 Agent）" if group and personal else ""
-        )
-        if command == "new":
-            return f"已新建{scope}（旧对话和长期记忆已保留）。{group_note}"
-        if command == "reset":
-            return f"已清空当前对话（长期记忆已保留）。{group_note}"
-        current = result["current_id"] or (
-            "无，请选已有对话或新建"
-            if personal and not group
-            else "无，下次聊天自动新建"
-        )
-        return f"{scope}已完成 {command}，当前对话：{current}。{group_note}"
+        return await change_message(scope, command, result)
     if command == "history":
         if not session_id:
             return scope + "：" + no_session
@@ -660,12 +676,19 @@ async def execute(bot, event, text: str) -> str:
                 ProactiveConfig(mode="off") if argument == "off" else ProactiveConfig(),
                 enable=argument == "on",
             )
+        group_resolved = resolved
+        if personal:
+            group_scene = f"ai_chat:{bot.self_id}:{group}"
+            group_snapshot = await Conversations.inspect(group_scene)
+            group_resolved = await Conversations.resolve(
+                group_scene, group_snapshot, inspect_policy=True
+            )
         status = await Proactive.describe(
             group,
             bot_id=str(bot.self_id),
             scope=context.run.caller.platform,
-            disabled=resolved["effective"]["disabled"],
-            blockers=resolved["blockers"],
+            disabled=group_resolved["effective"]["disabled"],
+            blockers=group_resolved["blockers"],
         )
         return status["summary"]
     return "未识别的 AI 控制命令，未发送给模型。使用 /ai help 查看用法。"
@@ -745,13 +768,13 @@ async def configure(context, snapshot, command, argument, key) -> str:
             from ._runner import dsh_settings, scene_binding
 
             remote = dsh_settings()
-            head = native_model_status(remote, scene_binding(context, remote))
+            head = native_model_status(remote, await scene_binding(context, remote))
             if command == "provider" and not argument:
                 return (
                     head + "\n语音服务商可发 /provider tts 或 /provider stt；"
                     "/provider --inherit 清理本地覆盖。"
                 )
-            if context.get_group_id():
+            if context.get_group_id() and not context.state.get("_personal_scene"):
                 return head + "\n群聊不能修改 DSH 原生模型。"
             if remote.transport == "desktop":
                 return (

@@ -13,6 +13,7 @@ from zhenxun.services.ai.tools.models import (
 )
 from zhenxun.utils.platform import PlatformUtils
 
+from . import _impression
 from ._memory import Memory, context_scope, format_memories, memory_mode, scope_filter
 
 INJECT_HEADER = "可能相关的长期记忆，无关时忽略，与当前对话矛盾时以当前对话为准：\n"
@@ -55,6 +56,24 @@ class MemoryToolkit(BaseToolkit):
         payload = await super().resolve(context)
         if scope[0] and not await can_forget(context):
             payload.tools = [t for t in payload.tools if t.name != "forget"]
+        speaker = (
+            _impression.context_speaker(context)
+            if _impression.impression_enabled()
+            else None
+        )
+        caller = getattr(context.run, "caller", None) if context else None
+        if speaker is None or (caller is not None and caller.source != "qq"):
+            payload.tools = [t for t in payload.tools if t.name != "forget_impression"]
+        if speaker is not None and context and context.prepare_chat_reminders:
+            from zhenxun.services.log import logger
+
+            try:
+                content = await _impression.get(scope, speaker)
+            except Exception as error:
+                logger.warning(f"本轮印象读取不可用: {type(error).__name__}")
+                content = None
+            if content:
+                payload.reminders.append(_impression.reminder(content))
         if mode == "inject" and context and context.prepare_chat_reminders:
             from zhenxun.services.log import logger
 
@@ -91,6 +110,8 @@ class MemoryToolkit(BaseToolkit):
             lines.append("明确要求记住或有长期价值的信息，可以用 `memorize` 记录。")
         if "forget" in names:
             lines.append("记忆有误或对方要求忘掉时，用 `forget` 删除。")
+        if "forget_impression" in names:
+            lines.append("对方要求忘掉你对他的印象时，用 `forget_impression` 删除。")
         return (
             [f"## 长期记忆\n本{scene}的可用记忆操作：\n" + "\n".join(lines)]
             if lines
@@ -184,3 +205,22 @@ class MemoryToolkit(BaseToolkit):
             return ToolResult(output="没有这条记忆。").as_error()
         await Memory.update(memory, archived=True)
         return ToolResult(output=f"已忘掉 #{memory.id}。")
+
+    @tool(
+        name="forget_impression",
+        description="删除你对当前发言者本人的印象，只在对方自己要求忘掉对他的印象时使用。",
+    )
+    async def forget_impression(self, context: RunContext) -> ToolResult:
+        scope = context_scope(context)
+        speaker = _impression.context_speaker(context)
+        caller = getattr(context.run, "caller", None)
+        if (
+            scope is None
+            or speaker is None
+            or (caller is not None and caller.source != "qq")
+            or not _impression.impression_enabled()
+        ):
+            return ToolResult(output="当前没有可删除的印象。").as_error(False)
+        if await _impression.forget(scope, speaker):
+            return ToolResult(output="已忘掉对你的印象。")
+        return ToolResult(output="我对你还没有印象。")

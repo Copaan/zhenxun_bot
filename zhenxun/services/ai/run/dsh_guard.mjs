@@ -337,10 +337,14 @@ export async function apply(ctx, config) {
   bindDesktopInput(ctx, config, bridge, false)
   const runs = new WeakMap()
 
+  const samePath = (a, b) => process.platform === 'win32'
+    ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+    : path.resolve(a) === path.resolve(b)
+
   async function authorize(agent, tool, signal) {
     if (!agent || !/^zx-[a-f0-9]{32}$/.test(agent.id)) throw new Error('Unowned Zhenxun session')
     const lease = JSON.parse(await fs.readFile(path.join(config.root, 'leases', agent.id + '.json'), 'utf8'))
-    if (lease.sessionId !== agent.id || lease.mode !== config.mode || lease.expires <= Date.now() / 1000 || path.resolve(lease.cwd) !== path.resolve(agent.session.header.cwd || '')) throw new Error('Expired or mismatched Zhenxun run')
+    if (lease.sessionId !== agent.id || lease.mode !== config.mode || lease.expires <= Date.now() / 1000 || !samePath(lease.cwd, agent.session.header.cwd || '')) throw new Error('Expired or mismatched Zhenxun run')
     const url = new URL(lease.authorize)
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/zhenxun/api/ai/dsh/authorize' || url.search || url.username || url.password) throw new Error('Invalid authorization target')
     const names = bridge.verify(agent, [])

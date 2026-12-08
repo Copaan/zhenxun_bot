@@ -111,6 +111,8 @@ async def init():
         import zhenxun.models.ai_chat_group
         import zhenxun.models.ai_chat_message
         import zhenxun.models.ai_chat_scene
+        import zhenxun.models.ai_dsh_binding
+        import zhenxun.models.ai_impression
         import zhenxun.models.ai_knowledge_base
         import zhenxun.models.ai_knowledge_chunk
         import zhenxun.models.ai_knowledge_doc
@@ -126,7 +128,10 @@ async def init():
         from zhenxun.models.group_plugin_setting import (
             ensure_group_plugin_scope_constraint,
         )
-        import zhenxun.models.migration_import  # noqa: F401
+        import zhenxun.models.migration_import
+        import zhenxun.models.qq_link_authorization
+        import zhenxun.models.qq_link_group
+        import zhenxun.models.qq_link_member  # noqa: F401
 
         bind_database_connection(None)
         endpoint = replace(

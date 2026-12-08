@@ -20,6 +20,11 @@ import psutil
 
 from zhenxun.services.ai.core.exceptions import RunInterrupted
 from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+from zhenxun.services.ai.run.dsh_session import (
+    PERMISSION_PRESETS,
+    PRESET_PERMISSIONS,
+    DshBindings,
+)
 from zhenxun.services.launcher.lease import (
     registered_sdk_host,
     same_birth,
@@ -32,7 +37,7 @@ SANDBOX_HINT = (
     "请在运行 Bot 的机器上安装 bubblewrap（Debian/Ubuntu：apt install bubblewrap；"
     "CentOS/RHEL/Fedora：dnf install bubblewrap；Arch：pacman -S bubblewrap），"
     "在容器中运行时还需允许创建用户命名空间；"
-    "也可以在 DSH 连接设置中把 Agent 权限改为完全权限"
+    "也可以在 WebUI 的「DSH 设置 → 回复与连接 → 高级设置」中将 Agent 权限改为完全权限"
 )
 BWRAP_PROBE = [
     "--ro-bind",
@@ -219,7 +224,7 @@ class SdkClient:
                     ):
                         raise ValueError
                     if result["boot"] != self.endpoint["boot"]:
-                        raise DshUnavailable("SDK 宿主代际已变化；不会恢复原运行。")
+                        raise DshUnavailable("SDK 宿主已重启或变更，不会恢复原运行。")
                     if "error" in result:
                         error = result["error"]
                         if (
@@ -284,12 +289,12 @@ class SdkClient:
             if len(official) == 1:
                 eligible = official
         if len(eligible) != 1:
-            raise DshUnavailable("请在 sdk_provider 中指定一个已配置的模型提供商。")
+            raise DshUnavailable("请在「DSH 设置」中选择一个已配置的模型服务商。")
         provider = eligible[0]
         models = [m.name for m in provider.models if m.enabled]
         model = settings.sdk_model or (models[0] if models else "")
         if not model or model not in models:
-            raise DshUnavailable("SDK 模型必须来自该提供商已启用的模型列表。")
+            raise DshUnavailable("SDK 模型必须来自该模型服务商已启用的模型列表。")
         if settings.sdk_thinking and not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,32}", settings.sdk_thinking
         ):
@@ -297,7 +302,8 @@ class SdkClient:
         executable = shutil.which(settings.sdk_bin) or settings.sdk_bin
         if not executable or not Path(executable).expanduser().is_file():
             raise DshUnavailable(
-                "未找到 SDK 运行文件，请配置 sdk_bin；不会自动安装或退回桌面。"
+                "未找到 SDK 程序，请在「DSH 设置」中安装 SDK 或填写自定义程序路径"
+                "（不会自动退回桌面端）。"
             )
         return {
             "bin": str(Path(executable).expanduser().resolve()),
@@ -854,28 +860,13 @@ class SdkClient:
 
     @classmethod
     async def start_turn(cls, context, binding, settings, approve, ask):
-        from .dsh import DshRuntime, DshSessions, _Turn
+        from .dsh import ROTATE_QUARANTINES, DshRuntime, _Turn
         from .dsh_control import DshControl, Foreground
 
-        records = DshSessions.for_binding(binding)
         home = str(cls.home_for(settings))
         if binding.get("sdk_home") not in {None, home}:
-            raise DshUnavailable("SDK home 已变化，请显式选择此后端的会话。")
-        recorded = binding.get("permission")
-        if (
-            binding["mode"] == "agent"
-            and binding["created"]
-            and (
-                recorded != settings.permission
-                if recorded
-                else not binding.get("inherited")
-            )
-        ):
-            # SDK 会话沿用创建时的权限，修改设置不会改变已有会话。
-            raise DshUnavailable(
-                "Agent 权限设置已修改，此会话仍按创建时的权限运行，未提交问题；"
-                "请发送 /new 新建会话后使用新权限。"
-            )
+            raise DshUnavailable("SDK 数据目录已变化，未操作原会话。")
+        agent = binding["mode"] == "agent"
         client = await cls.ensure(
             settings, binding["mode"], deadline=context.run.budget.get("deadline")
         )
@@ -888,21 +879,11 @@ class SdkClient:
             raise DshUnavailable("此 SDK 会话仍在运行，请等待或显式停止。")
         reason = None
         quarantine = binding.get("quarantined")
-        stale_state = bool(
-            binding.get("inflight") or binding.get("unresolved_run") or quarantine
-        )
-        if binding["mode"] != "agent" and quarantine in {
-            "context_overflow",
-            "context_overflow_effect_unknown",
-            "delivery_or_filter_changed",
-        }:
+        if not agent and quarantine in ROTATE_QUARANTINES:
             reason = quarantine
-        elif stale_state:
-            records.update(
-                binding,
-                inflight=None,
-                unresolved_run=None,
-                quarantined=None,
+        elif binding.get("inflight") or binding.get("unresolved_run") or quarantine:
+            await turn.update_binding(
+                inflight=None, unresolved_run=None, quarantined=None
             )
         if not reason and binding["created"]:
             receipt = await client.call(
@@ -917,56 +898,78 @@ class SdkClient:
                 not isinstance(receipt, dict)
                 or receipt.get("session_id") != binding["remote_id"]
             ):
-                raise DshUnavailable("SDK 会话恢复收据不符。")
+                raise DshUnavailable("SDK 返回的会话恢复信息不匹配，未继续执行。")
             history = receipt.get("history")
             if history in ("missing", "unreadable"):
                 reason = history
             elif history != "ready":
                 raise DshUnavailable("SDK 未确认恢复会话。")
-        if reason:
-            if binding.get("sdk_home") != home:
-                raise DshUnavailable("无法确认原 SDK 数据目录，未更换会话。")
-            candidate = await DshControl.recover(context, binding, client, reason)
-            receipt = await client.call(
-                "create_managed", {"session_id": candidate["remote_id"]}
-            )
-            if (
-                not isinstance(receipt, dict)
-                or receipt.get("session_id") != candidate["remote_id"]
-                or receipt.get("ready") is not True
-            ):
-                raise DshUnavailable("SDK 候选会话未确认，保留原映射。")
-            candidate.update(
-                created=True,
-                sdk_home=home,
-                home_identity=DshControl.home_identity(client),
-                inflight=turn.inflight(),
-            )
-            await DshControl.recover(
-                context, binding, client, reason, candidate=candidate
-            )
-        else:
+        elif not reason and not binding["created"]:
             if activity is Foreground.IDLE:
-                turn.note_pressure(state.get("pressure"))
-            records.update(
-                binding,
-                sdk_home=home,
-                home_identity=DshControl.home_identity(client),
-                quarantined=None,
-                inflight=turn.inflight(),
-                **(
-                    {"permission": settings.permission}
-                    if binding["mode"] == "agent" and not binding["created"]
-                    else {}
-                ),
-            )
+                reason = "partial_create"
+            else:
+                history_state = await client.call(
+                    "control",
+                    {
+                        "method": "historyState",
+                        "args": {"sessionId": binding["remote_id"]},
+                    },
+                )
+                if (
+                    isinstance(history_state, dict)
+                    and history_state.get("history") != "missing"
+                ):
+                    reason = "partial_create"
+        if reason:
+            if binding["created"] and not binding.get("sdk_home"):
+                raise DshUnavailable("无法确认原 SDK 数据目录，未自动更换。")
+            await DshBindings.replace(binding, reason)
+            context.run.operations.setdefault("dsh", {})["recovered"] = reason
+        elif activity is Foreground.IDLE:
+            turn.note_pressure(state.get("pressure"))
+        changes = {}
+        if agent and binding["created"]:
+            preset = await cls.align_permission(client, binding, settings)
+            changes["remote_permission"] = preset
+            if binding.get("inherited") and preset in PRESET_PERMISSIONS:
+                changes["permission"] = PRESET_PERMISSIONS[preset]
+        if agent and not binding.get("inherited"):
+            changes["permission"] = settings.permission
+        await turn.update_binding(
+            sdk_home=home,
+            home_identity=DshControl.home_identity(client),
+            quarantined=None,
+            inflight=turn.inflight(),
+            **changes,
+        )
         client.context = context
         client.run_id = context.run.run_id
         DshRuntime._turns[context.run.run_id] = turn
         return turn
 
+    @staticmethod
+    async def align_permission(client, binding, settings) -> str | None:
+        """真寻创建的 Agent 会话按真寻权限设置切换权限预设，接入的已有会话只读取
+
+        参数:
+            client: SDK 连接
+            binding: 绑定视图
+            settings: DSH 设置
+
+        返回:
+            str | None: 会话当前的权限预设
+        """
+        params = {"session_id": binding["remote_id"]}
+        if not binding.get("inherited"):
+            params["preset"] = PERMISSION_PRESETS[settings.permission]
+        result = await client.call("permission", params)
+        preset = result.get("preset") if isinstance(result, dict) else None
+        if "preset" in params and preset != params["preset"]:
+            raise DshUnavailable("SDK 未确认 Agent 权限切换，未提交问题。")
+        return preset
+
     async def prompt(self, turn, content):
-        from .dsh import DshRuntime, DshSessions
+        from .dsh import DshRuntime
         from .dsh_tools import bridge_lease
 
         if any(block.get("type") not in {"text", "image"} for block in content):
@@ -975,7 +978,7 @@ class SdkClient:
         reservation = await self.call("reserve", ids)
         if not isinstance(reservation, dict) or reservation.get("reserved") is not True:
             raise DshUnavailable("SDK 未接纳本轮输入。")
-        turn.mark_submission("unknown")
+        await turn.mark_submission("unknown")
         receipt = await self.call(
             "prompt",
             {
@@ -993,7 +996,7 @@ class SdkClient:
             **ids,
             "submission": "not_submitted",
         }:
-            turn.mark_submission("not_submitted")
+            await turn.mark_submission("not_submitted")
             raise DshUnavailable("SDK 本轮提交窗口已关闭，未发送输入。")
         if (
             not isinstance(receipt, dict)
@@ -1002,10 +1005,11 @@ class SdkClient:
             or not isinstance(receipt.get("message_id"), str)
             or not receipt["message_id"]
         ):
-            raise RunInterrupted("SDK 输入收据未知，未重发")
+            raise RunInterrupted("未能确认 SDK 是否已收到输入，为避免重复执行未重发")
         self.message_id = receipt["message_id"]
-        turn.mark_submission("accepted")
-        DshSessions.for_binding(turn.binding).update(turn.binding, created=True)
+        await turn.mark_submission("accepted")
+        if not turn.binding["created"]:
+            await turn.update_binding(created=True)
         cursor = receipt["cursor"]
         answered = set()
         while True:
@@ -1057,6 +1061,17 @@ class SdkClient:
 
     async def stop(self, session_id, request_id, *, force_cancel: bool = False):
         del request_id, force_cancel
+        if self.message_id is None and self.run_id:
+            stopped = await self.call(
+                "stop_run", {"run_id": self.run_id, "session_id": session_id}
+            )
+            if isinstance(stopped, dict) and stopped.get("state") in {
+                "foreground_confirmed",
+                "target_removed",
+                "confirmed",
+            }:
+                return stopped["state"]
+            return "unknown"
         state = await self.call(
             "control",
             {

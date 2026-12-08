@@ -23,6 +23,8 @@ class BusinessIdentityLink(Model):
         related_name="business_identities",
         on_delete=fields.RESTRICT,
     )
+    original_account_id: int
+    account_id: int
     verified = fields.BooleanField(default=False)
     revision = fields.IntField(default=0)
     bound_at = fields.DatetimeField(null=True)

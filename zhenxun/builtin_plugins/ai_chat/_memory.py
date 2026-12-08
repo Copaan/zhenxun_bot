@@ -70,7 +70,7 @@ SUMMARY_PROMPT = (
     '只输出 JSON：{{"memories": [{{"summary": "30到200字记忆正文", '
     '"topics": ["最多5个关键词"], "key_facts": ["最多5条事实"], '
     '"participants": ["名字(用户ID)"], "importance": 0到1}}]}}，最多 5 条；'
-    '无内容输出 {{"memories": []}}\n\n{chat}'
+    '无内容输出 {{"memories": []}}{extra}\n\n{chat}'
 )
 """整理记忆的提示"""
 SOURCES = ("auto", "tool", "webui")

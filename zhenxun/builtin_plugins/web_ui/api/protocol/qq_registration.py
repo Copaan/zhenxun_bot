@@ -45,6 +45,7 @@ from ..configure.persistence import _write_transaction
 from .configuration import _ENV_FILE as _ENV_FILE
 from .configuration import (
     _PROTOCOL_ENV_KEYS,
+    PROTOCOL_ENV_LOCK,
     _probe_credential,
     _revision,
     _source_path,
@@ -158,7 +159,7 @@ class _RegistrationStore:
 
 
 _sessions = _RegistrationStore()
-_configuration_write_lock = asyncio.Lock()
+_configuration_write_lock = PROTOCOL_ENV_LOCK
 
 
 def _registration_error(

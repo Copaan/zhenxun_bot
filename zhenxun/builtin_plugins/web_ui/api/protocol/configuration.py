@@ -32,6 +32,7 @@ from zhenxun.adapters.qq_official.diagnostics import (
     update_public_identity,
 )
 from zhenxun.services.log import logger
+from zhenxun.services.runtime_mutation import managed_mutation
 from zhenxun.utils._restart_utils import issue_restart_ticket
 from zhenxun.utils.pydantic_compat import model_dump
 
@@ -53,6 +54,7 @@ from ...utils import authentication
 from ..configure.persistence import _write_transaction
 
 router = APIRouter()
+PROTOCOL_ENV_LOCK = asyncio.Lock()
 
 _ENV_FILE = Path(".env.dev")
 _ENV_TEMPLATE = Path(".env.example")
@@ -435,7 +437,16 @@ async def probe_qq_credential(payload: QQCredentialProbe) -> Result:
     response_model=Result,
     response_class=JSONResponse,
 )
+@managed_mutation("webui.configuration")
 async def save_protocol_configuration(
+    payload: ProtocolConfigurationUpdate,
+    request: Request = None,  # type: ignore[assignment]
+) -> Result:
+    async with PROTOCOL_ENV_LOCK:
+        return await _save_protocol_configuration_locked(payload, request)
+
+
+async def _save_protocol_configuration_locked(
     payload: ProtocolConfigurationUpdate,
     request: Request = None,  # type: ignore[assignment]
 ) -> Result:
@@ -570,12 +581,21 @@ async def save_protocol_configuration(
     response_model=Result,
     response_class=JSONResponse,
 )
+@managed_mutation("webui.configuration")
 async def delete_qq_bot(
     app_id: str,
     expected_revision: Annotated[
         str,
         Query(min_length=64, max_length=64),
     ],
+) -> Result:
+    async with PROTOCOL_ENV_LOCK:
+        return await _delete_qq_bot_locked(app_id, expected_revision)
+
+
+async def _delete_qq_bot_locked(
+    app_id: str,
+    expected_revision: str,
 ) -> Result:
     source = _source_path()
     current = source.read_text(encoding="utf-8")

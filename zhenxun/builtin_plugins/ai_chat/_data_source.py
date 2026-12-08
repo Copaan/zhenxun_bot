@@ -568,6 +568,8 @@ class AIChatManager:
         identity = scoped_user_id(user_id, scope) if user_id else ""
         event = context.get_event()
         name = sender_name(event, user_id) if event else user_id
+        if identity and (qq := getattr(event, "_zx_linked_qq", None)):
+            identity = f"{identity}, QQ {qq}"
         sender = f"{name}({identity})" if identity else name
         context.state["_sender_identity"] = sender
         context.state["_retrieval_query"] = (f"{sender}: " if sender else "") + text[
@@ -781,9 +783,7 @@ class AIChatManager:
         from ._runner import agent_runner
 
         runner = agent_runner()
-        snapshot = await Conversations.snapshot(
-            personal or entry, activate=not personal or runner == "local"
-        )
+        snapshot = await Conversations.snapshot(personal or entry)
         effective = await Conversations.resolve(snapshot["scene_id"], snapshot)
         if (
             effective["effective"]["disabled"]
@@ -871,14 +871,7 @@ class AIChatManager:
         from ._memory import Memory, context_scope
         from ._proactive import Proactive
         from ._reply import quote_reply, reply_to_event
-        from ._runner import (
-            DshFallbackRequired,
-            admission_issue,
-            dsh_settings,
-            run_dsh,
-            select_dsh_session,
-            should_fallback_to_local,
-        )
+        from ._runner import admission_issue, run_dsh, select_dsh_session
         from ._safety import INPUT_NOTICE, Safety
         from ._sessions import Conversations
         from ._turn import ChatTurn
@@ -943,7 +936,6 @@ class AIChatManager:
         prompt.metadata = {"chat_input_anchor": context.state.get("_input_anchor")}
         agent = cls.get_agent(persona)
         accepted_runner = context.state["_scene_configuration"]["effective"]["runner"]
-        original_session_id = context.session_id
         if accepted_runner == "dsh":
             context.state["_dsh_input_id"] = (
                 [
@@ -959,55 +951,36 @@ class AIChatManager:
             try:
                 await select_dsh_session(context, persona)
             except (Exception, RunInterrupted) as exc:
-                if not personal and should_fallback_to_local(
-                    dsh_settings(), "chat", context, exc
-                ):
-                    logger.warning(
-                        f"DSH 准入不可用，自动降级到内置模型: {exc}",
-                        MODULE,
-                        session=user_id,
-                    )
-                    accepted_runner = "local"
-                    context.session_id = original_session_id
-                    context.state["_dsh_fallback"] = str(exc)
-                    context.state.pop("_dsh_binding", None)
-                    context.state.pop("_dsh_authorization_check", None)
-                    context.state.pop("_dsh_input_id", None)
-                    context.run.operations.setdefault("dsh", {})["fallback"] = "local"
-                    context.run.budget.pop("deadline", None)
-                else:
-                    from ._agent import record_run, start_run
+                from ._agent import record_run, start_run
 
-                    start_run(context)
-                    context.run.outcome = (
-                        "interrupted" if isinstance(exc, RunInterrupted) else "failed"
-                    )
-                    context.run.user_notice = admission_issue(exc)
-                    await record_run(
-                        context,
-                        context.run.source or "qq",
-                        persona.name if persona else None,
-                        summarize(message),
-                        time.monotonic(),
-                        error=exc,
-                    )
-                    if proactive is None:
-                        try:
-                            await reply_to_event(
-                                bot,
-                                event,
-                                UniMessage(Text(context.run.user_notice)),
-                                quote=quote_reply(group_id),
-                            )
-                        except Exception as reply_exc:
-                            logger.warning(
-                                "发送 DSH 准入失败提示未完成："
-                                f"{type(reply_exc).__name__}",
-                                MODULE,
-                            )
-                    return
-            session_id = context.session_id or ""
-            revision = session_manager.revision(session_id)
+                start_run(context)
+                context.run.outcome = (
+                    "interrupted" if isinstance(exc, RunInterrupted) else "failed"
+                )
+                context.run.user_notice = admission_issue(exc)
+                await record_run(
+                    context,
+                    context.run.source or "qq",
+                    persona.name if persona else None,
+                    summarize(message),
+                    time.monotonic(),
+                    error=exc,
+                )
+                if proactive is None:
+                    try:
+                        await reply_to_event(
+                            bot,
+                            event,
+                            UniMessage(Text(context.run.user_notice)),
+                            quote=quote_reply(group_id),
+                        )
+                    except Exception as reply_exc:
+                        logger.warning(
+                            "发送 DSH 准入失败提示未完成："
+                            f"{type(reply_exc).__name__}",
+                            MODULE,
+                        )
+                return
         cls.configuration(context, setting, persona, accepted_runner)
         platform = PlatformUtils.get_platform(bot)
         turn = ChatTurn(
@@ -1047,9 +1020,7 @@ class AIChatManager:
                 snapshot,
             )
             runner = context.state["_scene_configuration"]["effective"]["runner"]
-            if context.state.get("_dsh_fallback"):
-                runner = "local"
-            elif runner != accepted_runner:
+            if runner != accepted_runner:
                 context.run.user_notice = "排队期间执行器已切换，请重新发送问题。"
                 raise LLMException(context.run.user_notice)
             persona = await Conversations.persona(snapshot, policy_group, user_id)
@@ -1155,17 +1126,6 @@ class AIChatManager:
                 Memory.after_chat(session_id)
 
         async def finalize(value, error=None):
-            if (
-                error is None
-                and proactive is None
-                and context.state.get("_dsh_fallback")
-                and dsh_settings().fallback_notice
-                and value is not None
-                and getattr(value, "output", None)
-            ):
-                notice = "\n\n（当前 DSH 暂不可用，已由内置模型回复）"
-                if not str(value.output).endswith(notice):
-                    value.output = f"{value.output}{notice}"
             try:
                 await turn.reply(value, error, message, setting, persona)
             except BaseException as exc:
@@ -1177,46 +1137,14 @@ class AIChatManager:
         timeout_token = request_timeout.set(limit if limit > 0 else None)
         try:
             if accepted_runner == "dsh":
-                try:
-                    turn.result = await run_dsh(
-                        context,
-                        parts,
-                        persona,
-                        finalize=finalize,
-                        before_run=before_run,
-                        prepare_run=prepare_dsh,
-                        allow_fallback=not personal,
-                    )
-                except DshFallbackRequired as fb:
-                    logger.warning(
-                        f"DSH 启动不可用，自动降级到内置模型: {fb.cause}",
-                        MODULE,
-                        session=user_id,
-                    )
-                    accepted_runner = "local"
-                    context.session_id = original_session_id
-                    session_id = context.session_id or ""
-                    revision = session_manager.revision(session_id)
-                    turn.revision = revision
-                    context.run.root_revision = revision
-                    context.run.history_metadata["chat_revision"] = revision
-                    context.state["_dsh_fallback"] = str(fb.cause)
-                    context.state.pop("_dsh_binding", None)
-                    context.state.pop("_dsh_authorization_check", None)
-                    context.state.pop("_dsh_chat_tools", None)
-                    context.state.pop("_dsh_input_metadata", None)
-                    context.run.user_notice = None
-                    context.run.outcome = None
-                    context.run.operations.setdefault("dsh", {})["fallback"] = "local"
-                    context.run.budget.pop("deadline", None)
-                    cls.configuration(context, setting, persona, "local")
-                    turn.result = await agent.run(
-                        prompt,
-                        context=context,
-                        finalize=finalize,
-                        before_run=before_run,
-                        prepare_run=prepare_run,
-                    )
+                turn.result = await run_dsh(
+                    context,
+                    parts,
+                    persona,
+                    finalize=finalize,
+                    before_run=before_run,
+                    prepare_run=prepare_dsh,
+                )
             else:
                 turn.result = await agent.run(
                     prompt,

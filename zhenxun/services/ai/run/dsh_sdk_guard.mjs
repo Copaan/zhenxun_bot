@@ -99,7 +99,8 @@ export async function apply(ctx, config) {
       preset:config.mode === 'chat' ? 'zhenxun-chat' : 'sdk-native', native:config.mode === 'agent',
       running:agent?.status === 'running', loaded:Boolean(agent), subagent:stored.header.origin === 'subagent',
       format:stored.formatStatus ?? 'current', revision:stored.revision, plan:values.plan ?? null,
-      detail_readable:agent ? true : null, toolCount:agent ? ctx.tools.definitions(agent).length : null }
+      detail_readable:agent ? true : null, toolCount:agent ? ctx.tools.definitions(agent).length : null,
+      permission:agent ? ctx.get('permissionPresets')?.current(agent.session) ?? null : null }
   }
   async function describe(id) {
     const stored = await ctx.sessionPersistence.stat(id)
@@ -116,9 +117,10 @@ export async function apply(ctx, config) {
     } finally { await handle.close() }
   }
 
-  // 原生工作目录变更会注入一条随下轮读取的通知，不是另一个请求；保留通知本身。
+  // 工作目录或审批策略变更会注入一条随下轮读取的通知，不是另一个请求；保留通知本身。
+  const NOTICES = new Set(['working-directory', 'user-approval'])
   function pendingRequests(agent) {
-    return [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(m => m.source?.kind !== 'working-directory')
+    return [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(m => !NOTICES.has(m.source?.kind))
   }
 
   async function dispatch(method, args) {
@@ -173,6 +175,16 @@ export async function apply(ctx, config) {
       } finally { if (handle) await handle.close() }
     }
     const agent = ctx.agents.get(args.sessionId)
+    if (method === 'permission') {
+      const presets = ctx.get('permissionPresets'), approval = ctx.get('approval')
+      if (!agent || !presets || !approval) throw new Error('Session permission unavailable')
+      if (args.preset !== undefined) {
+        if (agent.status !== 'idle' || pendingRequests(agent).length) throw new Error('Session not idle')
+        if (!presets.names.includes(args.preset)) throw new Error('Unknown permission preset')
+        if (presets.current(agent.session) !== args.preset) presets.apply(agent.session, args.preset, policy => approval.setPolicy(agent, policy))
+      }
+      return { preset: presets.current(agent.session) }
+    }
     if (method==='bridgeArm') {
       if(agent?.status==='running' || args.lease.sessionId!==args.sessionId) throw new Error('Session not idle')
       if (Object.keys(args.lease.replyActions || {}).length && args.lease.replyProtocol !== 1) throw new Error('请重新加载真寻发送协议')

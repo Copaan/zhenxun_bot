@@ -384,8 +384,8 @@ class DshConnection:
                             return False
                         pending_msg = (
                             "桌面接入配置已写入磁盘，"
-                            "但当前运行中的 DSH 桌面尚未加载最新组件。"
-                            "请重启 DSH 桌面后再点击连接或切换执行器。"
+                            "但当前运行中的 DSH 桌面端尚未加载最新组件。"
+                            "请重启 DSH 桌面端后再点击「配置并连接」或切换执行器。"
                             + (f"（未自动重启：{issue}）" if issue else "")
                         )
                         if allow_pending_reload:
@@ -419,11 +419,22 @@ class DshConnection:
                                 raise
                             if (issue := await reload(client, restarted)) is None:
                                 return False
+                            pending_msg = (
+                                f"{exc.message}（未自动重启：{issue}）"
+                                if issue
+                                else exc.message
+                            )
+                            if allow_pending_reload:
+                                receipt.update(
+                                    pending_desktop_reload=True,
+                                    stage="desktop",
+                                    method="reload",
+                                    reason=pending_msg,
+                                )
+                                return None
                             if not issue:
                                 raise
-                            raise DshUnavailable(
-                                f"{exc.message}（未自动重启：{issue}）", exc.details
-                            ) from exc
+                            raise DshUnavailable(pending_msg, exc.details) from exc
                     return True
                 finally:
                     await client.close()

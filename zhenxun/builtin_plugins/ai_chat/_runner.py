@@ -27,10 +27,10 @@ from zhenxun.services.ai.run.context import (
 )
 from zhenxun.services.ai.run.dsh import (
     DshRuntime,
-    DshSessions,
     DshSettings,
     content_blocks,
 )
+from zhenxun.services.ai.run.dsh_session import BindingConflict, DshBindings, view
 from zhenxun.services.ai.run.models import AgentRunResult
 from zhenxun.services.ai.run.session import session_manager
 from zhenxun.services.ai.utils.runtime import PermissionUtils
@@ -48,51 +48,6 @@ APPROVE_ALL = {"全部允许", "一键允许", "allow all"}
 """批准本轮后续全部 DSH 请求的回复"""
 APPROVE_HINT = "允许：仅本次；全部允许：本轮；停止：结束本轮。其他回复拒绝本次。"
 """聊天中批准请求的回复说明"""
-
-
-class DshFallbackRequired(Exception):
-    """普通聊天在提交前遇到 DSH 不可用，通知上层降级到本地内置模型。"""
-
-    def __init__(self, cause: BaseException):
-        super().__init__(str(cause))
-        self.cause = cause
-
-
-def should_fallback_to_local(
-    settings: DshSettings,
-    mode: str,
-    context: RunContext,
-    error: BaseException,
-) -> bool:
-    """判断本次 DSH 失败是否允许在普通聊天模式下安全降级到本地内置模型
-
-    参数:
-        settings: 当前 DSH 设置
-        mode: 本轮 DSH 模式
-        context: 运行上下文
-        error: 捕获到的异常
-
-    返回:
-        bool: 是否允许降级
-    """
-    from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
-
-    if not settings.fallback_to_local or mode != "chat":
-        return False
-    if not isinstance(
-        error, DshUnavailable | RunInterrupted | OSError | asyncio.TimeoutError
-    ):
-        return False
-    token = context.run.cancellation_token
-    if token and token.is_cancelled():
-        return False
-    info = context.run.operations.get("dsh") or {}
-    if info.get("submission", "not_submitted") != "not_submitted":
-        return False
-    return not (
-        context.run.operations.get("deliveries")
-        or context.run.operations.get("dsh_tools")
-    )
 
 
 def agent_runner() -> str:
@@ -256,33 +211,115 @@ async def dsh_mode(context: RunContext, persona: AIPersona | None) -> str:
 
 
 async def select_dsh_session(context: RunContext, persona: AIPersona | None) -> dict:
-    """在排队前绑定所有者与模式，回复位置仍由本轮上下文持有。"""
+    """在排队前取得当前对话的 DSH 绑定，没有时预留新的远端会话
+
+    参数:
+        context: 运行上下文
+        persona: 人设
+
+    返回:
+        dict: 绑定视图
+    """
     mode = await dsh_mode(context, persona)
     key = f"{persona.id}:{persona.updated_at.isoformat()}" if persona else ""
-    settings = dsh_settings()
-    if mode == "agent":
-        from zhenxun.services.ai.run.dsh_control import DshControl
+    if not context.session_id:
+        raise LLMException("没有当前对话，请先选择已有对话或新建。")
+    caller = context.run.caller
+    identity = {
+        "source": caller.source,
+        "platform": caller.platform,
+        "bot_id": caller.bot_id,
+        "user_id": caller.user_id if mode == "agent" or not caller.group_id else None,
+        "group_id": caller.group_id if mode == "chat" else None,
+    }
+    try:
+        item = await DshBindings.admit(
+            context.session_id,
+            dsh_settings().transport,
+            mode,
+            input_id=context.state.get("_dsh_input_id"),
+            extra={"identity": identity, "persona": key},
+        )
+    except BindingConflict as exc:
+        raise LLMException(str(exc)) from exc
+    context.state["_dsh_binding"] = item
+    context.state["_dsh_persona_at_admission"] = key
+    return item
 
-        from ._sessions import Conversations
 
-        async def authorize():
-            caller = context.run.caller
-            entry = context.state["_entry_scene"]
-            allowed = (
-                await Conversations.owner_entry(None, entry)
-                if caller.source == "webui"
-                else await Conversations.personal(context, entry)
+async def adopt_dsh_session(
+    settings: DshSettings,
+    remote_id: str,
+    *,
+    expected_revision: int | None = None,
+    expected_remote_revision: str | None = None,
+    authorize=None,
+) -> dict:
+    """把已有原生 Agent 会话接入共享 Agent：新建本地对话并在同一事务内绑定该会话，
+    绑定失败时不新建对话、不切换当前对话
+
+    参数:
+        settings: DSH 设置
+        remote_id: 远端会话id
+        expected_remote_revision: 预览时的远端修订
+        authorize: 切换前的授权复核
+
+    返回:
+        dict: 绑定视图
+    """
+    from zhenxun.services.ai.run import shared_agent
+    from zhenxun.services.ai.run.dsh_control import DshControl
+    from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+    from zhenxun.services.ai.run.dsh_session import workspace_key
+
+    from ._sessions import Conversations
+
+    async with shared_agent.mapping_lock(settings.transport):
+        selected = await DshControl.target(
+            settings, remote_id, expected_remote_revision=expected_remote_revision
+        )
+        title = "".join(c for c in str(selected.get("title") or "") if ord(c) >= 32)
+        adopted: dict = {}
+
+        async def bind(session_id: str, db) -> None:
+            permissions = selected.get("permissions")
+            remote_permission = selected.get("permission") or (
+                permissions.get("currentValue")
+                if isinstance(permissions, dict)
+                else None
             )
-            if (
-                not allowed
-                or agent_runner() != "dsh"
-                or dsh_settings() != settings
-                or (await dsh_mode(context, persona) != "agent")
-            ):
-                raise LLMException("共享入口、执行器或权限已变化，未接管。")
+            adopted.update(
+                await DshBindings.adopt(
+                    session_id,
+                    settings.transport,
+                    remote_id,
+                    {
+                        "workspace": workspace_key(session_id),
+                        "home": selected["home"],
+                        "home_identity": selected["home_identity"],
+                        "cwd": selected.get("cwd"),
+                        "title": selected.get("title"),
+                        "model": selected.get("model"),
+                        "plan": selected.get("plan"),
+                        "preset": selected.get("preset"),
+                        "remote_permission": remote_permission,
+                    },
+                    using_db=db,
+                )
+            )
 
-        return await DshControl.route_agent(context, settings, key, authorize)
-    return DshSessions.for_settings(settings).route(context, mode, key)
+        try:
+            await Conversations.change(
+                shared_agent.SCENE,
+                "new",
+                name=title.strip()[:80] or "DSH 会话",
+                expected_revision=expected_revision,
+                authorize=authorize,
+                created=bind,
+            )
+        except BindingConflict as exc:
+            raise DshUnavailable(str(exc)) from exc
+        return adopted
 
 
 def admission_issue(error: BaseException) -> str:
@@ -298,14 +335,15 @@ def admission_issue(error: BaseException) -> str:
         reason = str(error)
     else:
         return "会话或权限已变化，请刷新后重试。"
-    return Safety.filter_output(f"会话准入失败：{reason}"[:500])[0]
+    return Safety.filter_output(f"无法开始对话：{reason}"[:500])[0]
 
 
-def scene_binding(context: RunContext, settings: DshSettings) -> dict | None:
-    """只读当前入口对应的 DSH 映射，不接管候选或启动宿主。"""
-    records = DshSessions.for_settings(settings)
-    mode = "agent" if context.state.get("_personal_scene") else "chat"
-    return records._read()["owners"].get(records.owner(context, mode))
+async def scene_binding(context: RunContext, settings: DshSettings) -> dict | None:
+    """只读当前对话的 DSH 绑定，不新建绑定或启动宿主。"""
+    if not context.session_id:
+        return None
+    binding = await DshBindings.current(context.session_id, settings.transport)
+    return view(binding) if binding else None
 
 
 async def _run_dsh(
@@ -316,7 +354,6 @@ async def _run_dsh(
     finalize=None,
     before_run=None,
     prepare_run=None,
-    allow_fallback: bool = False,
 ) -> AgentRunResult:
     """在会话执行锁内调用桌面，等待投递和历史结算后释放归属。
 
@@ -410,11 +447,37 @@ async def _run_dsh(
             nonlocal remote
             binding = context.state.get("_dsh_binding")
             if binding is None:
-                raise LLMException("DSH 会话没有在准入时绑定。")
+                raise LLMException("当前对话尚未完成 DSH 绑定，请重新发送。")
             try:
-                DshSessions.for_binding(binding).refresh(
-                    binding, input_id=context.state.get("_dsh_input_id")
-                )
+                try:
+                    try:
+                        await DshBindings.refresh(binding)
+                    except BindingConflict:
+                        from zhenxun.models.ai_dsh_binding import AIDshBinding
+                        from zhenxun.services.ai.run.dsh_session import view
+
+                        closed = await AIDshBinding.get_or_none(id=binding["id"])
+                        current = await DshBindings.current(
+                            binding["local_id"], binding["transport"]
+                        )
+                        if (
+                            closed is not None
+                            and closed.closed_reason not in {"reset", "delete"}
+                            and current is not None
+                            and current.mode == binding["mode"]
+                        ):
+                            binding.clear()
+                            binding.update(view(current))
+                        else:
+                            raise
+                    if await DshBindings.seen(
+                        binding["local_id"], context.state.get("_dsh_input_id")
+                    ):
+                        raise BindingConflict(
+                            "这条消息已处理或正在处理中，未重复提交。"
+                        )
+                except BindingConflict as exc:
+                    raise LLMException(str(exc)) from exc
                 prepared, selected = parts, persona
                 if prepare_run:
                     prepared, selected = await prepare_run()
@@ -422,7 +485,7 @@ async def _run_dsh(
                     await before_run()
                 settings = dsh_settings()
                 if settings.transport != binding.get("transport", "desktop"):
-                    raise LLMException("排队期间 DSH 后端已切换，请重新发送。")
+                    raise LLMException("排队期间 DSH 连接方式已切换，请重新发送。")
                 search_allowed = (
                     not selected
                     or selected.tools is None
@@ -642,22 +705,6 @@ async def _run_dsh(
                     from zhenxun.services.ai.run.dsh_connection import DshConnection
 
                     DshConnection.repair()
-                if allow_fallback and should_fallback_to_local(
-                    dsh_settings(), binding["mode"], context, error
-                ):
-                    if remote:
-                        try:
-                            flight = binding.get("inflight") or {}
-                            if flight.get("run_id") == context.run.run_id:
-                                DshSessions.for_binding(binding).update(
-                                    binding, inflight=None
-                                )
-                        except Exception:
-                            pass
-                        await DshRuntime.release(remote)
-                    context.run.user_notice = None
-                    context.run.outcome = None
-                    raise DshFallbackRequired(error) from error
                 if isinstance(error, DshUnavailable):
                     context.run.user_notice = str(error)
                     if error.details:
@@ -688,7 +735,7 @@ async def _run_dsh(
                     }:
                         context.run.user_notice += (
                             "DSH 可能仍在后台执行，结束前新消息会被拒绝；"
-                            "可稍后再问，或在 WebUI 的 DSH 会话中停止。"
+                            "可稍后再问，或在 WebUI 的「DSH 设置 → 会话绑定」中停止。"
                         )
                 await session_manager.phase(context, "settling")
                 try:
@@ -711,8 +758,7 @@ async def _run_dsh(
                     and parse_silent(text)
                 )
                 context.run.operations["dsh"]["final_text_suppressed"] = suppressed
-                DshSessions.for_binding(binding).update(
-                    binding,
+                await remote.update_binding(
                     inflight=None,
                     quarantined=None
                     if dsh_reusable(
@@ -734,9 +780,12 @@ async def _run_dsh(
                 )
                 return result
             except BaseException:
-                DshSessions.for_binding(binding).update(
-                    binding, inflight=None, quarantined="settlement_unconfirmed"
-                )
+                try:
+                    await remote.update_binding(
+                        inflight=None, quarantined="settlement_unconfirmed"
+                    )
+                except BindingConflict:
+                    logger.warning("DSH 会话已变化，本轮结算状态未保存。", MODULE)
                 raise
             finally:
                 await DshRuntime.release(remote)
@@ -752,7 +801,6 @@ async def run_dsh(
     finalize=None,
     before_run=None,
     prepare_run=None,
-    allow_fallback: bool = False,
 ) -> AgentRunResult:
     """登记 DSH 本地等待范围；取消不等于已确认远端执行停止。"""
     session_manager.register(context)
@@ -766,7 +814,6 @@ async def run_dsh(
                 finalize=finalize,
                 before_run=before_run,
                 prepare_run=prepare_run,
-                allow_fallback=allow_fallback,
             )
         finally:
             await session_manager.finish(context)
@@ -784,13 +831,12 @@ def _dsh_model_label(model: Any) -> str:
     return "默认"
 
 
-async def dsh_command(context, argument: str, *, current_mode: bool = False) -> str:
-    """执行 DSH 原生会话控制命令
+async def dsh_command(context, argument: str) -> str:
+    """执行 DSH 原生会话控制命令，对话的新建、切换与重置走普通会话命令
 
     参数:
         context: 运行上下文
         argument: 子命令与参数
-        current_mode: 普通会话命令允许管理本群，专属命令只在私聊管理会话
 
     返回:
         str: 执行结果
@@ -798,25 +844,20 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    from ._commands import AGENT_PRIVATE, require_admin, select_number
+    from ._commands import require_admin, select_number
 
     action, _, value = argument.strip().partition(" ")
     value = value.strip()
     settings = dsh_settings()
-    records = DshSessions.for_settings(settings)
-    group = context.get_group_id()
-    if group and not current_mode and action not in {"", "status"}:
-        if action in {"model", "thinking", "mode"} and value:
-            raise ValueError(
-                "群聊不能修改 DSH 原生参数；不带参数可查询，或使用 /sid 查看当前模型。"
-            )
-        if action not in {"model", "thinking", "mode"}:
-            raise ValueError(AGENT_PRIVATE)
-    mode = "agent" if not group and context.state.get("_personal_scene") else "chat"
+    mode = "agent" if context.state.get("_personal_scene") else "chat"
+    if mode == "chat" and action in {"ls", "switch"}:
+        raise ValueError("普通聊天的 DSH 会话随本地对话，请使用 /ls 与 /switch。")
+    if context.get_group_id() and mode == "chat" and value:
+        raise ValueError(
+            "群聊不能修改 DSH 原生参数；不带参数可查询，或使用 /sid 查看当前模型。"
+        )
     if mode == "agent":
         await require_admin(context)
-    owner = records.owner(context, mode)
-    current = records._read()["owners"].get(owner)
     if action in {"", "status"}:
         state = await DshRuntime.status(settings)
         backend = "DSH 独立 SDK" if state.get("transport") == "sdk" else "DSH 桌面端"
@@ -829,107 +870,79 @@ async def dsh_command(context, argument: str, *, current_mode: bool = False) -> 
         if state.get("reason"):
             lines.append(f"说明：{state['reason']}")
         return "\n".join(lines)
-    if action in {"new", "reset", "archive"} and value:
-        raise ValueError(f"/{action} 在 DSH 模式下不需要额外参数。")
-    list_key = (
-        "dsh",
-        getattr(settings, "transport", ""),
-        mode,
-        owner,
-        context.get_user_id(),
-    )
+    current = await scene_binding(context, settings)
+    if action in {"ls", "switch"}:
+        list_key = ("dsh", settings.transport, context.get_user_id())
 
-    def _pairs(rows: list[dict]) -> list[tuple[str, str]]:
-        return [
-            (
-                r["remote_id"],
-                f"{r.get('title') or r['remote_id']}"
-                f" · {_dsh_model_label(r.get('model'))}"
-                + (
-                    "（当前）"
-                    if current and r["remote_id"] == current["remote_id"]
-                    else ""
-                ),
+        async def pairs() -> list[tuple[str, str]]:
+            try:
+                rows = await DshControl.list(
+                    settings, session_id=context.session_id, prepare=True
+                )
+            except DshUnavailable as exc:
+                raise ValueError("暂无法读取 DSH 会话列表，请检查宿主连接。") from exc
+            return [
+                (
+                    r["remote_id"],
+                    f"{r.get('title') or r['remote_id']}"
+                    f" · {_dsh_model_label(r.get('model'))}"
+                    + ("（当前）" if r["current"] else ""),
+                )
+                for r in rows[:30]
+            ]
+
+        if action == "ls":
+            page = value or "1"
+            if not page.isdigit() or not 1 <= int(page) <= 100:
+                raise ValueError("页码须为正整数，用法：/ai dsh ls [页码]")
+            rows = await pairs()
+            if not rows:
+                return "暂无可接入的远端 Agent 会话。"
+            listing = select_number(list_key, rows, None).splitlines()
+            start = (int(page) - 1) * 10
+            page_lines = listing[start : start + 10]
+            if not page_lines:
+                return "本页没有会话。"
+            return (
+                "\n".join(page_lines)
+                + "\n用法：/ai dsh switch <编号或完整ID> 接入为新的共享 Agent 对话"
             )
-            for r in rows[:30]
-        ]
-
-    if action == "ls":
-        page = value or "1"
-        if not page.isdigit() or not 1 <= int(page) <= 100:
-            raise ValueError("页码须为正整数，用法：/ls [页码]")
-        try:
-            rows = await DshControl.list(
-                settings,
-                owner,
-                mode=mode,
-                prepare=mode == "agent",
+        if not value:
+            raise ValueError(
+                "请指定要接入的编号或会话 ID，请先发送 /ai dsh ls 查看列表。"
             )
-        except DshUnavailable:
-            return "暂无法读取 DSH 会话列表，请检查宿主连接。"
-        if not rows:
-            return "暂无可切换的 DSH 会话，可使用 /new 新建。"
-        listing = select_number(list_key, _pairs(rows), None).splitlines()
-        start = (int(page) - 1) * 10
-        page_lines = listing[start : start + 10]
-        if not page_lines:
-            return "本页没有会话。"
-        return "\n".join(page_lines) + "\n用法：/switch <编号或完整ID> 切换会话"
-    if action in {"new", "switch"}:
-        target_id = None
-        if action == "switch":
-            if not value:
-                raise ValueError("请指定要切换的编号或会话 ID，先发 /ls 查看列表。")
-            if value.isdigit():
-                try:
-                    rows = await DshControl.list(
-                        settings,
-                        owner,
-                        mode=mode,
-                        prepare=mode == "agent",
-                    )
-                except DshUnavailable as exc:
-                    raise ValueError(
-                        "暂无法读取 DSH 会话列表，请检查宿主连接。"
-                    ) from exc
-                target_id = select_number(list_key, _pairs(rows), value)
-            else:
-                target_id = value
+        target_id = (
+            select_number(list_key, await pairs(), value) if value.isdigit() else value
+        )
+        if current and target_id == current["remote_id"]:
+            return "这已是当前对话的远端会话，无需接入。"
 
-        async def authorize_choice():
+        async def authorize():
             from ._sessions import Conversations
 
             if agent_runner() != "dsh" or dsh_settings() != settings:
-                raise ValueError("执行器已变化，未切换会话。")
-            if not group and bool(
-                await Conversations.personal(context, context.state["_entry_scene"])
-            ) != (mode == "agent"):
-                raise ValueError("本人入口或超管资格已变化，未切换会话。")
+                raise ValueError("执行器已变化，未接入会话。")
+            if not await Conversations.personal(context, context.state["_entry_scene"]):
+                raise ValueError("本人入口或超管资格已变化，未接入会话。")
 
-        selected = await DshControl.choose(
-            records.mapping_caller(context, mode),
-            settings,
-            target_id if action == "switch" else None,
-            current["revision"] if current else 0,
-            mode=mode,
-            authorize=authorize_choice,
+        try:
+            selected = await adopt_dsh_session(settings, target_id, authorize=authorize)
+        except DshUnavailable as exc:
+            raise ValueError(str(exc)) from exc
+        return (
+            f"已接入远端会话 {selected['remote_id']}，并新建为当前共享 Agent 对话"
+            "（保留原历史、模型、思考等级、工作目录与权限）。"
         )
-        if action == "new":
-            return f"已新建会话 {selected['remote_id']}（旧对话和长期记忆保留）。"
-        return f"已切换到会话 {selected['remote_id']}（原历史与模型设置保留）。"
     if not current:
-        raise ValueError("当前没有关联的 DSH 会话，请先新建（/new）或查看列表（/ls）。")
-    if action in {"reset", "archive"}:
-        await DshControl.release(
-            settings,
-            current,
-            archive=action == "archive",
-            clear_history=action == "reset",
-            caller=records.mapping_caller(context, mode),
-        )
-        if action == "archive" and settings.transport == "desktop":
-            return "已归档并解除关联（桌面原历史保留）。"
-        return "已解除当前 DSH 会话关联（远端历史保留）。"
+        raise ValueError("当前对话还没有 DSH 远端会话，发送消息后会自动建立。")
     if action in {"model", "thinking", "mode"}:
-        return await DshControl.parameter(settings, current, action, value)
-    raise ValueError("不支持的 DSH 子命令。可用：status / model / thinking / mode")
+        try:
+            return await DshControl.parameter(settings, current, action, value)
+        except DshUnavailable as exc:
+            raise ValueError(str(exc)) from exc
+    available = (
+        "status / ls / switch / model / thinking / mode"
+        if mode == "agent"
+        else "status / model / thinking / mode"
+    )
+    raise ValueError(f"不支持的 DSH 子命令。可用：{available}")

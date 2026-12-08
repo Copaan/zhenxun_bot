@@ -3,10 +3,10 @@
 import asyncio
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from zhenxun.services.ai.run.dsh import DshRuntime, DshSessions, DshSettings
+from zhenxun.services.ai.run.dsh import DshRuntime, DshSettings
 from zhenxun.services.ai.run.dsh_connection import DshConnection
 from zhenxun.services.ai.run.dsh_install import SdkInstallError, sdk_installer
 
@@ -62,13 +62,14 @@ async def cancel_sdk_install(payload: DshInstallAction) -> Result:
 
 
 class DshSessionChoice(BaseModel):
-    owner: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    remote_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    remote_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
     expected_revision: int = Field(ge=0)
     expected_remote_revision: str | None = Field(default=None, max_length=256)
 
 
-class DshStopRequest(DshSessionChoice):
+class DshStopRequest(BaseModel):
+    remote_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    expected_revision: int = Field(ge=0)
     run_id: str = Field(min_length=1, max_length=64)
 
 
@@ -76,153 +77,169 @@ class DshStopRequest(DshSessionChoice):
     "/dsh/session/stop", dependencies=[authentication()], response_model=Result
 )
 async def stop_dsh_session(payload: DshStopRequest) -> Result:
-    """按持久映射和运行收据停止指定前台请求，不关闭共享宿主。"""
-    from zhenxun.builtin_plugins.ai_chat._commands import stop_message
+    """按绑定和运行收据停止指定前台请求，不关闭共享宿主。"""
+    from zhenxun.builtin_plugins.ai_chat._commands import stop_message, stop_runs
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
-    from zhenxun.services.ai.run.dsh_control import DshControl
-    from zhenxun.services.ai.run.session import session_manager
+    from zhenxun.services.ai.run.dsh_session import DshBindings, view
 
-    settings = dsh_settings()
-    records = DshSessions.for_settings(settings)
-    item = records._read()["owners"].get(payload.owner)
+    binding = await DshBindings.of_remote(dsh_settings().transport, payload.remote_id)
+    item = view(binding) if binding and binding.state != "closed" else None
     if (
         not item
         or item["revision"] != payload.expected_revision
-        or item["remote_id"] != payload.remote_id
         or (item.get("inflight") or {}).get("run_id") != payload.run_id
     ):
-        raise HTTPException(409, detail={"code": "dsh_run_changed"})
-    entry = session_manager.runs.get(payload.run_id)
-    if entry:
-        if entry[0].state.get("_dsh_binding", {}).get("local_id") != item["local_id"]:
-            raise HTTPException(409, detail={"code": "dsh_run_changed"})
-        done = await session_manager.stop(payload.run_id)
-        state = entry[0].run.operations.get("dsh", {}).get("stop", "unknown")
-        return Result.ok(
-            {"state": state, "local_done": done}, info=stop_message([state], done)
-        )
-    result = await DshControl.stop_owned(settings, dict(item), payload.run_id)
-    return Result.ok(result, info=stop_message([result["state"]], True))
-
-
-def _management_context(request):
-    from zhenxun.builtin_plugins.ai_chat._agent import bind_source
-    from zhenxun.services.ai.run.context import RunContext, ScheduledDeps
-
-    from ....security import validate_access_token
-    from .console import management_subject
-
-    subject = management_subject(request)
-    context = RunContext(
-        deps=ScheduledDeps(user_id=f"webui:{subject}", platform="webui")
-    )
-    token = request.headers.get("Authorization", "")
-    bind_source(context, "webui", management_check=lambda: validate_access_token(token))
-    return context
-
-
-def _shared_caller(request, owner):
-    """会话管理只选择本实例的 Agent，不代替其他账号发起请求。"""
-    from zhenxun.services.ai.run import shared_agent
-
-    if owner not in (None, shared_agent.OWNER):
         raise HTTPException(
-            409, detail={"message": "不能为指定超管选择会话，请刷新页面。"}
+            409,
+            detail={
+                "code": "dsh_run_changed",
+                "message": "该运行已结束或状态已变化，请刷新后再试。",
+            },
         )
-    return _management_context(request).run.caller
+
+    def owns(context) -> bool:
+        return context.state.get("_dsh_binding", {}).get("local_id") == item["local_id"]
+
+    def receipt(other, row) -> bool:
+        return other["remote_id"] == item["remote_id"]
+
+    try:
+        completed, results = await stop_runs(owns, receipt, payload.run_id)
+    except PermissionError as error:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "dsh_run_changed",
+                "message": "该运行已结束或状态已变化，请刷新后再试。",
+            },
+        ) from error
+    result = results[0] if results else {"state": "unknown"}
+    local_done = all(completed)
+    return Result.ok(
+        {**result, "local_done": local_done},
+        info=stop_message([result["state"]], local_done),
+    )
+
+
+async def _shared_binding(settings) -> tuple[dict, dict | None]:
+    """读取共享 Agent 当前对话及其绑定，不新建对话或绑定
+
+    返回:
+        tuple[dict, dict | None]: 场景快照、当前对话的绑定视图
+    """
+    from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
+    from zhenxun.services.ai.run import shared_agent
+    from zhenxun.services.ai.run.dsh_session import DshBindings, view
+
+    snapshot = await Conversations.inspect(shared_agent.SCENE)
+    if not snapshot["session_id"]:
+        return snapshot, None
+    binding = await DshBindings.current(snapshot["session_id"], settings.transport)
+    return snapshot, view(binding) if binding else None
 
 
 @router.get("/dsh/sessions", dependencies=[authentication()], response_model=Result)
-async def desktop_sessions(
-    request: Request, owner: str | None = None, detail_id: str | None = None
-) -> Result:
-    """列出可选归属，以及指定归属可接入的桌面会话"""
+async def desktop_sessions(detail_id: str | None = None) -> Result:
+    """列出可接入共享 Agent 的原生会话及当前对话的绑定，不启动 SDK 宿主"""
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
     from zhenxun.services.ai.core.exceptions import RunInterrupted
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    caller = _shared_caller(request, owner)
-    owner = DshSessions.owner_key(caller, "agent")
     settings = dsh_settings()
+    snapshot, current = await _shared_binding(settings)
+    session_id = snapshot["session_id"]
     list_error = None
     try:
-        items = await DshControl.list(settings, owner, prepare=True)
+        items = await DshControl.list(settings, session_id=session_id)
     except (DshUnavailable, RunInterrupted):
         items = []
-        list_error = "已有会话列表暂不可读；新建会话将单独核验。"
+        list_error = (
+            "SDK 宿主未启动，启动宿主后可读取已有会话。"
+            if settings.transport == "sdk"
+            else "桌面端暂不可达，已有会话列表暂不可读。"
+        )
     if detail_id is not None:
         selected = next((row for row in items if row["remote_id"] == detail_id), None)
         if not selected:
             raise HTTPException(404, detail={"message": "未找到可查看的会话。"})
         if settings.transport == "sdk":
-            client = await DshControl.client(settings)
+            client = None
             try:
+                client = await DshControl.client(settings)
                 selected = await DshControl.sdk_detail(client, selected)
             except (DshUnavailable, RunInterrupted) as exc:
                 raise HTTPException(
                     409, detail={"message": "该会话详情不可读或已变化。"}
                 ) from exc
             finally:
-                await client.close()
+                if client is not None:
+                    await client.close()
         return Result.ok(selected)
-    current = DshSessions.for_settings(settings)._read()["owners"].get(owner)
     reason, _, actions = await DshControl.inspect(settings, current, "agent")
     return Result.ok(
         {
-            "owner": owner,
+            "session_id": session_id,
             "items": items,
             "list_error": list_error,
             "reason_code": reason,
             "allowed_actions": [a for a in actions if a != "select" or not list_error],
             "current_id": current["remote_id"] if current else None,
-            "revision": current["revision"] if current else 0,
+            "revision": snapshot["revision"],
         }
     )
 
 
 @router.post("/dsh/session", dependencies=[authentication()], response_model=Result)
-async def choose_desktop_session(payload: DshSessionChoice, request: Request) -> Result:
-    """为指定归属显式选择原会话或准备新会话，后续发送仍按发起人身份准入。"""
-    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+async def choose_desktop_session(payload: DshSessionChoice) -> Result:
+    """接入已有远端会话为共享 Agent 新的当前对话"""
+    from zhenxun.builtin_plugins.ai_chat._runner import (
+        adopt_dsh_session,
+        agent_runner,
+        dsh_settings,
+    )
+    from zhenxun.builtin_plugins.ai_chat._sessions import ConversationConflict
     from zhenxun.services.ai.core.exceptions import RunInterrupted
-    from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 
-    caller = _shared_caller(request, payload.owner)
     settings = dsh_settings()
+    if agent_runner() != "dsh":
+        raise HTTPException(
+            409,
+            detail={
+                "code": "dsh_selection_conflict",
+                "message": "当前执行器不是 DSH，未接入会话。",
+            },
+        )
 
     async def authorize():
-        if (
-            _shared_caller(request, payload.owner) != caller
-            or dsh_settings() != settings
-        ):
-            raise DshUnavailable("管理登录或 DSH 连接已变化，未切换。")
+        if agent_runner() != "dsh" or dsh_settings() != settings:
+            raise DshUnavailable("执行器或 DSH 连接已变化，未接入。")
 
     try:
-        selected = await DshControl.choose(
-            caller,
+        selected = await adopt_dsh_session(
             settings,
             payload.remote_id,
-            payload.expected_revision,
+            expected_revision=payload.expected_revision,
             expected_remote_revision=payload.expected_remote_revision,
             authorize=authorize,
         )
-    except (DshUnavailable, RunInterrupted) as exc:
+    except (DshUnavailable, RunInterrupted, ConversationConflict, ValueError) as exc:
         raise HTTPException(
             409,
             detail={
                 "code": "dsh_selection_conflict",
                 "message": str(exc)
-                if isinstance(exc, DshUnavailable)
+                if isinstance(exc, DshUnavailable | ConversationConflict | ValueError)
                 else "无法确认 DSH 会话状态，请刷新后再选择。",
             },
         ) from exc
     return Result.ok(
         selected,
-        info="已选择原会话，保留桌面模型、思考等级和模式。"
-        if payload.remote_id
-        else "已选择新会话；旧历史保留，旧任务不会重跑。",
+        info=(
+            "已接入远端会话为新的共享 Agent 对话，"
+            "保留原历史、模型、思考等级、工作目录与权限。"
+        ),
     )
 
 
@@ -237,18 +254,46 @@ async def desktop_status() -> Result:
 
 
 async def _with_sessions(settings: DshSettings, status: dict) -> Result:
-    from zhenxun.services.ai.run import shared_agent
     from zhenxun.services.ai.run.dsh_control import DshControl
+    from zhenxun.services.ai.run.dsh_session import DshBindings
 
     clients = {}
     status["last_check"] = DshConnection.last_check(settings)
     try:
-        status["sessions"] = list(
-            DshSessions.for_settings(settings)._read()["owners"].values()
-        )
+        from zhenxun.models.ai_chat_conversation import AIChatConversation
+        from zhenxun.models.ai_persona import AIPersona
         from zhenxun.services.ai.run.session import session_manager
 
+        status["sessions"] = await DshBindings.active(settings.transport)
+        conversations = {
+            session_id: (name, archived)
+            for session_id, name, archived in await AIChatConversation.filter(
+                session_id__in=[item["local_id"] for item in status["sessions"]]
+            ).values_list("session_id", "name", "archived")
+        }
+        persona_ids = {
+            int(tail)
+            for item in status["sessions"]
+            if item["local_id"].startswith("webui_console:")
+            and (tail := item["local_id"].split(":", 1)[1]).isdigit()
+        }
+        persona_names = (
+            dict(await AIPersona.filter(id__in=persona_ids).values_list("id", "name"))
+            if persona_ids
+            else {}
+        )
         for item in status["sessions"]:
+            name, archived = conversations.get(item["local_id"], (None, False))
+            if name is None and item["local_id"].startswith("webui_console:"):
+                tail = item["local_id"].split(":", 1)[1]
+                name = (
+                    "默认人设"
+                    if tail == "default"
+                    else persona_names.get(int(tail), f"人设 #{tail}")
+                    if tail.isdigit()
+                    else tail
+                )
+            item["name"], item["archived"] = name, archived
             reason, label, actions = (
                 await DshControl.inspect(settings, item, item["mode"], clients=clients)
                 if status.get("connected")
@@ -257,7 +302,7 @@ async def _with_sessions(settings: DshSettings, status: dict) -> Result:
             item.update(
                 reason_code=reason,
                 allowed_actions=actions,
-                shared=item["owner"] == shared_agent.OWNER,
+                shared=item["mode"] == "agent",
             )
             run_id = (item.get("inflight") or {}).get("run_id")
             active = session_manager.runs.get(run_id)
@@ -267,7 +312,7 @@ async def _with_sessions(settings: DshSettings, status: dict) -> Result:
     except Exception:
         status["sessions"] = []
         status["mapping_trusted"] = False
-        status["reason"] = "会话映射损坏或不可读取，已阻止新运行。"
+        status["reason"] = "会话绑定读取失败，请检查数据库连接。"
     finally:
         for client in clients.values():
             if client:
@@ -297,7 +342,9 @@ async def sdk_host_action(
     if payload.expected_settings is not None and payload.expected_settings != settings:
         raise HTTPException(409, detail={"message": "连接配置已变化，请刷新后再连接。"})
     if settings.transport != "sdk":
-        raise HTTPException(409, detail={"message": "当前未选择 SDK 模式。"})
+        raise HTTPException(
+            409, detail={"message": "当前未选择 DSH 独立 SDK 连接方式。"}
+        )
     try:
         if action == "stop-legacy":
             await SdkClient.stop_legacy(settings, payload.expected_boot)
@@ -315,7 +362,7 @@ async def sdk_host_action(
                 raise DshUnavailable("此宿主未登记为本项目所有，请在所属实例停止。")
             if payload.expected_boot != client.endpoint["boot"]:
                 raise HTTPException(
-                    409, detail={"message": "宿主代际已变化，请刷新后确认。"}
+                    409, detail={"message": "SDK 宿主已重启或变更，请刷新后确认。"}
                 )
             if not SdkClient.supports_drain(await client.call("status")):
                 raise DshUnavailable(

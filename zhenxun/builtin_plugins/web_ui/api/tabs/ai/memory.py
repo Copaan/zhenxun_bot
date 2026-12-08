@@ -62,6 +62,32 @@ class SummarizePayload(BaseModel):
     session_id: str = Field(min_length=1, max_length=255)
 
 
+class ImpressionEdit(BaseModel):
+    content: str = Field(min_length=1, max_length=300)
+
+
+def _impression(row: Any) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "scope": row.scope,
+        "user_id": row.user_id,
+        "content": row.content,
+        "revision": row.revision,
+        "source": row.source,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+async def _get_impression(impression_id: int) -> Any:
+    from zhenxun.models.ai_impression import AIImpression
+
+    row = await AIImpression.get_or_none(id=impression_id)
+    if row is None:
+        raise HTTPException(404, detail="印象不存在")
+    return row
+
+
 def _item(memory: Any) -> dict[str, Any]:
     return {
         "id": memory.id,
@@ -123,7 +149,6 @@ async def memory_status() -> Result:
             "mode": memory_mode(),
             "rebuilding": Memory.rebuilding,
             "rebuild_result": Memory.rebuild_result,
-            "local_agent_only": True,
             "summaries": [
                 {"session_id": c.session_id, "revision": c.revision, **(c.state or {})}
                 for c in cursors
@@ -131,6 +156,7 @@ async def memory_status() -> Result:
             ],
             "embedding_enabled": enabled is None or bool(enabled),
             "embedding_model": embedding_model(),
+            "impression_enabled": bool(Config.get_config(MODULE, "MEMORY_IMPRESSION")),
             "scopes": sorted(
                 (
                     {
@@ -313,3 +339,93 @@ async def update_embedding(payload: EmbeddingPayload) -> Result:
         if payload.enabled
         else "已关闭向量召回，只用关键词召回。"
     )
+
+
+@router.put(
+    "/memory/impression", dependencies=[authentication()], response_model=Result
+)
+async def update_impression_switch(payload: EmbeddingPayload) -> Result:
+    from zhenxun.builtin_plugins.ai_chat._data_source import MODULE
+    from zhenxun.configs.config import Config
+    from zhenxun.services.log import logger
+
+    Config.set_config(MODULE, "MEMORY_IMPRESSION", payload.enabled)
+    Config.save(save_simple_data=True)
+    logger.info(f"WebUI 修改了用户印象: 开启={payload.enabled}", "WebUi")
+    return Result.ok(info="已开启用户印象。" if payload.enabled else "已关闭用户印象。")
+
+
+@router.get(
+    "/memory/impressions", dependencies=[authentication()], response_model=Result
+)
+async def list_impressions(
+    scope: str = Query(default="", max_length=255),
+    query: str = Query(default="", max_length=64),
+    page: int = Query(default=1, ge=1),
+) -> Result:
+    from tortoise.expressions import Q
+
+    from zhenxun.models.ai_impression import AIImpression
+
+    qs = AIImpression.all()
+    if scope:
+        qs = qs.filter(scope=scope)
+    if query := query.strip():
+        qs = qs.filter(Q(user_id__icontains=query) | Q(content__icontains=query))
+    total = await qs.count()
+    rows = (
+        await qs.order_by("-updated_at", "-id")
+        .offset((page - 1) * PAGE_SIZE)
+        .limit(PAGE_SIZE)
+    )
+    scopes = (
+        await AIImpression.annotate(n=Count("id"))
+        .group_by("scope")
+        .values("scope", "n")
+    )
+    return Result.ok(
+        {
+            "items": [_impression(row) for row in rows],
+            "total": total,
+            "page_size": PAGE_SIZE,
+            "scopes": sorted(
+                ({"scope": r["scope"], "count": r["n"]} for r in scopes),
+                key=lambda r: -r["count"],
+            ),
+        }
+    )
+
+
+@router.put(
+    "/memory/impressions/{impression_id}",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def update_impression(impression_id: int, payload: ImpressionEdit) -> Result:
+    from tortoise.expressions import F
+    from tortoise.timezone import now
+
+    from zhenxun.models.ai_impression import AIImpression
+
+    content = payload.content.strip()
+    if not content:
+        raise HTTPException(422, detail={"message": "印象内容不能为空。"})
+    row = await _get_impression(impression_id)
+    await AIImpression.filter(id=row.id).update(
+        content=content,
+        revision=F("revision") + 1,
+        source="webui",
+        updated_at=now(),
+    )
+    return Result.ok(_impression(await _get_impression(row.id)), info="已保存。")
+
+
+@router.delete(
+    "/memory/impressions/{impression_id}",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def delete_impression(impression_id: int) -> Result:
+    row = await _get_impression(impression_id)
+    await row.delete()
+    return Result.ok(info="已删除。")

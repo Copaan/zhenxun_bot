@@ -294,7 +294,8 @@ class ChatTurn:
         setting: AIChatGroup | None,
         persona: AIPersona | None,
     ) -> None:
-        """投递正常回复与明确的业务拒绝，系统故障只记录运行结果
+        """投递正常回复与业务拒绝；模型故障时直接对话优先发送人设出错提示，
+        定时任务等其他来源发送通用提示
 
         参数:
             value: 运行结果，失败时为空
@@ -329,6 +330,11 @@ class ChatTurn:
                     if (error.details or {}).get("code") == "quota_denied"
                     else (
                         context.run.user_notice
+                        or (
+                            persona.error_message
+                            if persona and self.source == "qq"
+                            else None
+                        )
                         or getattr(error, "user_friendly_message", None)
                         or error.message
                         or "AI 暂时没有响应，请稍后再试。"

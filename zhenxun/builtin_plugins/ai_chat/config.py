@@ -566,6 +566,16 @@ CONFIGS = [
         advanced=True,
     ),
     _config(
+        "长期记忆",
+        "MEMORY_IMPRESSION",
+        False,
+        bool,
+        "用户印象",
+        "整理记忆时顺带根据发言者自己说的话修订对他的印象（性格、说话风格、相处方式），"
+        "回复时附上当前发言者的印象用来调整语气；可在“长期记忆”页查看、修改和删除",
+        visible_when=_when("MEMORY_MODE", "off", "neq"),
+    ),
+    _config(
         "知识库与角色识别",
         "KNOWLEDGE_MODE",
         "inject",
@@ -739,25 +749,22 @@ CONFIGS = [
         model_dump(DshSettings()),
         dict,
         "DeepSeek Harness 设置",
-        "transport：desktop 或 sdk。"
-        "fallback_to_local：DSH 不可用时普通聊天自动降级到本地模型（默认开启）；"
-        "fallback_notice：降级回复时是否在末尾附简短提示（默认开启）。"
-        "auto_restart：桌面需要重新加载真寻接入组件时，在桌面空闲时自动重启桌面"
-        "（默认开启，10 分钟内最多一次）。"
-        "desktop_install：桌面安装目录或 EXE；desktop_url：桌面回环 HTTP 地址；"
-        "home：桌面数据目录。留空按运行中的桌面自动发现。"
-        "在 WebUI 的 DSH 设置中配置并连接，可备份、补齐并核验桌面接入项；"
-        "permission：Agent 权限，sandbox 在沙箱内执行，越权操作需超管批准，"
-        "可回复“全部允许”批准本轮后续请求；full 不使用沙箱且不再询问；"
-        "超管在入口发送 /agent on 后，该入口使用 DSH 原生 Agent 及其工具，"
-        "不授予其他用户权限，/agent off 停用；人设去掉 agent 工具时该入口拒绝运行。"
-        "桌面无需 API Key；sdk_bin 指向已安装 SDK，sdk_home 为独立宿主目录，"
-        "sdk_provider 引用已配置的模型提供商（支持官方 DeepSeek 及自定义兼容地址），"
-        "sdk_model、sdk_thinking 为新会话默认选择。"
-        "SDK 原生 Agent 在 Bot 退出后继续运行；只停止转发，不补发旧消息。"
-        "两种后端分别继承会话，不迁移或共用桌面运行目录。"
-        "全体超管和管理控制台共享 Agent 历史，回复只发到本轮触发位置；"
-        "群内回复可能引用其他超管、私聊、控制台或工具读取的信息。",
+        "推荐在 WebUI 的「AI 聊天 → DSH 设置」中图形化配置。\n"
+        "- transport：连接方式（desktop 为 DSH 桌面端，sdk 为 DSH 独立 SDK）。\n"
+        "- 桌面端：desktop_install / desktop_url / home 留空可自动发现，无需 API Key；"
+        "auto_restart 默认开启（10 分钟内最多在桌面空闲时自动重启一次以加载组件）。\n"
+        "- 独立 SDK：sdk_bin 为 SDK 程序路径，sdk_home 为独立数据目录，"
+        "sdk_provider 引用已配置的模型服务商，"
+        "sdk_model / sdk_thinking 为新会话默认选择。"
+        "本项目启动的 SDK 宿主在 Bot 退出时若空闲会自动关闭，"
+        "仍有任务运行时会保留后台执行（停止转发，不补发旧消息）。\n"
+        "- permission：Agent 权限（sandbox 在沙箱内运行、越权需超管批准；"
+        "full 不使用沙箱且不再询问）。\n"
+        "- 共享与隔离：桌面端与独立 SDK 各自维护独立的远端会话绑定，互不迁移，"
+        "请勿共用数据目录。超管通过 /agent on 开启入口后与管理控制台共享 Agent 对话，"
+        "/agent off 停用，人设去掉 agent 工具时该入口拒绝运行；"
+        "回复只发回本轮触发位置，但群内回复可能引用其他超管、私聊、"
+        "控制台或工具读取的信息。",
         advanced=True,
         visible_when=_when("AGENT_RUNNER", "dsh"),
     ),

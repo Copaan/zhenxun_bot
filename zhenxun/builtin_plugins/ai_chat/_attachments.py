@@ -25,7 +25,6 @@ def export_slot(context, binding):
         caller
         and caller.source == "qq"
         and caller.platform == "qq_client"
-        and binding.get("mode") == "agent"
         and binding.get("native")
     ):
         yield None

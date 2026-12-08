@@ -22,7 +22,7 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 20
+SDK_CONNECTION_REVISION = 22
 
 
 class RpcRejected(ValueError):
@@ -914,9 +914,14 @@ class Host:
         self.start_lock = asyncio.Lock()
 
     async def dispatch(self, method, params):
-        if method in {"start", "reserve", "prompt", "resume", "create_managed"} or (
-            method == "control" and params.get("method") == "prepare"
-        ):
+        if method in {
+            "start",
+            "reserve",
+            "prompt",
+            "resume",
+            "create_managed",
+            "permission",
+        } or (method == "control" and params.get("method") == "prepare"):
             worker = self.workers.get(params.get("mode"))
             reserved = bool(
                 method == "prompt"
@@ -1102,6 +1107,17 @@ class Host:
                 if sdk_foreground(await worker.control("state", args)) != "idle":
                     raise ValueError("SDK 候选会话未就绪。")
                 return {"session_id": ident, "ready": True}
+        if method == "permission":
+            if mode != "agent":
+                raise ValueError("只有 Agent 会话有权限预设。")
+            async with worker.lock:
+                args = {"sessionId": params["session_id"]}
+                if params.get("preset"):
+                    state = await worker.control("state", args)
+                    if sdk_foreground(state) != "idle":
+                        raise ValueError("SDK 会话仍有任务，未修改权限。")
+                    args["preset"] = params["preset"]
+                return await worker.control("permission", args)
         if method == "reserve":
             key = (worker.generation, params["session_id"], params["run_id"])
             worker.reservations[key] = time.monotonic() + 45

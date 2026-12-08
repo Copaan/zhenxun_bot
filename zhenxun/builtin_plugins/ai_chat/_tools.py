@@ -22,12 +22,13 @@ from zhenxun.services.ai.tools.models import (
     ToolResult,
 )
 from zhenxun.services.ai.utils.utils import MediaFetchError, fetch_media
+from zhenxun.services.business_identity import official_linked_qq
 from zhenxun.services.hot_query_cache import get_member_names
 from zhenxun.services.log import logger
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import PlatformUtils
 
-from ._buffer import ChatBuffer, ChatLine, summarize
+from ._buffer import ChatBuffer, ChatLine, speaker_id, summarize
 from ._data_source import MODULE
 
 HISTORY_MAX = 50
@@ -91,7 +92,7 @@ def format_lines(lines: list[ChatLine]) -> str:
     """
     return "\n".join(
         f"[{_format_time(line.at, '%m-%d %H:%M')}] "
-        f"{'你' if line.is_bot else line.name}({line.user_id})"
+        f"{'你' if line.is_bot else line.name}({speaker_id(line)})"
         f"{f' #{line.message_id}' if line.message_id else ''}: {line.text}"
         for line in lines
     )
@@ -215,6 +216,10 @@ class GroupHistory:
         names = await get_member_names(
             {row.user_id for row in rows if not row.is_bot}, group_id
         )
+        linked = {}
+        if PlatformUtils.get_platform_scope(bot) == "qq_api":
+            for user_id in {row.user_id for row in rows if not row.is_bot}:
+                linked[user_id] = await official_linked_qq(str(bot.self_id), user_id)
         lines = []
         for row in rows:
             text = row.plain_text or ""
@@ -231,6 +236,7 @@ class GroupHistory:
                     text,
                     row.create_time.timestamp(),
                     is_bot=row.is_bot,
+                    qq=linked.get(row.user_id),
                 )
             )
         return lines

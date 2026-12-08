@@ -19,7 +19,7 @@ from zhenxun.services.ai.core.exceptions import (
     LLMException,
     RunInterrupted,
 )
-from zhenxun.services.ai.run.context import CallerIdentity, RunContext, ScheduledDeps
+from zhenxun.services.ai.run.context import RunContext, ScheduledDeps
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
 from zhenxun.services.ai.tools.models import ToolOptions, ToolResult
@@ -629,13 +629,6 @@ class AITasks:
         bind_source(context, "task", management_check=management_check)
         context.state["_conversation"] = snapshot
         context.state["_scene_configuration"] = resolved
-        context.state["_dsh_chat_target"] = CallerIdentity(
-            "task",
-            platform,
-            str(bot.self_id),
-            params.target_subject or user_id or params.creator,
-            group_id,
-        )
         accepted_runner = resolved["effective"]["runner"]
         if accepted_runner == "dsh":
             await select_dsh_session(context, persona)

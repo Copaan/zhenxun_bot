@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 from typing import Any, Literal
 
@@ -104,34 +105,7 @@ def _parse_session(session_id: str) -> dict[str, Any]:
     from zhenxun.builtin_plugins.ai_chat._data_source import parse_session
 
     if session_id.startswith("ai_chat:dsh:"):
-        from zhenxun.services.ai.run import shared_agent
-        from zhenxun.services.ai.run.dsh import DshSessions, SdkSessions
-
-        records = [source._read() for source in (DshSessions, SdkSessions)]
-        item = next(
-            (
-                item
-                for data in records
-                for item in [*data["owners"].values(), *data["archives"]]
-                if item["local_id"] == session_id
-            ),
-            {},
-        )
-        return {
-            **item.get("identity", {}),
-            "shared": item.get("owner") == shared_agent.OWNER,
-            "dsh": {
-                key: item.get(key)
-                for key in (
-                    "remote_id",
-                    "mode",
-                    "revision",
-                    "quarantined",
-                    "archive_reason",
-                )
-            },
-        }
-
+        return {"bot_id": "", "group_id": None, "user_id": ""}
     bot_id, group_id, user_id = parse_session(session_id)
     return {"bot_id": bot_id, "group_id": group_id, "user_id": user_id or ""}
 
@@ -184,6 +158,7 @@ async def _session_page(term: str, page: int, size: int):
     if term:
         meta_filter += (
             f" AND (session_id LIKE {bind(pattern)} ESCAPE '!'"
+            f" OR scene_id LIKE {bind(pattern)} ESCAPE '!'"
             f" OR name LIKE {bind(pattern)} ESCAPE '!')"
         )
     msg_filter = f"session_id LIKE {bind(escaped(SESSION_PREFIX) + '%')} ESCAPE '!'"
@@ -221,7 +196,6 @@ async def list_sessions(
     page_size: int = Query(default=20, ge=1, le=100),
 ) -> Result:
     from zhenxun.builtin_plugins.ai_chat._sessions import scene_key
-    from zhenxun.builtin_plugins.ai_chat._shared_sessions import LEGACY
     from zhenxun.models.ai_chat_conversation import AIChatConversation
     from zhenxun.models.ai_chat_message import AIChatMessage
     from zhenxun.models.ai_chat_scene import AIChatScene
@@ -247,23 +221,29 @@ async def list_sessions(
     scenes = {
         row.scene_id: row
         for row in await AIChatScene.filter(
-            scene_id__in={
-                shared_agent.SCENE,
-                *(item.scene_id for item in conversations),
-            }
+            scene_id__in={item.scene_id for item in conversations}
         )
     }
+    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+    from zhenxun.services.ai.run.dsh_session import DshBindings
+
+    bindings = await DshBindings.opened(list(items), dsh_settings().transport)
+    for session_id, binding in bindings.items():
+        items[session_id]["dsh"] = {
+            key: binding.get(key)
+            for key in ("remote_id", "mode", "revision", "created")
+        }
     for item in conversations:
         row = items[item.session_id]
         scene = scenes.get(item.scene_id)
-        legacy = bool(LEGACY.fullmatch(item.scene_id))
-        if legacy:
-            scene = scenes.get(shared_agent.SCENE)
+        if item.session_id.startswith("ai_chat:dsh:") and not item.scene_id.startswith(
+            "ai_chat:dsh:"
+        ):
+            row.update(_parse_session(item.scene_id))
         row.update(
             name=item.name,
-            shared=bool(scene and scene.scene_id == shared_agent.SCENE) or legacy,
-            scene_id=shared_agent.SCENE if legacy else item.scene_id,
-            legacy_agent=legacy,
+            shared=item.scene_id == shared_agent.SCENE,
+            scene_id=item.scene_id,
             archived=item.archived,
             active=bool(scene and scene.current_id == item.session_id),
             revision=scene.revision if scene else 0,
@@ -276,7 +256,7 @@ async def list_sessions(
             else {},
             options={},
             created_at=item.created_at.isoformat(),
-            local=True,
+            local=not item.scene_id.startswith("ai_chat:dsh:"),
         )
     for row in items.values():
         if "local" not in row:
@@ -289,6 +269,17 @@ async def list_sessions(
                 archived=False,
             )
     return Result.ok({"total": rows[0]["total"], "items": list(items.values())})
+
+
+ACTION_INFO = {
+    "new": "已新建对话，旧对话和长期记忆保留。",
+    "switch": "已切换到此对话。",
+    "rename": "已重命名对话。",
+    "archive": "已归档对话，历史保留。",
+    "unarchive": "已恢复归档的对话。",
+    "delete": "已删除短期对话，长期记忆与用量记录保留。",
+    "reset": "已重置对话的短期记录，长期记忆保留。",
+}
 
 
 class SessionAction(BaseModel):
@@ -309,6 +300,7 @@ async def change_session(payload: SessionAction) -> Result:
         Conversations,
         scene_key,
     )
+    from zhenxun.services.ai.run.dsh_session import BindingConflict
 
     scene = _require_session(payload.scene_id)
     if (
@@ -325,11 +317,16 @@ async def change_session(payload: SessionAction) -> Result:
             name=payload.name,
             expected_revision=payload.expected_revision,
         )
-    except ConversationConflict as error:
+    except (ConversationConflict, BindingConflict) as error:
         raise HTTPException(409, detail={"message": str(error)}) from error
+    except asyncio.TimeoutError as error:
+        raise HTTPException(
+            409, detail={"message": "对话整理任务未能及时停止，请稍后重试。"}
+        ) from error
     except ValueError as error:
         raise HTTPException(422, detail={"message": str(error)}) from error
-    return Result.ok(result, info="对话操作已完成，长期记忆与用量记录保留。")
+    info = "已是当前对话。" if not result["changed"] else ACTION_INFO[payload.action]
+    return Result.ok(result, info=info)
 
 
 @router.get(
@@ -369,90 +366,33 @@ async def session_messages(
 @router.delete("/chat/sessions", dependencies=[authentication()], response_model=Result)
 async def reset_session(
     session_id: str = Query(min_length=1, max_length=255),
-    action: Literal["reset", "new", "archive"] = "reset",
-    expected_revision: int | None = None,
 ) -> Result:
+    """清空控制台会话的短期记录，运行中时拒绝；场景内的本地对话经 POST /chat/sessions
+    管理。"""
     from zhenxun.builtin_plugins.ai_chat._data_source import AIChatManager
+    from zhenxun.services.ai.run.dsh_session import DshBindings
+    from zhenxun.services.ai.run.session import session_manager
 
     _require_session(session_id)
-    if session_id.startswith("ai_chat:dsh:"):
-        from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
-        from zhenxun.services.ai.core.exceptions import RunInterrupted
-        from zhenxun.services.ai.run.dsh import DshSessions, SdkSessions
-
-        item = next(
-            (
-                i
-                for source in (DshSessions, SdkSessions)
-                for i in source._read()["owners"].values()
-                if i["local_id"] == session_id
-            ),
-            None,
-        )
-        if not item or (
-            expected_revision is not None and item["revision"] != expected_revision
-        ):
-            raise HTTPException(409, detail={"code": "dsh_session_changed"})
-        if item.get("mode") == "agent" and expected_revision is None:
-            raise HTTPException(409, detail={"message": "请先刷新 Agent 会话。"})
-        from zhenxun.services.ai.run.dsh_control import DshControl
-        from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
-
-        settings = dsh_settings()
-        if settings.transport != item.get("transport", "desktop"):
-            raise HTTPException(409, detail={"message": "执行端已切换，请刷新会话。"})
-        try:
-            if action == "new":
-                await DshControl.choose(
-                    None,
-                    settings,
-                    None,
-                    item["revision"],
-                    mode=item["mode"],
-                    previous=item,
+    if not session_id.startswith(CONSOLE_PREFIX):
+        raise HTTPException(422, detail={"message": "本地对话请通过对话管理操作。"})
+    if any(
+        active.session_id == session_id and task and not task.done()
+        for active, task in session_manager.runs.values()
+    ) or await DshBindings.has_inflight(session_id):
+        raise HTTPException(
+            409,
+            detail={
+                "message": (
+                    "会话正在运行或仍有未结束的 DSH 远端任务，"
+                    "请等待结束或先停止后再重置。"
                 )
-                return Result.ok(
-                    {"archived": False, "history_deleted": False},
-                    info="已选择新会话；旧历史保留，旧任务不会重跑。",
-                )
-            archive = settings.transport == "desktop" and action == "archive"
-            await DshControl.release(
-                settings, item, archive=archive, clear_history=action == "reset"
-            )
-        except (DshUnavailable, RunInterrupted) as exc:
-            raise HTTPException(409, detail={"message": str(exc)}) from exc
-        return Result.ok(
-            {
-                "archived": bool(archive and item.get("created")),
-                "history_deleted": False,
             },
-            info="已解除关联；原会话的远端历史保留。",
         )
-    if session_id.startswith(CONSOLE_PREFIX):
-        if action != "reset":
-            raise HTTPException(422, detail={"code": "console_reset_only"})
-        await AIChatManager.reset(session_id)
-    else:
-        from zhenxun.builtin_plugins.ai_chat._sessions import Conversations, scene_key
-        from zhenxun.models.ai_chat_conversation import AIChatConversation
-        from zhenxun.services.ai.run import shared_agent
-
-        item = await AIChatConversation.get_or_none(session_id=session_id)
-        scene = item.scene_id if item else scene_key(session_id)
-
-        if scene == shared_agent.SCENE and expected_revision is None:
-            raise HTTPException(409, detail={"message": "请先刷新共享 Agent 会话。"})
-        try:
-            await Conversations.change(
-                scene,
-                action,
-                target=session_id,
-                expected_revision=expected_revision,
-            )
-        except ValueError as error:
-            raise HTTPException(409, detail={"message": str(error)}) from error
+    await AIChatManager.reset(session_id)
+    await DshBindings.close_session(session_id, "reset")
     logger.info(f"WebUI 重置了 AI 聊天会话 {session_id}", "WebUi")
-    return Result.ok(info="会话记忆已清空。")
+    return Result.ok(info="已清空当前控制台对话记录。")
 
 
 @router.get("/chat/usage", dependencies=[authentication()], response_model=Result)

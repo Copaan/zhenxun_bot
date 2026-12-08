@@ -30,6 +30,7 @@ async def summarize(
     from zhenxun.services.ai.llm.api import chat
     from zhenxun.services.ai.llm.manager import get_default_model
 
+    from ._impression import impression_enabled, parse, prepare, save
     from ._memory import (
         MAX_CHAT_CHARS,
         MAX_ROWS,
@@ -47,12 +48,15 @@ async def summarize(
     from ._safety import Safety
 
     scope = session_scope(session_id)
-    from ._sessions import scene_key
-    from ._shared_sessions import LEGACY
+    from zhenxun.services.ai.run import shared_agent
 
-    if LEGACY.fullmatch(scene_key(session_id)):
+    from ._sessions import LEGACY_AGENT, scene_key
+
+    scene_id = scene_key(session_id)
+    legacy = bool(LEGACY_AGENT.fullmatch(scene_id))
+    shared = legacy or scene_id == shared_agent.SCENE
+    if legacy:
         from zhenxun.models.ai_chat_conversation import AIChatConversation
-        from zhenxun.services.ai.run import shared_agent
 
         if not await AIChatConversation.filter(
             session_id=session_id, scene_id=shared_agent.SCENE
@@ -86,6 +90,7 @@ async def summarize(
                     .limit(MAX_ROWS)
                 )
                 selected, lines, total = [], [], 0
+                spoke: list[str] = []
                 end_id, partial_id, offset = cursor.message_id, 0, 0
                 interrupted = set()
                 for row in rows:
@@ -143,6 +148,8 @@ async def summarize(
                         break
                     selected.append(row)
                     if text:
+                        if row.role == "user" and meta.get("reply_to_user"):
+                            spoke.append(str(meta["reply_to_user"]))
                         take = text[:room]
                         lines.append(label + take)
                         total += len(label) + len(take) + 1
@@ -175,6 +182,9 @@ async def summarize(
                 model = str(_cfg("MEMORY_MODEL", "")).strip() or None
                 begun = time.monotonic()
                 status, output, error, tokens, memory = "silent", "", "", 0, None
+                updates: dict[str, str] = {}
+                revisions: dict[str, int] = {}
+                written = 0
                 try:
                     parsed: list[dict] = []
                     if lines:
@@ -190,17 +200,27 @@ async def summarize(
                             or BotConfig.self_nickname
                             or "Bot"
                         )
+                        extra, revisions = (
+                            await prepare(scope, spoke)
+                            if spoke and not shared and impression_enabled()
+                            else ("", {})
+                        )
                         prompt = SUMMARY_PROMPT.format(
                             name=name,
                             scene=f"群 {scope[0]}" if scope[0] else "私聊",
                             start=selected[0].created_at.isoformat(),
                             end=selected[-1].created_at.isoformat(),
+                            extra=extra,
                             chat="\n".join(lines),
                         )
                         response = await chat(prompt, model=model, timeout=120)
                         output = response.text
                         tokens = parse_usage_info(response.usage_info).total_tokens
                         parsed = _parse_json(output)
+                        for uid, content in parse(output, list(revisions)).items():
+                            content, blocked = Safety.filter_output(content)
+                            if content and not blocked:
+                                updates[uid] = content
                     items = []
                     for item in parsed[:5]:
                         summary = item["summary"].strip()
@@ -262,6 +282,10 @@ async def summarize(
                                 using_db=connection,
                             )
                             status = "ok"
+                        if updates and impression_enabled():
+                            written = await save(connection, scope, updates, revisions)
+                            if written:
+                                status = "ok"
                         current.message_id = end_id
                         current.state = {
                             **(
@@ -326,6 +350,7 @@ async def summarize(
                                 "attempt": attempts + 1,
                                 "start": selected[0].id,
                                 "end": selected[-1].id,
+                                **({"impressions": written} if written else {}),
                             },
                         )
                     except Exception as exc:

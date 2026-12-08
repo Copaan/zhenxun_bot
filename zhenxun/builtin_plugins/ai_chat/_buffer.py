@@ -47,6 +47,20 @@ class ChatLine:
     withdrawn: bool = False
     message_index: str | None = None
     native_user: str | None = None
+    qq: str | None = None
+    """官方用户关联的 QQ 号"""
+
+
+def speaker_id(line: ChatLine) -> str:
+    """发言者标识，官方用户关联了 QQ 号时附上 QQ 号
+
+    参数:
+        line: 消息
+
+    返回:
+        str: 用户id，关联时为 `用户id, QQ 号码`
+    """
+    return f"{line.user_id}, QQ {line.qq}" if line.qq else line.user_id
 
 
 @dataclass(frozen=True)
@@ -383,7 +397,7 @@ class ChatBuffer:
 
         return "\n".join(
             f"[{stamp(line.at)}] "
-            f"{speaker(line)}({line.user_id})"
+            f"{speaker(line)}({speaker_id(line)})"
             f"{f' #{line.message_id}' if line.message_id else ''}: {line.text}"
             for line in lines
         )

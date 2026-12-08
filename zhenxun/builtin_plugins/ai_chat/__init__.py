@@ -21,6 +21,7 @@ from zhenxun.services.ai.run.commands import LEGACY, classify_input
 from zhenxun.services.ai.run.context import NoneBotDeps
 from zhenxun.services.ai.run.dsh import DshRuntime
 from zhenxun.services.ai.utils.runtime import ChatAddress, ContextUtils
+from zhenxun.services.business_identity import official_linked_qq
 from zhenxun.services.log import logger
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 from zhenxun.utils.message import MessageUtils
@@ -137,6 +138,10 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
         return False
     if not classify_input(bot, event, message)[0]:
         return False
+    qq = None
+    if address.platform == "qq_api" and address.native_user:
+        qq = await official_linked_qq(address.bot_id, address.native_user)
+        object.__setattr__(event, "_zx_linked_qq", qq)
     message = state[MESSAGE_KEY] = await _with_reply(bot, event, message)
     deps = NoneBotDeps(bot=bot, event=event)
     group_id = ContextUtils.extract_group_id(deps)
@@ -154,6 +159,7 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
             reply_to=ChatBuffer.reply_id(bot.self_id, group_id, event, message),
             message_index=ChatBuffer.message_index(event),
             native_user=address.native_user,
+            qq=qq,
         )
         ChatBuffer.record(bot.self_id, group_id, line)
         state["ai_chat_anchor"] = line.sequence
@@ -298,10 +304,30 @@ if Memory.cursors not in HISTORY_RETAIN:
     pass_context=True,
 )
 async def _start_ai_runs(context):
+    from tortoise.exceptions import IntegrityError
+
+    from zhenxun.services.ai.run.dsh import DSH_PATH
     from zhenxun.services.ai.run.dsh_connection import DshConnection
     from zhenxun.services.ai.run.dsh_sdk import SdkClient
+    from zhenxun.services.ai.run.dsh_session import DshBindings
     from zhenxun.services.ai.run.session import session_manager
 
+    from ._runner import agent_runner, dsh_settings
+
+    try:
+        await DshBindings.import_legacy(
+            DSH_PATH,
+            dsh_settings().transport if agent_runner() == "dsh" else None,
+        )
+    except (OSError, ValueError, IntegrityError) as error:
+        logger.warning(f"DSH 旧版会话映射未导入：{error}", MODULE)
+    from ._sessions import ConversationConflict, Conversations
+
+    try:
+        if moved := await Conversations.import_legacy_agents():
+            logger.info(f"旧版个人 Agent 对话已并入共享 Agent：{moved} 个", MODULE)
+    except ConversationConflict as error:
+        logger.warning(f"旧版个人 Agent 对话未并入：{error}", MODULE)
     SdkClient.start_lifecycle()
     await session_manager.start()
     DshConnection.start(context=context)

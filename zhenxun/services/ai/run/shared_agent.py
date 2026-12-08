@@ -14,47 +14,6 @@ def mapping_lock(transport: str):
     return _locks.setdefault(transport, asyncio.Lock())
 
 
-async def last_activity(session_id: str) -> float:
-    """读取最近一次确认可见的助手消息时间，不把重命名、失败或新建算作对话。"""
-    from zhenxun.models.ai_chat_message import AIChatMessage
-
-    rows = AIChatMessage.filter(
-        session_id=session_id, role="assistant", is_summary=False
-    )
-    before = None
-    latest = 0.0
-    while True:
-        batch = (
-            await (rows.filter(id__lt=before) if before is not None else rows)
-            .order_by("-id")
-            .limit(64)
-            .values("id", "metadata", "created_at")
-        )
-        for row in batch:
-            meta = row["metadata"] or {}
-            if meta.get("chat_settled") and meta.get("chat_visible"):
-                latest = row["created_at"].timestamp()
-                break
-        if latest or len(batch) < 64:
-            break
-        before = batch[-1]["id"]
-    from zhenxun.models.ai_agent_run import AIAgentRun
-
-    runs = AIAgentRun.filter(
-        session_id=session_id,
-        source__in=["qq", "webui"],
-        status__in=["ok", "partial"],
-    )
-    if latest:
-        from datetime import datetime, timezone
-
-        runs = runs.filter(created_at__gt=datetime.fromtimestamp(latest, timezone.utc))
-    async for row in runs.only("details", "created_at").order_by("-created_at"):
-        if (row.details or {}).get("delivery", {}).get("status") in {"sent", "partial"}:
-            return row.created_at.timestamp()
-    return latest
-
-
 def check_live(*ids: str, shared: bool = True, context=None) -> None:
     """核验本地排队、执行和投递，不取消另一入口的请求。"""
     from .session import session_manager
@@ -100,4 +59,7 @@ async def check_receipts(*ids: str, context=None, protect_history=False) -> None
             )
         )
     ):
-        raise ValueError("会话还有未核验的运行收据，未切换或重放。")
+        raise ValueError(
+            "该对话仍有结果未确认的运行记录，暂不能执行重置、删除或修改参数，"
+            "请先核对运行状态。"
+        )

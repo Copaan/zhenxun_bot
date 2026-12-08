@@ -23,8 +23,11 @@ from zhenxun.models.business_identity import (
     BusinessDailyClaim,
     BusinessIdentityLink,
 )
+from zhenxun.models.qq_link_authorization import QQLinkAuthorization  # noqa: F401
+from zhenxun.models.qq_link_member import QQLinkMember
 from zhenxun.models.user_console import UserConsole
 from zhenxun.services.cache.bounded_ttl import BoundedTTLCache
+from zhenxun.services.log import logger
 from zhenxun.services.platform_identity import business_write_scope
 from zhenxun.utils.time_utils import TimeUtils
 
@@ -66,6 +69,7 @@ _current: ContextVar[BusinessIdentity | None] = ContextVar(
 )
 _links = BoundedTTLCache("BUSINESS_IDENTITY", ttl_seconds=30, max_items=2048)
 _inflight: dict[str, asyncio.Task] = {}
+_linked_qq = BoundedTTLCache("OFFICIAL_LINKED_QQ", ttl_seconds=30, max_items=4096)
 
 
 def platform_identity(bot, event, session) -> ProtocolIdentity:
@@ -253,10 +257,153 @@ async def _verify_observed_onebot(db, link, protocol, evidence) -> None:
     )
 
 
+async def official_bound_uin(db, app_id: str, subject_digest: str) -> str | None:
+    """查询官方用户当前生效绑定的 QQ 号，只计算生效授权中的绑定
+
+    参数:
+        db: 数据库连接
+        app_id: 官方机器人 AppID
+        subject_digest: sha256(openid)
+
+    返回:
+        str | None: QQ 号，未绑定或多个授权给出不同 QQ 号时为 None
+    """
+    uins = {
+        str(uin)
+        for uin in await QQLinkMember.filter(
+            app_id=app_id,
+            subject_digest=subject_digest,
+            authorization__status="active",
+        )
+        .using_db(db)
+        .values_list("uin", flat=True)
+    }
+    if len(uins) > 1:
+        logger.warning(
+            f"官方用户 {subject_digest[:12]} 在 {app_id} 下绑定了多个 QQ 号，暂不生效",
+            "QQ关联",
+        )
+        return None
+    return next(iter(uins), None)
+
+
+async def official_linked_qq(app_id: str, openid: str) -> str | None:
+    """官方用户当前关联的 QQ 号，结果缓存 30 秒
+
+    参数:
+        app_id: 官方机器人 AppID
+        openid: 官方用户 openid
+
+    返回:
+        str | None: QQ 号，未关联或查询失败时为 None
+    """
+    key = (app_id, openid)
+    cached = await _linked_qq.get(key)
+    if cached is None:
+        digest = sha256(openid.encode()).hexdigest()
+        try:
+            cached = await official_bound_uin(None, app_id, digest) or ""
+        except Exception as e:
+            logger.warning("查询官方用户关联 QQ 失败", "QQ关联", e=e)
+            return None
+        await _linked_qq.set(key, cached)
+    return cached or None
+
+
+async def qq_account_id(db, uin: str) -> int:
+    """获取 QQ 号对应的业务账号，没有时按 QQ 账号创建
+
+    参数:
+        db: 数据库连接
+        uin: QQ 号
+
+    返回:
+        int: 业务账号id
+    """
+    subject = sha256(uin.encode()).hexdigest()
+    link = (
+        await BusinessIdentityLink.filter(
+            id=identity_digest("qq_client", "", "user", "", subject)
+        )
+        .using_db(db)
+        .first()
+    )
+    if link is not None:
+        return link.account_id
+    existing = await UserConsole.filter(user_id=uin).using_db(db).first()
+    if existing is not None:
+        if existing.platform not in {None, "", "qq", "qq_client"}:
+            raise BusinessIdentityError(
+                "目标 QQ 号对应的历史账号属于其他平台，无法绑定"
+            )
+        return existing.id
+    with business_write_scope({uin}):
+        user, _ = await UserConsole.get_or_create_user(uin, "qq_client")
+    if user.platform not in {None, "", "qq", "qq_client"}:
+        raise BusinessIdentityError("目标 QQ 号对应的历史账号属于其他平台，无法绑定")
+    return user.id
+
+
+async def sync_official_binding(
+    db, app_id: str, subject_digest: str, evidence: dict
+) -> list[str]:
+    """按当前生效绑定改写官方用户全部身份映射的账号，未绑定时恢复原账号
+
+    参数:
+        db: 事务连接
+        app_id: 官方机器人 AppID
+        subject_digest: sha256(openid)
+        evidence: 写入变更记录的依据
+
+    返回:
+        list[str]: 账号发生变化的身份映射id，提交后需调用 invalidate_identity
+    """
+    query = BusinessIdentityLink.filter(
+        domain="qq_api", app_id=app_id, subject_digest=subject_digest
+    ).using_db(db)
+    if db.capabilities.dialect == "sqlite":
+        await query.update(revision=F("revision"))
+    links = await query.order_by("id").select_for_update()
+    if not links:
+        return []
+    uin = await official_bound_uin(db, app_id, subject_digest)
+    target = None
+    if uin:
+        try:
+            target = await qq_account_id(db, uin)
+        except BusinessIdentityError as e:
+            logger.warning(f"跳过绑定到 {uin}：{e}", "QQ关联")
+    changed = []
+    for link in links:
+        account_id = target or link.original_account_id
+        if link.account_id == account_id:
+            continue
+        previous = link.account_id
+        link.account_id = account_id
+        link.revision += 1
+        link.bound_at = TimeUtils.now() if target else None
+        await link.save(
+            using_db=db, update_fields=["account_id", "revision", "bound_at"]
+        )
+        await AccountBindingChange.create(
+            using_db=db,
+            id=identity_digest("qq-link", link.id, link.revision),
+            identity_id=link.id,
+            action="bind" if target else "unbind",
+            previous_account_id=previous,
+            account_id=account_id,
+            revision=link.revision,
+            evidence={"uin": uin or "", **evidence},
+        )
+        changed.append(link.id)
+    return changed
+
+
 async def _ensure_link(protocol: ProtocolIdentity, evidence=None):
     cached = await _links.get(protocol.key)
     if cached is not None and cached.verified:
         return cached
+    repaired: list[str] = []
     async with in_transaction() as db:
         await acquire_sqlite_identity_write(db, [protocol.key])
         link = (
@@ -311,6 +458,13 @@ async def _ensure_link(protocol: ProtocolIdentity, evidence=None):
                         "existing_account": not account_created,
                     },
                 )
+                if protocol.domain == "qq_api":
+                    repaired = await sync_official_binding(
+                        db,
+                        protocol.app_id,
+                        protocol.subject_digest,
+                        {"trigger": "provision"},
+                    )
             # A concurrent creator may have won get_or_create. Lock the winner
             # before promoting provenance, just as for an existing mapping.
             link = (
@@ -324,6 +478,8 @@ async def _ensure_link(protocol: ProtocolIdentity, evidence=None):
         result = BusinessIdentity(
             protocol, account.id, account.user_id, link.revision, link.verified
         )
+    for key in repaired:
+        await invalidate_identity(key)
     await _links.set(protocol.key, result)
     return result
 
@@ -471,6 +627,12 @@ async def validate_business_write(keys: list[str], db) -> None:
 
 async def invalidate_identity(key: str) -> None:
     await _links.delete(key)
+    await _linked_qq.clear()
+
+
+async def invalidate_linked_qq() -> None:
+    """清空官方用户到 QQ 号的关联缓存"""
+    await _linked_qq.clear()
 
 
 async def identity_daily_claimed(db) -> bool:

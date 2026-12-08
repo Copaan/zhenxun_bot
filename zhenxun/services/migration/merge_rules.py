@@ -40,6 +40,8 @@ KEYS = {
     "AIPersona": ("name",),
     "AIChatGroup": ("group_id",),
     "AIMemoryCursor": ("session_id",),
+    "AIImpression": ("scope", "user_id"),
+    "AIDshBinding": ("transport", "remote_id"),
     "AISticker": ("md5",),
     "AIStickerBlock": ("md5",),
     "AIModelStat": ("hour", "model", "task"),
@@ -53,6 +55,9 @@ KEYS = {
         "subject_digest",
     ),
     "BusinessDailyClaim": ("identity_id", "day"),
+    "QQLinkAuthorization": ("id",),
+    "QQLinkGroup": ("authorization_id", "app_id", "group_openid"),
+    "QQLinkMember": ("authorization_id", "app_id", "subject_digest"),
 }
 
 

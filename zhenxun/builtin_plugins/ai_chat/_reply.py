@@ -1041,19 +1041,32 @@ async def send_reply(
     *,
     context=None,
 ) -> DeliveryResult:
-    """向当前事件发送回复并返回逐段投递结果。"""
+    """向当前事件发送回复并返回逐段投递结果；主动插话只引用插话选定的目标消息。"""
+    claim = context.state.get("_interjection") if context else None
 
     async def send(message: UniMessage, first: bool) -> bool:
-        if context and bot and PlatformUtils.get_platform_scope(bot) == "qq_api":
+        quote = first and quote_reply(group_id)
+        qq_api = bool(bot) and PlatformUtils.get_platform_scope(bot) == "qq_api"
+        if claim is not None:
+            target = claim.target if quote else None
+            reference = (
+                (target.message_index if qq_api else target.message_id)
+                if target
+                else None
+            )
+            if reference:
+                message = UniMessage(Reply(reference)) + message
+            quote = False
+        if context and qq_api:
             return await send_to_turn(
                 bot,
                 context.get_user_id(),
                 group_id,
                 message,
                 context,
-                quote=first and quote_reply(group_id),
+                quote=quote,
             )
-        receipt = await message.send(reply_to=first and quote_reply(group_id))
+        receipt = await message.send(reply_to=quote)
         if bot and message.has(Reference):
             note_forward(bot.self_id, group_id, text)
         return receipt

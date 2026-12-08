@@ -269,19 +269,35 @@ def _relaunch(
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
     }
+    stopped: set[tuple[int, float]] = set()
+    for item in tree:
+        try:
+            stopped.add((item.pid, item.create_time()))
+        except psutil.Error:
+            stopped.add((item.pid, 0.0))
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         try:
-            subprocess.Popen(
-                command,
-                creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
-                **options,
-            )
-        except OSError:
-            subprocess.Popen(command, creationflags=flags, **options)
+            try:
+                subprocess.Popen(
+                    command,
+                    creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                    **options,
+                )
+            except OSError:
+                subprocess.Popen(command, creationflags=flags, **options)
+        except OSError as error:
+            raise DshUnavailable(
+                f"DSH 桌面已退出但重新启动失败：{error}，请手动打开桌面。"
+            ) from error
     else:
-        subprocess.Popen(command, start_new_session=True, **options)
-    return executable, {item.pid for item in tree}
+        try:
+            subprocess.Popen(command, start_new_session=True, **options)
+        except OSError as error:
+            raise DshUnavailable(
+                f"DSH 桌面已退出但重新启动失败：{error}，请手动打开桌面。"
+            ) from error
+    return executable, stopped
 
 
 async def restart_desktop(
@@ -303,7 +319,12 @@ async def restart_desktop(
         endpoints = [
             e
             for e in await asyncio.to_thread(desktop_endpoints)
-            if e.executable == executable and e.identity[0] not in stopped
+            if e.executable == executable
+            and not any(
+                e.identity[0] == pid
+                and (not ctime or abs(e.identity[1] - ctime) <= 1.0)
+                for pid, ctime in stopped
+            )
         ]
         for endpoint in endpoints:
             if await asyncio.to_thread(_probe_dsh_http, endpoint.url):

@@ -154,12 +154,12 @@ def validate_delegation(project: Path, launcher_pid: int, identity: str) -> None
     ):
         raise LeaseError("launcher_identity_mismatch")
     try:
-        ancestors = {
-            parent.pid: parent.create_time() for parent in psutil.Process().parents()
-        }
+        ancestors = {parent.pid: parent for parent in psutil.Process().parents()}
+        parent = ancestors.get(launcher_pid)
+        matched = parent is not None and same_birth(parent, owner["created_at"])
     except psutil.Error:
         raise LeaseError("launcher_identity_unconfirmed") from None
-    if ancestors.get(launcher_pid) != owner["created_at"]:
+    if not matched:
         raise LeaseError("launcher_identity_mismatch")
     lock = FileLock(str(root / "instance.lock"), timeout=0)
     try:

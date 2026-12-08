@@ -63,14 +63,32 @@ async def console_answer(payload: ConsoleAnswerRequest, request: Request) -> Res
         or context.run.caller.source != "webui"
         or context.run.caller.user_id != f"webui:{subject}"
     ):
-        raise HTTPException(409, detail={"code": "question_not_current"})
+        raise HTTPException(
+            409,
+            detail={
+                "code": "question_not_current",
+                "message": "该确认请求已失效或本轮已结束。",
+            },
+        )
     try:
         PermissionUtils.ensure_current(context)
     except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
-        raise HTTPException(409, detail={"code": "question_not_current"}) from exc
+        raise HTTPException(
+            409,
+            detail={
+                "code": "question_not_current",
+                "message": "该确认请求已失效或本轮已结束。",
+            },
+        ) from exc
     pending = context.state.get("_dsh_question")
     if not pending or pending[0] != payload.question_id or pending[1].done():
-        raise HTTPException(409, detail={"code": "question_not_current"})
+        raise HTTPException(
+            409,
+            detail={
+                "code": "question_not_current",
+                "message": "该确认请求已失效或本轮已结束。",
+            },
+        )
     pending[1].set_result(payload.answer)
     return Result.ok(info="已提交本轮回答。")
 
@@ -105,72 +123,25 @@ async def set_console_entry(payload: ConsoleEntry, request: Request) -> Result:
 async def resolve_console_session(
     request: Request, persona_id: int | None = None, owner: str | None = None
 ) -> Result:
-    from zhenxun.builtin_plugins.ai_chat._agent import AGENT_ACTIVE_KEY, bind_source
-    from zhenxun.builtin_plugins.ai_chat._runner import (
-        agent_runner,
-        dsh_settings,
-    )
+    """只读当前控制台对话；共享 Agent 没有当前对话时为空，首次发送时新建。"""
+    from zhenxun.builtin_plugins.ai_chat._runner import agent_runner
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
-    from zhenxun.services.ai.run.context import RunContext, ScheduledDeps
-    from zhenxun.services.ai.run.dsh import DshSessions
-
-    from ....security import validate_access_token
 
     subject = management_subject(request)
     if owner is not None:
         raise HTTPException(422, detail={"message": "控制台不能指定其他使用者。"})
     personal = await Conversations.owner_entry(None, console_entry(subject))
-    data = {"agent": bool(personal), "executor": agent_runner()}
-    if data["executor"] == "local":
-        from zhenxun.builtin_plugins.ai_chat._sessions import ConversationConflict
-
-        try:
-            snapshot = await Conversations.snapshot(personal) if personal else None
-        except ConversationConflict as exc:
-            return Result.ok(
-                {
-                    **data,
-                    "session_id": None,
-                    "revision": None,
-                    "selection_issue": str(exc),
-                }
-            )
-        return Result.ok(
-            {
-                **data,
-                "session_id": snapshot["session_id"]
-                if snapshot
-                else console_session(persona_id),
-                "revision": snapshot["revision"] if snapshot else None,
-            }
-        )
-    context = RunContext(
-        deps=ScheduledDeps(user_id=f"webui:{subject}", platform="webui")
-    )
-    credential = request.headers.get("Authorization", "")
-    bind_source(
-        context, "webui", management_check=lambda: validate_access_token(credential)
-    )
-    context.state[AGENT_ACTIVE_KEY] = bool(personal)
-    context.state["_personal_scene"] = personal
-    mode = "agent" if personal else "chat"
-    records = DshSessions.for_settings(dsh_settings())
-    store = records._read()
-    item = store["owners"].get(records.owner(context, mode))
-    from zhenxun.services.ai.run import shared_agent
-
-    unmapped_agent = bool(
-        mode == "agent"
-        and item is None
-        and any(row.get("owner") == shared_agent.OWNER for row in store["archives"])
-    )
+    snapshot = await Conversations.inspect(personal) if personal else None
     return Result.ok(
         {
-            "session_id": item["local_id"] if item else None,
-            **data,
-            "mode": mode,
-            "revision": item["revision"] if item else None,
-            "unmapped_agent": unmapped_agent,
+            "agent": bool(personal),
+            "executor": agent_runner(),
+            "mode": "agent" if personal else "chat",
+            "session_id": snapshot["session_id"]
+            if snapshot
+            else console_session(persona_id),
+            "revision": snapshot["revision"] if snapshot else None,
+            "scene_id": snapshot["scene_id"] if snapshot else None,
         }
     )
 
@@ -337,7 +308,6 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     context.state["_dsh_ask"] = ask_dsh
     runner = agent_runner()
     snapshot = None
-    binding = None
     try:
         if payload.executor and payload.executor != runner:
             raise ValueError("执行器已变化")
@@ -345,9 +315,10 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         context.state["_personal_scene"] = personal
         if personal:
             context.run.follow_up = False
-            snapshot = await Conversations.snapshot(
-                personal, activate=runner == "local"
-            )
+            seen = await Conversations.inspect(personal)
+            if payload.revision not in (None, seen["revision"]):
+                raise ValueError("共享对话已变化")
+            snapshot = await Conversations.snapshot(personal)
             context.state["_conversation"] = snapshot
             context.state["_entry_scene"] = console_entry(subject)
             context.state["_scene_configuration"] = await Conversations.resolve(
@@ -357,23 +328,14 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
                 raise ValueError("共享会话已停用")
             persona = await Conversations.persona(snapshot, None, None)
             context.session_id = context.session.session_id = snapshot["session_id"]
-            if (
-                runner == "local"
-                and payload.revision is not None
-                and payload.revision != snapshot["revision"]
-            ):
-                raise ValueError("共享对话已变化")
         if runner == "dsh":
-            binding = await select_dsh_session(context, persona)
-            if payload.revision is not None and payload.revision != binding["revision"]:
-                raise ValueError("DSH 会话已变化")
+            await select_dsh_session(context, persona)
         if payload.session_id and payload.session_id != context.session_id:
             raise ValueError("会话已变化")
     except (Exception, RunInterrupted) as exc:
         stale = isinstance(exc, ValueError) and str(exc) in {
             "执行器已变化",
             "共享对话已变化",
-            "DSH 会话已变化",
             "会话已变化",
             "管理登录或控制台入口已变化，请刷新后重新发送。",
         }
@@ -411,12 +373,7 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     AIChatManager.configuration(context, None, persona, runner)
 
     def current_revision() -> int | None:
-        active_binding = context.state.get("_dsh_binding") or binding
-        if active_binding:
-            return active_binding.get("revision")
-        if snapshot:
-            return snapshot.get("revision")
-        return None
+        return snapshot.get("revision") if snapshot else None
 
     await queue.put(
         {
@@ -487,13 +444,18 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         available = bool(allowed and actual)
         if runner == "dsh":
             available = bool(
-                allowed and context.run.operations.get("dsh", {}).get("mode") == "agent"
+                allowed
+                and context.run.operations.get("dsh", {}).get("mode")
+                in {"agent", "native"}
             )
         reason = ""
         if payload.agent and not available:
-            reason = context.state.get(
-                "_permission_reason", "当前人设没有可用的敏感工具"
+            default_reason = (
+                "当前人设或授权不允许使用 DSH 原生 Agent"
+                if runner == "dsh"
+                else "当前人设没有可用的敏感工具"
             )
+            reason = context.state.get("_permission_reason", default_reason)
         done = {
             "type": "done",
             "run_id": turn.run_id,
@@ -668,67 +630,49 @@ async def console_run(payload: ConsoleRequest, request: Request) -> StreamingRes
 
 @router.post("/console/stop", dependencies=[authentication()], response_model=Result)
 async def console_stop(payload: ConsoleStopRequest, request: Request) -> Result:
-    from zhenxun.builtin_plugins.ai_chat._commands import stop_message
-    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
-    from zhenxun.services.ai.run.dsh import DshSessions
-    from zhenxun.services.ai.run.dsh_control import DshControl
-    from zhenxun.services.ai.run.session import session_manager
+    from zhenxun.builtin_plugins.ai_chat._commands import stop_message, stop_runs
 
     subject = management_subject(request)
     session = console_session(payload.persona_id)
-    captured = []
-    for run_id, (context, task) in list(session_manager.runs.items()):
-        if payload.run_id and run_id != payload.run_id:
-            continue
+    user = f"webui:{subject}"
+
+    def owns(context) -> bool:
         caller = context.run.caller
-        owned = (
+        return bool(
             caller is not None
             and caller.source == "webui"
-            and caller.user_id == f"webui:{subject}"
+            and caller.user_id == user
+            and (
+                payload.run_id
+                or context.session_id == session
+                or context.state.get("_dsh_binding")
+            )
         )
-        if payload.run_id and not owned:
-            raise HTTPException(409, detail={"message": "运行不属于当前账号"})
-        if owned and (
-            payload.run_id
-            or context.session_id == session
-            or context.state.get("_dsh_binding")
-        ):
-            captured.append((run_id, context))
-    completed = [await session_manager.stop(run_id) for run_id, _ in captured]
-    states = [
-        context.run.operations.get("dsh", {}).get("stop", "unknown")
-        for _, context in captured
-        if context.state.get("_dsh_binding")
-    ]
+
+    def receipt(item, row) -> bool:
+        return (
+            bool(payload.run_id)
+            and row is not None
+            and row.session_id == item["local_id"]
+            and row.source == "webui"
+            and row.user_id == user
+        )
+
+    try:
+        completed, results = await stop_runs(owns, receipt, payload.run_id or "")
+    except PermissionError as error:
+        raise HTTPException(409, detail={"message": "运行不属于当前账号"}) from error
     if not payload.run_id:
         task = _tasks.get(session + ":" + hashlib.sha256(subject.encode()).hexdigest())
         if task and not task.done():
             task.cancel()
             _, pending = await asyncio.wait({task}, timeout=10)
             completed.append(not pending)
-    settings = dsh_settings()
-    records = DshSessions.for_settings(settings)
-    captured_ids = {run_id for run_id, _ in captured}
-    for item in records._read()["owners"].values():
-        flight = item.get("inflight") or {}
-        run_id = flight.get("run_id")
-        if not run_id or run_id in captured_ids or payload.run_id != run_id:
-            continue
-        from zhenxun.models.ai_agent_run import AIAgentRun
-
-        if not await AIAgentRun.filter(
-            run_id=run_id,
-            source="webui",
-            user_id=f"webui:{subject}",
-            session_id=item["local_id"],
-        ).exists():
-            continue
-        result = await DshControl.stop_owned(settings, dict(item), run_id)
-        states.append(result["state"])
+    states = [r["state"] for r in results]
     local_done = all(completed)
     info = (
         stop_message(states, local_done)
         if completed or states
-        else "没有本账号的登记运行；未对无归属的原生活动执行停止。"
+        else "当前账号没有进行中的控制台对话；其他外部任务未受影响。"
     )
     return Result.ok({"local_done": local_done, "remote_states": states}, info=info)
