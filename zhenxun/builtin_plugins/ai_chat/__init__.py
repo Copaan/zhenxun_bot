@@ -106,6 +106,8 @@ async def _with_reply(bot: Bot, event: Event, message: UniMessage) -> UniMessage
 
 async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) -> bool:
     """供模糊词条判断定向唤醒，不消费补问、不登记消息或触发插话。"""
+    if not await AIChatManager.is_globally_enabled():
+        return False
     if not ChatAddress.resolve(bot, event):
         return False
     chat, command = classify_input(bot, event, message)
@@ -134,6 +136,8 @@ async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) ->
 
 
 async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool:
+    if not await AIChatManager.is_globally_enabled():
+        return False
     if not message or not (address := ChatAddress.resolve(bot, event)):
         return False
     if not classify_input(bot, event, message)[0]:
@@ -200,6 +204,8 @@ async def _group_recall(event: Event, state: T_State) -> bool:
 
 @on_notice(rule=_group_recall, priority=1, block=False).handle()
 async def _withdraw(bot: Bot, state: T_State):
+    if not AIChatManager.globally_enabled():
+        return
     group, message_id = state["ai_chat_recall"]
     from zhenxun.utils.platform import PlatformUtils
 
@@ -217,6 +223,8 @@ _chat_matcher = on_message(rule=_rule, priority=999, block=False)
 async def _control_rule(
     bot: Bot, event: Event, message: UniMsg, state: T_State
 ) -> bool:
+    if not await AIChatManager.is_globally_enabled():
+        return False
     _, value = classify_input(bot, event, message)
     if value is None:
         return False
@@ -262,7 +270,7 @@ async def _control(bot: Bot, event: Event, state: T_State):
 async def _record_bot_send(
     bot: Bot, exception: Exception | None, api: str, data: dict[str, Any], result: Any
 ):
-    if exception is not None:
+    if exception is not None or not AIChatManager.globally_enabled():
         return
     if api == "post_group_messages" and (openid := data.get("group_openid")):
         group_id = f"qq_api:{bot.self_id}:group:{openid}"
@@ -291,11 +299,100 @@ if Memory.cursors not in HISTORY_RETAIN:
     HISTORY_RETAIN.append(Memory.cursors)
 
 
+_runtime_lock = asyncio.Lock()
+
+
+async def start_ai_runtime(*, context: Any = None) -> None:
+    """启动内置 AI 运行时与后台同步组件（可重复调用）"""
+    from zhenxun.services.ai.run.dsh_connection import DshConnection
+    from zhenxun.services.ai.run.dsh_sdk import SdkClient
+    from zhenxun.services.ai.run.session import session_manager
+
+    from . import _kb_sources
+
+    async with _runtime_lock:
+        SdkClient.start_lifecycle()
+        await session_manager.start()
+        DshConnection.start(context=context)
+        await _kb_sources.start()
+
+
+async def stop_ai_runtime(*, shutdown: bool = False) -> None:
+    """停止内置 AI 全部运行中对话、后台任务与 DSH/SDK 宿主
+
+    参数:
+        shutdown: True 表示进程关闭收尾，False 表示运行时全局开关停用
+    """
+    from zhenxun.services.ai.run.dsh_connection import DshConnection
+    from zhenxun.services.ai.run.dsh_sdk import SdkClient
+    from zhenxun.services.ai.run.session import session_manager
+    from zhenxun.services.lifecycle.deadline import remaining_timeout
+
+    from . import _kb_sources
+
+    async with _runtime_lock:
+        SdkClient.closing = True
+        try:
+            if shutdown:
+                drain_budget = max(0.01, min(6.0, remaining_timeout(12.0) - 4.0))
+                await asyncio.wait_for(session_manager.shutdown(), drain_budget)
+            else:
+                ids = [
+                    run_id
+                    for run_id, (ctx, _) in list(session_manager.runs.items())
+                    if ctx.run.source in {"qq", "interject", "task", "webui"}
+                    and not ctx.run.parent_run_id
+                ]
+                if ids:
+                    await asyncio.gather(
+                        *(session_manager.stop(run_id) for run_id in ids),
+                        return_exceptions=True,
+                    )
+        except asyncio.TimeoutError:
+            logger.warning("AI 运行排空超时，继续执行资源收尾。", MODULE)
+        finally:
+            for wait in list(AtWaiter._futures.values()):
+                if not wait.future.done():
+                    wait.future.cancel()
+            AtWaiter._futures.clear()
+            # 阶段 1：停止知识同步、记忆整理与残留 DSH/SDK 轮次（需回调与宿主仍在线）
+            phase1 = await asyncio.gather(
+                _kb_sources.stop(),
+                Memory.stop(shutdown=shutdown),
+                DshRuntime.close(),
+                return_exceptions=True,
+            )
+            for component, result in zip(("知识库同步", "记忆", "DSH 转发"), phase1):
+                if isinstance(result, BaseException):
+                    logger.warning(
+                        f"{component}停止待核验：{type(result).__name__}", MODULE
+                    )
+            # 阶段 2：所有轮次 detach 完毕后再关闭回调服务并排空空闲 SDK 宿主
+            phase2 = await asyncio.gather(
+                DshConnection.close(),
+                SdkClient.shutdown(),
+                return_exceptions=True,
+            )
+            for component, result in zip(("DSH 回调", "SDK 宿主"), phase2):
+                if isinstance(result, BaseException):
+                    logger.warning(
+                        f"{component}停止待核验：{type(result).__name__}", MODULE
+                    )
+
+
+async def sync_ai_runtime(enabled: bool) -> None:
+    """响应内置 AI 全局总开关变更，同步启停运行时"""
+    if enabled:
+        await start_ai_runtime()
+    else:
+        await stop_ai_runtime(shutdown=False)
+
+
 @PriorityLifecycle.on_startup(
     priority=89,
     stage="runtime",
     component_id="runtime:ai_chat_runs",
-    depends_on=("management:database",),
+    depends_on=("management:database", "runtime:plugin_policy_reconcile"),
     failure_policy="degrade",
     pass_context=True,
 )
@@ -303,10 +400,7 @@ async def _start_ai_runs(context):
     from tortoise.exceptions import IntegrityError
 
     from zhenxun.services.ai.run.dsh import DSH_PATH
-    from zhenxun.services.ai.run.dsh_connection import DshConnection
-    from zhenxun.services.ai.run.dsh_sdk import SdkClient
     from zhenxun.services.ai.run.dsh_session import DshBindings
-    from zhenxun.services.ai.run.session import session_manager
 
     from ._runner import agent_runner, dsh_settings
 
@@ -324,9 +418,10 @@ async def _start_ai_runs(context):
             logger.info(f"旧版个人 Agent 对话已并入共享 Agent：{moved} 个", MODULE)
     except ConversationConflict as error:
         logger.warning(f"旧版个人 Agent 对话未并入：{error}", MODULE)
-    SdkClient.start_lifecycle()
-    await session_manager.start()
-    DshConnection.start(context=context)
+    if await AIChatManager.is_globally_enabled():
+        await start_ai_runtime(context=context)
+    else:
+        logger.info("内置 AI 全局开关处于关闭状态，跳过启动 AI 运行时。", MODULE)
 
 
 @PriorityLifecycle.on_startup(
@@ -341,6 +436,8 @@ async def _():
     Proactive.upgrade_config()
     await AITasks.upgrade_options()
     await AIChatManager.upgrade_personas()
+    if not await AIChatManager.is_globally_enabled():
+        return
     if Config.get_config(MODULE, "MEMORY_MODE", "off") != "off" or (
         await AIKnowledgeBase.exists()
     ):
@@ -353,50 +450,19 @@ async def _():
     priority=60, timeout=15, component_id="runtime:ai_chat_runs"
 )
 async def _():
-    from zhenxun.services.ai.run.dsh_connection import DshConnection
-    from zhenxun.services.ai.run.dsh_sdk import SdkClient
-    from zhenxun.services.ai.run.session import session_manager
-    from zhenxun.services.lifecycle.deadline import remaining_timeout
-
-    SdkClient.closing = True
-    try:
-        drain_budget = max(0.01, min(6.0, remaining_timeout(12.0) - 4.0))
-        await asyncio.wait_for(session_manager.shutdown(), drain_budget)
-    except asyncio.TimeoutError:
-        logger.warning("AI 运行排空超时，继续执行资源收尾。", MODULE)
-    finally:
-        # 阶段 1：先停止记忆后台任务并中断/释放残留 DSH/SDK 轮次（需回调与宿主仍在线）
-        phase1 = await asyncio.gather(
-            Memory.stop(shutdown=True),
-            DshRuntime.close(),
-            return_exceptions=True,
-        )
-        for component, result in zip(("记忆", "DSH 转发"), phase1):
-            if isinstance(result, BaseException):
-                logger.warning(
-                    f"{component}停止待核验：{type(result).__name__}", MODULE
-                )
-        # 阶段 2：所有轮次 detach 完毕后再关闭回调服务并排空空闲 SDK 宿主
-        phase2 = await asyncio.gather(
-            DshConnection.close(),
-            SdkClient.shutdown(),
-            return_exceptions=True,
-        )
-        for component, result in zip(("DSH 回调", "SDK 宿主"), phase2):
-            if isinstance(result, BaseException):
-                logger.warning(
-                    f"{component}停止待核验：{type(result).__name__}", MODULE
-                )
+    await stop_ai_runtime(shutdown=True)
 
 
 @PriorityLifecycle.on_startup(
     priority=91,
     stage="warmup",
     component_id="warmup:ai_knowledge_sources",
-    depends_on=("management:database",),
+    depends_on=("management:database", "runtime:plugin_policy_reconcile"),
     failure_policy="degrade",
 )
 async def _start_knowledge_sources():
+    if not await AIChatManager.is_globally_enabled():
+        return
     from . import _kb_sources
 
     await _kb_sources.start()
@@ -437,6 +503,8 @@ async def _():
 )
 async def _memory_tick():
     """补处理空闲尾段和需要重试的记忆区段。"""
+    if not await AIChatManager.is_globally_enabled():
+        return
     await Memory.tick()
 
 
@@ -445,6 +513,8 @@ async def _memory_tick():
 )
 async def _knowledge_tick():
     """在资料预算内唤起到期来源。"""
+    if not await AIChatManager.is_globally_enabled():
+        return
     from ._kb_sources import tick
 
     await tick()

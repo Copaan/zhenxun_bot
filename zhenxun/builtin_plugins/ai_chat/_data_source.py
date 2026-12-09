@@ -129,11 +129,47 @@ class AIChatManager:
     """被停止指令取消的请求任务，结束时正常返回"""
 
     @classmethod
+    def globally_enabled(cls) -> bool:
+        """检查内置 AI 全局总开关是否开启（不豁免超级用户或超级群）
+
+        返回:
+            bool: 全局启用时为 True
+        """
+        from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
+
+        if not PluginInfoMemoryCache.is_loaded():
+            return False
+        profile = PluginInfoMemoryCache._by_module.get(MODULE)
+        if profile is None:
+            return False
+        block_type = getattr(profile.block_type, "value", profile.block_type)
+        return bool(profile.status or block_type in {"GROUP", "PRIVATE"})
+
+    @classmethod
+    async def is_globally_enabled(cls) -> bool:
+        """异步检查内置 AI 全局总开关是否开启，缓存未加载时回查数据库
+
+        返回:
+            bool: 全局启用时为 True
+        """
+        from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
+
+        if PluginInfoMemoryCache.is_loaded():
+            return cls.globally_enabled()
+        from zhenxun.models.plugin_info import PluginInfo
+
+        row = await PluginInfo.get_or_none(module=MODULE)
+        if row is None:
+            return False
+        block_type = getattr(row.block_type, "value", row.block_type)
+        return bool(row.status or block_type in {"GROUP", "PRIVATE"})
+
+    @classmethod
     async def blocked(
         cls, bot: Bot, group_id: str, user_id: str | None, *, event=None
     ) -> bool:
-        """群聊消息是否不应进入 AI 聊天：群停用 AI 聊天、插件在该群不可用，
-        或用户、群被 ban（QQ 官方适配器不检查 ban）
+        """群聊消息是否不应进入 AI 聊天：全局总开关关闭、群停用 AI 聊天、
+        插件在该群不可用，或用户、群被 ban（QQ 官方适配器不检查 ban）
 
         参数:
             bot: Bot
@@ -143,6 +179,8 @@ class AIChatManager:
         返回:
             bool: 是否拦截
         """
+        if not await cls.is_globally_enabled():
+            return True
         from zhenxun.services.platform_identity import (
             scoped_group_id,
             scoped_user_id,

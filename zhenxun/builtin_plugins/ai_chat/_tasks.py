@@ -600,8 +600,10 @@ class AITasks:
         )
         snapshot = await Conversations.snapshot(scene, create=False)
         resolved = await Conversations.resolve(scene, snapshot)
-        if resolved["effective"]["disabled"] or await _plugin_blocked(
-            PLUGIN_MODULE, bot, target
+        if (
+            not await AIChatManager.is_globally_enabled()
+            or resolved["effective"]["disabled"]
+            or await _plugin_blocked(PLUGIN_MODULE, bot, target)
         ):
             return TaskOutcome(status="SKIPPED")
         snapshot = await Conversations.snapshot(scene)
@@ -683,7 +685,9 @@ class AITasks:
             )
             if notice:
                 raise LLMException(notice)
-            if await _plugin_blocked(PLUGIN_MODULE, bot, target):
+            if not await AIChatManager.is_globally_enabled() or await _plugin_blocked(
+                PLUGIN_MODULE, bot, target
+            ):
                 raise asyncio.CancelledError("目标会话已停用")
 
         async def finalize(result, error=None, turn=turn, delivery=delivery):

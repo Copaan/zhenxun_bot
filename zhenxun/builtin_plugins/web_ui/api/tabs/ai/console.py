@@ -412,6 +412,8 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         return agent, payload.message
 
     async def before_run():
+        if not await AIChatManager.is_globally_enabled():
+            raise ValueError("内置 AI 已全局关闭，请先开启全局开关后再试聊。")
         if Safety.check_input(payload.message):
             raise ValueError("输入未通过安全检查")
 
@@ -557,8 +559,17 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
 
 @router.post("/console/run", dependencies=[authentication()])
 async def console_run(payload: ConsoleRequest, request: Request) -> StreamingResponse:
+    from zhenxun.builtin_plugins.ai_chat._data_source import AIChatManager
     from zhenxun.models.ai_persona import AIPersona
 
+    if not await AIChatManager.is_globally_enabled():
+        raise HTTPException(
+            409,
+            detail={
+                "code": "ai_disabled",
+                "message": "内置 AI 已全局关闭，请先开启全局开关后再试聊。",
+            },
+        )
     if payload.agent and payload.persona_id is not None:
         raise HTTPException(422, detail={"message": "共享 Agent 使用共享场景的人设。"})
     persona = None

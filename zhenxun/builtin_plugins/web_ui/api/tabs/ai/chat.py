@@ -40,9 +40,6 @@ async def chat_switch_state() -> Result:
 
 @router.put("/chat/switch", dependencies=[authentication()], response_model=Result)
 async def update_chat_switch(payload: ChatSwitchRequest) -> Result:
-    import asyncio
-
-    from zhenxun.services.ai.run.session import session_manager
     from zhenxun.services.plugin_policy import (
         PluginPolicyConflict,
         plugin_policy_service,
@@ -56,23 +53,24 @@ async def update_chat_switch(payload: ChatSwitchRequest) -> Result:
         )
     except PluginPolicyConflict as error:
         raise HTTPException(
-            409, detail={"code": error.code, **error.details}
+            409,
+            detail={
+                "code": error.code,
+                "message": "开关状态已变化，请刷新后重试。",
+                **error.details,
+            },
         ) from error
-    if not payload.enabled:
-        ids = [
-            run_id
-            for run_id, (context, _) in list(session_manager.runs.items())
-            if context.run.source in {"qq", "interject", "task"}
-            and not context.run.parent_run_id
-        ]
-        await asyncio.gather(*(session_manager.stop(run_id) for run_id in ids))
-    logger.info(f"WebUI {'启用' if payload.enabled else '停用'}了内置 AI 聊天", "WebUi")
+    logger.info(f"WebUI {'启用' if payload.enabled else '停用'}了内置 AI", "WebUi")
     return Result.ok(
         {
             "enabled": state["switches"].get(MODULE, False),
             "revision": state["revision"],
         },
-        info="内置 AI 聊天已启用。" if payload.enabled else "内置 AI 聊天已停用。",
+        info=(
+            "内置 AI 已全局启用。"
+            if payload.enabled
+            else "内置 AI 已全局关闭，运行中的对话与后台任务已停止。"
+        ),
     )
 
 

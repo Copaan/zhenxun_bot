@@ -460,7 +460,20 @@ class PluginPolicyService:
             from zhenxun.services.plugin_host import plugin_host
 
             plugin_host.schedule_sync_disabled()
-        return await self.global_state(task=task)
+        state = await self.global_state(task=task)
+        if not task and not default and module in (None, "ai_chat"):
+            ai_enabled = state["switches"].get("ai_chat")
+            if ai_enabled is not None:
+                try:
+                    from zhenxun.builtin_plugins.ai_chat import sync_ai_runtime
+
+                    await sync_ai_runtime(bool(ai_enabled))
+                except Exception as error:
+                    logger.warning(
+                        f"同步内置 AI 运行时状态失败: {type(error).__name__}",
+                        "plugin_policy",
+                    )
+        return state
 
     async def catalog(self) -> dict[str, list[dict[str, Any]]]:
         plugins = await PluginInfo.get_plugins(load_status=None, filter_parent=False)
