@@ -628,6 +628,7 @@ class BotGroupPolicyService:
         expected_revision=None,
         *,
         touched_tasks=(),
+        extra_tasks=(),
         inactive_action=None,
         inactive_modules=(),
         guard=None,
@@ -673,9 +674,12 @@ class BotGroupPolicyService:
                                 - set(snapshot_data["auto_added"])
                             ),
                         }
-                    modules = plugin_policy_service._catalog_modules(
-                        await plugin_policy_service.catalog()
+                    catalog_plugins, catalog_tasks = (
+                        plugin_policy_service._catalog_modules(
+                            await plugin_policy_service.catalog()
+                        )
                     )
+                    modules = (catalog_plugins, catalog_tasks | set(extra_tasks))
                     plugins, tasks = plugin_policy_service._validate_modules(
                         modules,
                         changed["block_plugins"],
@@ -1076,6 +1080,7 @@ class BotGroupPolicyService:
                                 set(state["block_tasks"]) | set(modules)
                             ),
                         },
+                        extra_tasks=modules,
                     )
 
     async def export_document(self) -> dict:

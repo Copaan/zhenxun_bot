@@ -78,8 +78,8 @@ async def to_db(
         from zhenxun.services.plugin_policy import policy_transaction
 
         _create_list = [t[1] for t in create_list]
-        async with policy_transaction():
-            await TaskInfo.bulk_create(_create_list, 10)
+        async with policy_transaction() as connection:
+            await TaskInfo.bulk_create(_create_list, 10, using_db=connection)
             await update_to_group(create_list)
     if update_list:
         # 使用逐条保存替代 bulk_update，避免 SQLite 兼容性问题

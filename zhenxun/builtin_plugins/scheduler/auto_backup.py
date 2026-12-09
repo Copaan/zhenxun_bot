@@ -48,17 +48,40 @@ Config.add_plugin_config(
 _BACKUP_LOCK = asyncio.Lock()
 
 
-def _check_links(path: Path) -> None:
+def _is_link(path: Path) -> bool:
+    """判断单个路径是否为符号链接或 Windows 重解析点。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024)
+    )
+
+
+def _check_links(path: Path, *, stop_at: Path | None = None) -> None:
     """拒绝路径及已有父目录中的符号链接和重解析点。"""
-    for item in (path, *path.parents):
-        try:
-            info = item.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or getattr(
-            info, "st_file_attributes", 0
-        ) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024):
-            raise ValueError("backup_link_not_allowed")
+    current = path
+    while True:
+        if _is_link(current):
+            raise ValueError(f"backup_link_not_allowed:{current}")
+        if stop_at is not None and current == stop_at:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+
+def _excluded_runtime_dirs(root: Path) -> tuple[Path, ...]:
+    """返回可重建且常含符号链接的运行时子目录，备份时自动跳过。"""
+    resolved = root.resolve()
+    return (
+        resolved / "data" / "ai" / "dsh" / "sdk-install",
+        resolved / "data" / "runtime" / "nonebot-site-packages",
+    )
 
 
 def _backup_paths(value: str, root: Path) -> tuple[Path, Path]:
@@ -75,17 +98,23 @@ def _backup_paths(value: str, root: Path) -> tuple[Path, Path]:
         or (os.name == "nt" and any(":" in part for part in windows.parts[1:]))
     ):
         raise ValueError("backup_path_invalid")
+    root_resolved = root.resolve()
     source = path if path.is_absolute() else root / path
-    _check_links(source)
+    source_stop = root if not path.is_absolute() else None
+    _check_links(source, stop_at=source_stop)
     source = source.resolve()
     backup = root / "backup"
-    _check_links(backup)
-    if source == root or source == backup or source.is_relative_to(backup):
+    _check_links(backup, stop_at=root)
+    if (
+        source == root_resolved
+        or source == backup.resolve()
+        or source.is_relative_to(backup.resolve())
+    ):
         raise ValueError("backup_source_overlap")
-    if backup.is_relative_to(source):
+    if backup.resolve().is_relative_to(source):
         raise ValueError("backup_source_overlap")
-    if source.is_relative_to(root):
-        relative = source.relative_to(root)
+    if source.is_relative_to(root_resolved):
+        relative = source.relative_to(root_resolved)
         if relative.parts[0] == "_external":
             raise ValueError("backup_reserved_target")
         target = backup / relative
@@ -94,7 +123,7 @@ def _backup_paths(value: str, root: Path) -> tuple[Path, Path]:
         if not source.name:
             raise ValueError("backup_source_overlap")
         target = backup / "_external" / digest / source.name
-    _check_links(target)
+    _check_links(target, stop_at=root)
     if target == backup or not target.resolve().is_relative_to(backup.resolve()):
         raise ValueError("backup_target_escape")
     if (
@@ -111,20 +140,47 @@ def _stop_requested(stop: threading.Event) -> None:
         raise InterruptedError("backup_stopped")
 
 
-def _copy_backup(source: Path, target: Path, stop: threading.Event) -> None:
-    """逐文件分块复制，检查链接并响应协作停止信号。"""
+def _copy_backup(
+    source: Path,
+    target: Path,
+    stop: threading.Event,
+    *,
+    excluded: tuple[Path, ...] = (),
+    skipped_links: list[str] | None = None,
+    source_stop: Path | None = None,
+    target_stop: Path | None = None,
+) -> None:
+    """逐文件分块复制，跳过目录内符号链接与可重建运行时目录并响应停止信号。"""
     _stop_requested(stop)
-    _check_links(source)
-    _check_links(target)
+    _check_links(source, stop_at=source_stop)
+    _check_links(target, stop_at=target_stop)
     info = source.lstat()
     if stat.S_ISDIR(info.st_mode):
         target.mkdir()
         with os.scandir(source) as entries:
             for entry in entries:
                 child = Path(entry.path)
-                if child == Path.cwd() / "data/ai/dsh/sdk-install/environments":
+                if any(child == skip for skip in excluded):
                     continue
-                _copy_backup(child, target / entry.name, stop)
+                try:
+                    child_info = child.lstat()
+                except FileNotFoundError:
+                    continue
+                if _is_link(child) or not (
+                    stat.S_ISDIR(child_info.st_mode) or stat.S_ISREG(child_info.st_mode)
+                ):
+                    if skipped_links is not None:
+                        skipped_links.append(str(child))
+                    continue
+                _copy_backup(
+                    child,
+                    target / entry.name,
+                    stop,
+                    excluded=excluded,
+                    skipped_links=skipped_links,
+                    source_stop=source,
+                    target_stop=target,
+                )
         shutil.copystat(source, target, follow_symlinks=False)
     elif stat.S_ISREG(info.st_mode):
         descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -146,35 +202,57 @@ def _copy_backup(source: Path, target: Path, stop: threading.Event) -> None:
         raise ValueError("backup_special_file_not_allowed")
 
 
-def _remove_backup(path: Path) -> None:
-    _check_links(path)
+def _remove_backup(path: Path, *, stop_at: Path | None = None) -> None:
+    _check_links(path, stop_at=stop_at)
     if path.is_dir():
         shutil.rmtree(path)
     else:
         path.unlink(missing_ok=True)
 
 
-def _backup_one(source: Path, target: Path, stop: threading.Event) -> str:
+def _backup_one(
+    source: Path, target: Path, stop: threading.Event, *, root: Path | None = None
+) -> str:
     """先复制候选，再发布；旧目录保留至发布完成后清理。"""
-    _check_links(source)
-    _check_links(target)
+    base_root = root or Path.cwd()
+    root_resolved = base_root.resolve()
+    source_stop = root_resolved if source.is_relative_to(root_resolved) else None
+    target_stop = base_root if target.is_relative_to(base_root) else root_resolved
+    _check_links(source, stop_at=source_stop)
+    _check_links(target, stop_at=target_stop)
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = target.with_name(f".{target.name}.zx-stage-{uuid.uuid4().hex}")
     old = target.with_name(f".{target.name}.zx-old")
-    _check_links(old)
+    _check_links(old, stop_at=target_stop)
     if old.exists():
         if not target.exists():
             os.replace(old, target)
         else:
             try:
-                _remove_backup(old)
+                _remove_backup(old, stop_at=target_stop)
             except (OSError, ValueError):
                 return "cleanup_retry_pending"
+    skipped_links: list[str] = []
     try:
-        _copy_backup(source, stage, stop)
+        _copy_backup(
+            source,
+            stage,
+            stop,
+            excluded=_excluded_runtime_dirs(base_root),
+            skipped_links=skipped_links,
+            source_stop=source_stop,
+            target_stop=target_stop,
+        )
+        if skipped_links:
+            preview = ", ".join(skipped_links[:5])
+            suffix = f" 等 {len(skipped_links)} 项" if len(skipped_links) > 5 else ""
+            logger.info(
+                f"自动备份已跳过符号链接或特殊文件: {preview}{suffix}",
+                "自动备份",
+            )
         _stop_requested(stop)
-        _check_links(source)
-        _check_links(target)
+        _check_links(source, stop_at=source_stop)
+        _check_links(target, stop_at=target_stop)
         if target.exists():
             os.replace(target, old)
         try:
@@ -185,14 +263,14 @@ def _backup_one(source: Path, target: Path, stop: threading.Event) -> str:
             raise
         try:
             if old.exists():
-                _remove_backup(old)
+                _remove_backup(old, stop_at=target_stop)
         except (OSError, ValueError):
             return "cleanup_pending"
         return "completed"
     finally:
         if stage.exists():
             try:
-                _remove_backup(stage)
+                _remove_backup(stage, stop_at=target_stop)
             except (OSError, ValueError):
                 logger.warning("备份候选清理待重试", "自动备份")
 
@@ -228,7 +306,7 @@ def _run_backup(values: list[str], root: Path, stop: threading.Event) -> dict:
             continue
         accepted.append(source)
         try:
-            counts[_backup_one(source, target, stop)] += 1
+            counts[_backup_one(source, target, stop, root=root)] += 1
         except InterruptedError:
             counts["stopped"] += 1
         except Exception as error:
