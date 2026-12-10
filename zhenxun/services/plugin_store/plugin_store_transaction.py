@@ -781,8 +781,53 @@ __all__ = [
 ]
 
 
+def _matching_plugin_requirement_owners(
+    manifest: dict[str, Any], plugin_paths: list[Path]
+) -> set[str]:
+    """查找 manifest['plugin_requirements'] 中属于目标插件目录的条目键"""
+    declared = manifest.get("plugin_requirements") or {}
+    if not isinstance(declared, dict) or not declared or not plugin_paths:
+        return set()
+    root_resolved = INSTANCE_ROOT.resolve()
+    targets: list[tuple[str | None, Path]] = []
+    for path in plugin_paths:
+        resolved = path.resolve()
+        rel: str | None = None
+        try:
+            rel = resolved.relative_to(root_resolved).as_posix().rstrip("/")
+        except ValueError:
+            rel = None
+        targets.append((rel, resolved))
+
+    matched: set[str] = set()
+    for owner in declared:
+        owner_key = str(owner)
+        owner_posix = owner_key.replace("\\", "/").lstrip("./")
+        owner_path = Path(owner_key)
+        owner_resolved = (
+            owner_path.resolve()
+            if owner_path.is_absolute()
+            else (INSTANCE_ROOT / owner_path).resolve()
+        )
+        for rel, target_resolved in targets:
+            if rel and (owner_posix == rel or owner_posix.startswith(f"{rel}/")):
+                matched.add(owner_key)
+                break
+            if (
+                owner_resolved == target_resolved
+                or target_resolved in owner_resolved.parents
+            ):
+                matched.add(owner_key)
+                break
+    return matched
+
+
 async def preflight_source_requirements(
-    files: list[Path], *, store_key: str = "", allow_build: bool = False
+    files: list[Path],
+    *,
+    store_key: str = "",
+    plugin_path: Path | None = None,
+    allow_build: bool = False,
 ) -> dict[str, Any]:
     """按依赖层规则预检商店插件的 requirements 文件
 
@@ -792,6 +837,7 @@ async def preflight_source_requirements(
     参数:
         files: 插件源码中的 requirements 文件
         store_key: 商店插件标识，该插件原有的依赖声明被本次声明替换
+        plugin_path: 插件本地目录路径，用于排除该插件在 plugin_requirements 中的旧记录
         allow_build: 是否允许解析时构建源码包读取依赖信息
 
     返回:
@@ -831,6 +877,7 @@ async def preflight_source_requirements(
             "dependency_requirement_unsupported", "、".join(tools)
         )
     overrides: dict[str, list[str] | None] = {}
+    replaced_paths: list[Path] = []
     for operation in (pending_transaction() or {}).get("operations", []):
         key = str(operation.get("store_key") or "")
         overrides[key] = (
@@ -838,20 +885,26 @@ async def preflight_source_requirements(
             if operation.get("action") == "uninstall"
             else [str(raw) for raw in operation.get("dependency_inputs") or []]
         )
+        if raw_live := operation.get("live_path"):
+            replaced_paths.append(_live_path(str(raw_live)))
     if store_key:
         overrides[store_key] = list(requirements)
+    if plugin_path is not None:
+        replaced_paths.append(plugin_path)
     pending = layer_transaction() or {}
     manifest = (
         pending.get("target_manifest")
         if pending.get("state") == "pending_restart"
         else None
     ) or dependencies.load_manifest()
+    replaced_owners = _matching_plugin_requirement_owners(manifest, replaced_paths)
     snapshot = capture_environment()
     result = await dependencies.resolve_layer(
         requirements,
         snapshot=snapshot,
         manifest=manifest,
         sources=receipt_dependency_inputs(overrides),
+        replaced=frozenset(replaced_owners),
         allow_build=allow_build,
     )
     changes = [

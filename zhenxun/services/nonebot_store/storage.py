@@ -460,6 +460,20 @@ def merge_source_dependencies(
             return "cross_store_dependency_conflict"
         target_packages[name] = {"version": version}
 
+    if source and isinstance(target.get("plugin_requirements"), dict):
+        from zhenxun.services.plugin_store.plugin_store_transaction import (
+            _live_path,
+            _matching_plugin_requirement_owners,
+        )
+
+        op_paths = [
+            _live_path(str(op["live_path"]))
+            for op in source.get("operations", [])
+            if isinstance(op, dict) and op.get("live_path")
+        ]
+        for owner in _matching_plugin_requirement_owners(target, op_paths):
+            target["plugin_requirements"].pop(owner, None)
+
     source_build_confirmed = any(
         operation.get("source_build_confirmed")
         for operation in (source or {}).get("operations", [])

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Iterable
 import contextlib
 from copy import deepcopy
 from hashlib import sha256
@@ -1119,21 +1120,64 @@ def _compatibility_overrides(
 
 
 async def _diagnose_failure(
-    requests: list[str], detail: str, *, allow_build: bool, invalid_code: str
+    requests: list[str],
+    detail: str,
+    *,
+    allow_build: bool,
+    invalid_code: str,
+    snapshot: Any = None,
+    scope: Iterable[str] | None = None,
 ) -> DependencyAnalysisError:
     """依赖层解析失败时判断原因
+
+    先校验请求自身能否独立解析，再仅结合与请求包集合相关的本体依赖与核心约束验证
+    是否与本体冲突，避免无关本体包缺少当前平台 Wheel 时误判为本体依赖冲突。
 
     参数:
         requests: 本次请求的依赖声明
         detail: 解析失败的输出
         allow_build: 是否允许构建源码包读取依赖信息
         invalid_code: 请求自身无法解析时的错误码
+        snapshot: 可选当前环境快照，用于补充本体闭包内对相关包的传递约束
+        scope: 可选当前解析范围包名集合
 
     返回:
         DependencyAnalysisError: 与其他依赖冲突、与本体依赖冲突或请求自身无效
     """
+    free, free_error = await _compile(
+        requests, {}, wheels_only=False, allow_build=allow_build
+    )
+    if free is None:
+        return DependencyAnalysisError(invalid_code, free_error or detail)
+
+    relevant = (
+        set(free)
+        | set(scope or ())
+        | {canonicalize_name(Requirement(raw).name) for raw in requests}
+    )
+    relevant_project = [
+        raw
+        for raw in project_requirements()
+        if canonicalize_name(Requirement(raw).name) in relevant
+    ]
+    if snapshot is not None and getattr(snapshot, "declarations", None):
+        closure = set(project_closure())
+        conflicts = {
+            (i["owner"], i["requirement"])
+            for i in getattr(snapshot, "conflicts", ()) or ()
+        }
+        for item in snapshot.declarations:
+            if (
+                item.get("name") in relevant
+                and item.get("owner") in closure
+                and item.get("owner") not in relevant
+                and (item.get("owner"), item.get("requirement")) not in conflicts
+            ):
+                req_text = str(item["requirement"])
+                if req_text not in relevant_project:
+                    relevant_project.append(req_text)
     core, core_error = await _compile(
-        [*project_requirements(), *requests],
+        [*relevant_project, *requests],
         protected_core(),
         wheels_only=False,
         allow_build=allow_build,
@@ -1141,14 +1185,7 @@ async def _diagnose_failure(
     )
     if core is not None:
         return DependencyAnalysisError("third_party_dependency_conflict", detail)
-    free, free_error = await _compile(
-        requests, {}, wheels_only=False, allow_build=allow_build
-    )
-    if free is not None:
-        return DependencyAnalysisError(
-            "project_dependency_conflict", core_error or detail
-        )
-    return DependencyAnalysisError(invalid_code, free_error or core_error or detail)
+    return DependencyAnalysisError("project_dependency_conflict", core_error or detail)
 
 
 async def resolve_layer(
@@ -1256,7 +1293,12 @@ async def resolve_layer(
                 if relaxed is not None:
                     guard_orm_changes(current, {**current, **relaxed})
             raise await _diagnose_failure(
-                requests, detail, allow_build=allow_build, invalid_code=invalid_code
+                requests,
+                detail,
+                allow_build=allow_build,
+                invalid_code=invalid_code,
+                snapshot=snapshot,
+                scope=scope,
             )
         resolved = result
         first = set(resolved) | scope if first is None else first

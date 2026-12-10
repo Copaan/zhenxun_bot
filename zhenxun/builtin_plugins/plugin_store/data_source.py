@@ -952,6 +952,7 @@ class StoreManager:
             )
 
         deploy_files, requirement_files = staged_result
+        local_path = cls._resolve_local_plugin_path(plugin_info)
         dependency_plan: dict[str, Any] = {}
         if requirement_files:
             from zhenxun.services.nonebot_store.dependencies import (
@@ -965,6 +966,7 @@ class StoreManager:
                 dependency_plan = await preflight_source_requirements(
                     requirement_files,
                     store_key=store_key,
+                    plugin_path=local_path,
                     allow_build=confirm_source_build,
                 )
             except DependencyAnalysisError as error:
@@ -972,12 +974,13 @@ class StoreManager:
                     raise PluginStoreException(
                         "source_build_confirmation_required"
                     ) from error
+                diagnostic = error.details or str(error).partition(": ")[2] or None
                 raise PluginStoreException(
                     cls._dependency_error(error),
                     code=error.code,
                     details={
                         "stage": "dependency_preflight",
-                        "diagnostic": error.details,
+                        "diagnostic": diagnostic,
                     },
                 ) from None
         result = StoreInstallResult(
@@ -995,7 +998,6 @@ class StoreManager:
                 raise PluginStoreException(
                     f"{'、'.join(failed)}: dependency_source_build_failed"
                 )
-        local_path = cls._resolve_local_plugin_path(plugin_info)
         candidate = root / "candidate" / local_path.name
         for staged_path, destination_path in deploy_files:
             cls._copy(staged_path, candidate / destination_path.relative_to(local_path))

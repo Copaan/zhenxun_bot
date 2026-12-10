@@ -589,10 +589,18 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
         if reason == "source_build_confirmation_required":
             return Result.fail(reason, code=409)
         if error_code := getattr(e, "code", None):
-            details = _safe_store_details(getattr(e, "details", None) or {})
+            raw_details = _safe_store_details(getattr(e, "details", None) or {})
+            details = raw_details if isinstance(raw_details, dict) else {}
+            diagnostic = details.get("diagnostic")
+            diag_text = (
+                " ".join(str(diagnostic).split())[:300]
+                if diagnostic is not None and str(diagnostic).strip()
+                else ""
+            )
             logger.warning(
                 f"插件{label}失败 | reason={error_code} | "
-                f"stage={details.get('stage', 'unknown')}",
+                f"stage={details.get('stage', 'unknown')}"
+                + (f" | diagnostic={diag_text}" if diag_text else ""),
                 "WebUi",
             )
             return Result.fail(error_code, details={"reason": error_code, **details})
