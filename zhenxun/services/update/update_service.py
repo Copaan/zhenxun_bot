@@ -332,9 +332,32 @@ async def _remote_versions(
     bot_code_version = text.split(":", 1)[-1].strip() or "unknown"
     bot_version = (bot_ref or "unknown") if channel == "release" else bot_code_version
 
-    resource_text, webui_sha = await asyncio.gather(
+    async def _webui_manifest_and_commit() -> tuple[str | None, str]:
+        if source == "aliyun" and aliyun_mirrored("webui"):
+            from zhenxun.utils.github_utils.models import AliyunFileInfo
+
+            try:
+                manifest_text, commit_id = await AliyunFileInfo.get_file_with_commit(
+                    "version.json",
+                    GITHUB_REPOS["webui"].split("/", 1)[1],
+                    "dist",
+                )
+                if commit_id:
+                    return manifest_text, commit_id
+            except Exception as exc:
+                logger.warning(
+                    "WebUIUpdate: 云效读取 WebUI 版本清单失败，改用分支查询（%s）",
+                    exc.__class__.__name__,
+                )
+        sha = await _branch_commit("webui", "dist", source)
+        try:
+            return await _repo_text("webui", sha, "version.json", source), sha
+        except Exception:
+            return None, sha
+
+    resource_text, (webui_manifest_text, webui_sha) = await asyncio.gather(
         _repo_text("resource", "main", "__version__", source),
-        _branch_commit("webui", "dist", source),
+        _webui_manifest_and_commit(),
     )
     resource_version = resource_text.split(":", 1)[-1].strip() or "unknown"
     webui_version = "unknown"
@@ -343,9 +366,9 @@ async def _remote_versions(
     webui_source_commit: str | None = None
     webui_revision: str | None = None
     try:
-        manifest = json.loads(
-            await _repo_text("webui", webui_sha, "version.json", source)
-        )
+        if webui_manifest_text is None:
+            raise ValueError("webui_manifest_unavailable")
+        manifest = json.loads(webui_manifest_text)
         webui_version = str(manifest.get("version") or "unknown")
         webui_manifest = True
         webui_api_version = int(manifest.get("api_version"))
@@ -614,10 +637,22 @@ def applied_update_pending() -> bool:
 def _git_dirty() -> bool:
     if not os.path.lexists(_ROOT / ".git"):
         return False
+    from zhenxun.utils.repo_utils.utils import (
+        git_worktree_environment,
+        safe_directory_args,
+    )
+
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
+            [
+                "git",
+                *safe_directory_args(_ROOT),
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+            ],
             cwd=_ROOT,
+            env=git_worktree_environment(),
             capture_output=True,
             text=True,
             timeout=10,
@@ -1387,14 +1422,22 @@ def _run_git(
     """
     import psutil
 
+    from zhenxun.utils.repo_utils.utils import git_command_args
+
+    run_command = list(command)
+    run_env: dict[str, str] | None = env
+    if run_command and run_command[0] == "git":
+        git_args, run_env = git_command_args(run_command[1:], env)
+        run_command = ["git", *git_args]
+
     process = subprocess.Popen(
-        command,
+        run_command,
         cwd=_ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         encoding="utf-8",
         errors="replace",
-        env=env,
+        env=run_env,
     )
     deadline = time.monotonic() + timeout
     while True:
@@ -1461,6 +1504,18 @@ def _clone_ref(
         if code:
             break
     if code != 0:
+        from zhenxun.utils.repo_utils.utils import redact_git_output
+
+        safe_stderr = redact_git_output(stderr).strip()
+        if safe_stderr:
+            detail = safe_stderr.splitlines()[-1][:240]
+            logger.warning(
+                "WebUIUpdate: git 拉取失败 component=%s source=%s code=%s detail=%s",
+                component,
+                source,
+                code,
+                detail,
+            )
         stderr = stderr.lower()
         transport_markers = (
             "could not resolve host",
@@ -1828,7 +1883,9 @@ async def _prepare_job(job_id: str) -> None:
             url = github_url(component)
             try:
                 await ensure_git_origin(
-                    installed, aliyun_git_url(url) if job["source"] == "aliyun" else url
+                    installed,
+                    aliyun_git_url(url) if job["source"] == "aliyun" else url,
+                    allow_invalid_git=True,
                 )
             except RepoUpdateError as exc:
                 raise UpdateServiceError("update_origin_unverified") from exc
@@ -1853,9 +1910,7 @@ async def _prepare_job(job_id: str) -> None:
             try:
                 cloned = await _clone(component, ref, source_root, job["source"])
             except (UpdateServiceError, OSError, subprocess.TimeoutExpired) as exc:
-                if job["source"] != "aliyun" or not (
-                    startup or str(exc) == "git_transport_failed"
-                ):
+                if job["source"] != "aliyun" or str(exc) == "update_cancelled":
                     raise
                 logger.warning(
                     "阿里云镜像拉取失败，改用 GitHub（%s）",
@@ -1976,6 +2031,7 @@ async def _prepare_job(job_id: str) -> None:
             "job_id": job_id,
             "component": component,
             "staged_root": root_relative,
+            "skip_dependency_sync": bool(job.get("skip_dependency_sync")),
             "created_at": _now_iso(),
         }
         _write_json(_PENDING_FILE, pending)
@@ -2030,6 +2086,7 @@ async def create_update_job(
     method: UpdateMethod,
     source: UpdateSource,
     force: bool,
+    skip_dependency_sync: bool = False,
     startup_webui: bool = False,
     startup_resource: bool = False,
     webui_target: dict[str, Any] | None = None,
@@ -2080,6 +2137,7 @@ async def create_update_job(
             "effective_source": None,
             "attempted_sources": [],
             "force": force,
+            "skip_dependency_sync": bool(skip_dependency_sync) and component == "bot",
             "startup_webui": startup_webui and component == "webui",
             "startup_resource": startup_resource and component == "resource",
             "webui_target": webui_target,
@@ -2220,7 +2278,9 @@ def _replace_package(source: Path, destination: Path) -> None:
             shutil.copy2(item, target)
 
 
-def _apply_bot_update(staged: Path, backup: Path) -> None:
+def _apply_bot_update(
+    staged: Path, backup: Path, *, skip_dependency_sync: bool = False
+) -> None:
     _prune_backups(backup.parent.name)
     if backup.exists():
         _remove_entry(backup)
@@ -2243,13 +2303,16 @@ def _apply_bot_update(staged: Path, backup: Path) -> None:
             source = staged / name
             if source.exists():
                 shutil.copy2(source, _ROOT / name)
-        _sync_dependencies()
+        if skip_dependency_sync:
+            logger.info("WebUIUpdate: 已按更新设置跳过依赖同步")
+        else:
+            _sync_dependencies()
     except Exception:
-        _restore_bot_update(backup)
+        _restore_bot_update(backup, skip_dependency_sync=skip_dependency_sync)
         raise
 
 
-def _restore_bot_update(backup: Path) -> None:
+def _restore_bot_update(backup: Path, *, skip_dependency_sync: bool = False) -> None:
     _replace_package(backup / "zhenxun", _ROOT / "zhenxun")
     for name in _BOT_ROOT_FILES:
         source = backup / name
@@ -2258,7 +2321,8 @@ def _restore_bot_update(backup: Path) -> None:
             shutil.copy2(source, destination)
         else:
             destination.unlink(missing_ok=True)
-    _sync_dependencies(raise_on_error=False)
+    if not skip_dependency_sync:
+        _sync_dependencies(raise_on_error=False)
 
 
 def _sync_dependencies(*, raise_on_error: bool = True) -> None:
@@ -2353,9 +2417,13 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
         raise UpdateServiceError("staged_path_invalid")
     _update_job(job_id, state="applying", progress=90)
     backup = _BACKUP_ROOT / job_id / component
+    skip_dependency_sync = component == "bot" and (
+        bool(pending.get("skip_dependency_sync"))
+        or bool(read_job(job_id).get("skip_dependency_sync"))
+    )
     try:
         if component == "bot":
-            _apply_bot_update(staged, backup)
+            _apply_bot_update(staged, backup, skip_dependency_sync=skip_dependency_sync)
             from zhenxun.utils.bytecode import precompile_path
 
             precompile_path(_ROOT / "zhenxun")
@@ -2385,6 +2453,7 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
                 "job_id": job_id,
                 "component": component,
                 "backup": str(backup.resolve().relative_to(_ROOT.resolve())),
+                "skip_dependency_sync": skip_dependency_sync,
                 "applied_at": _now_iso(),
             },
         )
@@ -2438,7 +2507,9 @@ def rollback_applied_update() -> bool:
     if allowed_root not in backup.parents:
         raise UpdateServiceError("backup_path_invalid")
     try:
-        _restore_bot_update(backup)
+        _restore_bot_update(
+            backup, skip_dependency_sync=bool(applied.get("skip_dependency_sync"))
+        )
     except Exception as exc:
         code = exc.__class__.__name__
         _update_job(

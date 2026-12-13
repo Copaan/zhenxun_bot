@@ -5,13 +5,16 @@
 import asyncio
 from collections.abc import Mapping
 import contextlib
+from datetime import datetime, timezone
+import functools
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import psutil
 
@@ -96,6 +99,105 @@ def canonicalize_git_url(value: str) -> str:
         return value
 
 
+_GIT_CONFIG_COUNT_MIN_VERSION = (2, 31)
+_EPHEMERAL_CREDENTIAL_HELPER = (
+    "!f() { "
+    'test "$1" = get && '
+    "printf 'username=%s\\npassword=%s\\n' "
+    '"$_ZX_GIT_USER" "$_ZX_GIT_PASS"; '
+    "}; f"
+)
+
+
+@functools.lru_cache(maxsize=1)
+def git_version() -> tuple[int, ...]:
+    """读取当前环境安装的 Git 主次修订版本号，不可用时返回空元组。"""
+    try:
+        output = subprocess.check_output(
+            ["git", "--version"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", output)
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.groups() if part is not None)
+
+
+def _parse_auth_insteadof(key: str, value: str) -> tuple[str, str, str] | None:
+    """从 url.<authenticated_url>.insteadOf 解析目标站点与用户名/令牌。"""
+    if not (key.startswith("url.") and key.endswith(".insteadOf")):
+        return None
+    auth_url = key[len("url.") : -len(".insteadOf")]
+    parsed = urlsplit(auth_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if parsed.username is None and parsed.password is None:
+        return None
+    origin_parsed = urlsplit(value)
+    scheme = origin_parsed.scheme or parsed.scheme
+    hostname = origin_parsed.hostname or parsed.hostname
+    port = origin_parsed.port or parsed.port
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    netloc = f"{hostname}:{port}" if port else hostname
+    return (
+        f"{scheme}://{netloc}",
+        unquote(parsed.username or ""),
+        unquote(parsed.password or ""),
+    )
+
+
+def git_command_args(
+    args: list[str],
+    env: Mapping[str, str] | None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """兼容 Git < 2.31：当环境不支持 GIT_CONFIG_COUNT 时改用 -c 与临时凭据助手
+
+    参数:
+        args: 传给 git 的参数列表（不含 git 本身）
+        env: 子进程环境变量
+
+    返回:
+        tuple[list[str], dict[str, str] | None]: 适配后的参数列表与环境变量
+    """
+    if env is None:
+        return list(args), None
+    process_env = dict(env)
+    raw_count = process_env.get("GIT_CONFIG_COUNT")
+    if not raw_count or git_version() >= _GIT_CONFIG_COUNT_MIN_VERSION:
+        return list(args), process_env
+    try:
+        count = int(raw_count)
+    except ValueError:
+        return list(args), process_env
+
+    config_args: list[str] = []
+    auth_helpers: list[tuple[str, str, str]] = []
+    for i in range(count):
+        key = process_env.pop(f"GIT_CONFIG_KEY_{i}", None)
+        value = process_env.pop(f"GIT_CONFIG_VALUE_{i}", None)
+        if key is None or value is None:
+            continue
+        if auth := _parse_auth_insteadof(key, value):
+            auth_helpers.append(auth)
+        else:
+            config_args.extend(["-c", f"{key}={value}"])
+    process_env.pop("GIT_CONFIG_COUNT", None)
+
+    if auth_helpers:
+        origin, username, password = auth_helpers[-1]
+        process_env["_ZX_GIT_USER"] = username
+        process_env["_ZX_GIT_PASS"] = password
+        config_args.extend(
+            ["-c", f"credential.{origin}.helper={_EPHEMERAL_CREDENTIAL_HELPER}"]
+        )
+    return [*config_args, *args], process_env
+
+
 def git_auth_environment(
     authenticated_url: str, canonical_url: str
 ) -> dict[str, str] | None:
@@ -165,6 +267,7 @@ async def run_git_command(
         process_env = None
         if env:
             process_env = dict(env) if isolated_env else {**os.environ, **env}
+        args, process_env = git_command_args(args, process_env)
         process = await asyncio.create_subprocess_exec(
             "git",
             *args,
@@ -647,34 +750,253 @@ def update_git_transport(authenticated_url: str) -> tuple[str, dict[str, str]]:
     return url, env
 
 
-async def ensure_git_origin(directory: Path, repo_url: str) -> None:
-    """核对现有工作区的拉取地址；只修正 origin，不初始化非 Git 安装。"""
+def safe_directory_args(directory: Path) -> list[str]:
+    """生成仅对本次调用生效的 safe.directory 参数，避免属主不一致导致 Git 拒绝执行。"""
+    return ["-c", f"safe.directory={directory.resolve().as_posix()}"]
+
+
+def _resolve_git_dir(directory: Path) -> Path | None:
+    """解析目录对应的真实 .git 元数据目录（支持普通目录与 gitdir 指针文件）。"""
+    dot_git = directory / ".git"
+    if not os.path.lexists(dot_git):
+        return None
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return None
+        if lines and lines[0].strip().lower().startswith("gitdir:"):
+            target = lines[0].split(":", 1)[1].strip()
+            if target:
+                path = Path(target)
+                return path if path.is_absolute() else (directory / path).resolve()
+    return None
+
+
+def _is_valid_git_dir(git_dir: Path) -> bool:
+    """检查元数据目录是否具备基本 Git 仓库结构（HEAD 与 objects 目录）。"""
+    return (git_dir / "HEAD").is_file() and (git_dir / "objects").is_dir()
+
+
+def _current_head_branch(git_dir: Path) -> str | None:
+    """从 HEAD 文件读取当前检出的本地分支名（游离 HEAD 返回 None）。"""
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    prefix = "ref: refs/heads/"
+    if head.startswith(prefix):
+        branch = head[len(prefix) :].strip()
+        if branch and "\n" not in branch and "\r" not in branch:
+            return branch
+    return None
+
+
+def _rebuild_clean_git_config(git_dir: Path, url: str) -> Path | None:
+    """备份损坏或冲突的 .git/config 并生成最小标准配置，不触碰提交对象与分支引用。
+
+    参数:
+        git_dir: .git 元数据目录
+        url: 规范化的远端 origin 地址
+
+    返回:
+        Path | None: 备份文件路径（原文件不存在时为 None）
+    """
+    config_file = git_dir / "config"
+    backup_file: Path | None = None
+    if config_file.exists():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_file = git_dir / f"config.broken.{stamp}.bak"
+        suffix = 1
+        while backup_file.exists():
+            backup_file = git_dir / f"config.broken.{stamp}.{suffix}.bak"
+            suffix += 1
+        shutil.copy2(config_file, backup_file)
+
+    lines = [
+        "[core]",
+        "\trepositoryformatversion = 0",
+        f"\tfilemode = {'false' if os.name == 'nt' else 'true'}",
+        "\tbare = false",
+        "\tlogallrefupdates = true",
+    ]
+    if os.name == "nt":
+        lines.extend(["\tsymlinks = false", "\tignorecase = true"])
+    lines.extend(
+        [
+            '[remote "origin"]',
+            f"\turl = {url}",
+            "\tfetch = +refs/heads/*:refs/remotes/origin/*",
+        ]
+    )
+    if branch := _current_head_branch(git_dir):
+        lines.extend(
+            [
+                f'[branch "{branch}"]',
+                "\tremote = origin",
+                f"\tmerge = refs/heads/{branch}",
+            ]
+        )
+    content = "\n".join(lines) + "\n"
+    temp_file = git_dir / "config.zx_repair.tmp"
+    temp_file.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(temp_file, config_file)
+    return backup_file
+
+
+async def ensure_git_origin(
+    directory: Path, repo_url: str, *, allow_invalid_git: bool = False
+) -> None:
+    """核对并修复现有工作区的本地 Git 配置与 origin 地址；不初始化非 Git 安装。
+
+    参数:
+        directory: 工作区目录
+        repo_url: 目标更新源地址
+        allow_invalid_git: True 时若 .git 残缺无效仅记录警告并跳过，不阻断覆盖式更新
+    """
     if not os.path.lexists(directory / ".git"):
         return
+    git_dir = _resolve_git_dir(directory)
+    if git_dir is None or not _is_valid_git_dir(git_dir):
+        if allow_invalid_git:
+            logger.warning(
+                f"检测到残缺的 .git 目录（{directory}），跳过本地 origin 校验继续更新",
+                LOG_COMMAND,
+            )
+            return
+        raise RepoUpdateError("本地 .git 目录已损坏或不完整，无法执行原地 Git 更新")
+
     url, env = update_git_transport(canonicalize_git_url(repo_url))
+    safe_args = safe_directory_args(directory)
+    lock_file = git_dir / "config.lock"
 
     async def git(*args: str) -> tuple[bool, str, str]:
         return await run_git_command(
-            list(args), cwd=directory, env=env, isolated_env=True, timeout_seconds=10
+            [*safe_args, *args],
+            cwd=directory,
+            env=env,
+            isolated_env=True,
+            timeout_seconds=10,
         )
 
+    async def git_write(*args: str) -> tuple[bool, str, str]:
+        ok, out, err = await git(*args)
+        if (
+            not ok
+            and lock_file.exists()
+            and ("lock" in err.lower() or "file exists" in err.lower())
+        ):
+            await asyncio.sleep(0.2)
+            with contextlib.suppress(OSError):
+                lock_file.unlink()
+            logger.warning("已清理残留的 .git/config.lock 并重试修复配置", LOG_COMMAND)
+            ok, out, err = await git(*args)
+        return ok, out, err
+
     error = "无法核对或修正本地 origin，已停止更新；请检查 Git 配置及写入权限"
+    repaired_config = False
+
+    # 阶段 1：检测 .git/config 是否语法损坏，损坏则先备份并重建最小标准配置
+    ok_list, _, list_err = await git("config", "--local", "--list")
+    if not ok_list:
+        try:
+            backup = _rebuild_clean_git_config(git_dir, url)
+        except OSError as exc:
+            raise RepoUpdateError(f"{error}（{exc}）") from exc
+        repaired_config = True
+        detail = redact_git_output(list_err).strip()[:160]
+        logger.warning(
+            f"检测到本地 .git/config 损坏（{detail}），"
+            f"已重建标准配置（原配置备份：{backup.name if backup else '无'}）",
+            LOG_COMMAND,
+        )
+
+    # 阶段 2：修剪脏乱的 remote.origin.* 配置与干扰性的 url.*.insteadOf 改写
     ok, remotes, _ = await git("remote")
     if not ok:
         raise RepoUpdateError(error)
+    changed = repaired_config
     if "origin" not in remotes.splitlines():
-        ok, _, _ = await git("remote", "add", "origin", url)
+        ok, _, _ = await git_write("remote", "add", "origin", url)
         changed = True
     else:
-        ok, configured, _ = await git("config", "--get-all", "remote.origin.url")
-        changed = not ok or configured != url
-        if changed:
-            ok, _, _ = await git(
+        ok_cfg, configured_raw, _ = await git(
+            "config", "--local", "--get-all", "remote.origin.url"
+        )
+        configured_urls = [
+            line.strip() for line in configured_raw.splitlines() if line.strip()
+        ]
+        if not ok_cfg or configured_urls != [url]:
+            ok, _, _ = await git_write(
                 "config", "--local", "--replace-all", "remote.origin.url", url
             )
+            changed = True
+        else:
+            ok = True
+        if ok:
+            # 清理可能遗留的多余 pushurl / 独立代理，并确保标准 fetch refspec 存在
+            for stale_key in ("remote.origin.pushurl", "remote.origin.proxy"):
+                has_stale, _, _ = await git("config", "--local", "--get-all", stale_key)
+                if has_stale:
+                    await git_write("config", "--local", "--unset-all", stale_key)
+                    changed = True
+            has_fetch, fetch_val, _ = await git(
+                "config", "--local", "--get-all", "remote.origin.fetch"
+            )
+            if not has_fetch or not fetch_val.strip():
+                await git_write(
+                    "config",
+                    "--local",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                )
+                changed = True
     if not ok:
         raise RepoUpdateError(error)
+
+    # 阶段 3：核对实际生效地址；若被本地 url.*.insteadOf 劫持则精准移除冲突规则
     ok, effective, _ = await git("remote", "get-url", "--all", "origin")
+    if not ok or effective != url:
+        ok_rewrites, rewrites, _ = await git(
+            "config", "--local", "--get-regexp", r"^url\..*\.(insteadOf|pushInsteadOf)$"
+        )
+        removed_rewrite = False
+        if ok_rewrites and rewrites.strip():
+            for line in rewrites.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) != 2:
+                    continue
+                rewrite_key, rewrite_prefix = parts[0].strip(), parts[1].strip()
+                if not rewrite_prefix or url.startswith(rewrite_prefix):
+                    unset_ok, _, _ = await git_write(
+                        "config", "--local", "--unset-all", rewrite_key
+                    )
+                    if unset_ok:
+                        removed_rewrite = True
+                        changed = True
+        if removed_rewrite:
+            logger.warning(
+                "已清理本地 .git/config 中干扰更新源的 url.*.insteadOf 规则",
+                LOG_COMMAND,
+            )
+            ok, effective, _ = await git("remote", "get-url", "--all", "origin")
+
+    # 阶段 4：若仍异常（如深层损坏或 include.path 干扰），备份并重建配置后最终复核
+    if (not ok or effective != url) and not repaired_config:
+        try:
+            backup = _rebuild_clean_git_config(git_dir, url)
+        except OSError as exc:
+            raise RepoUpdateError(f"{error}（{exc}）") from exc
+        changed = True
+        logger.warning(
+            f"本地 Git 配置仍无法解析目标更新源，已备份原配置（"
+            f"{backup.name if backup else '无'}）并重建标准配置",
+            LOG_COMMAND,
+        )
+        ok, effective, _ = await git("remote", "get-url", "--all", "origin")
+
     if not ok or effective != url:
         raise RepoUpdateError(error)
     if changed:

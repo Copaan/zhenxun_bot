@@ -33,6 +33,7 @@ class UpdateJobRequest(BaseModel):
     method: Literal["download", "git"] = "git"
     source: Literal["github", "aliyun"] = "aliyun"
     force: bool = False
+    skip_dependency_sync: bool = False
 
 
 def _service_error(error: UpdateServiceError) -> HTTPException:
@@ -110,6 +111,7 @@ async def start_update(payload: UpdateJobRequest) -> Result:
             method=payload.method,
             source=payload.source,
             force=payload.force,
+            skip_dependency_sync=payload.skip_dependency_sync,
         )
     except UpdateServiceError as error:
         raise _service_error(error) from error

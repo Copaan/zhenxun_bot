@@ -27,6 +27,7 @@ from .utils import (
     git_worktree_environment,
     redact_git_output,
     run_git_command,
+    safe_directory_args,
     update_git_transport,
 )
 
@@ -256,10 +257,14 @@ class BaseRepoManager(ABC):
                 prepare_repo_url(repo_url) if prepare_repo_url else repo_url
             )
             worktree_env = git_worktree_environment()
+            safe_args = safe_directory_args(local_path)
 
             async def try_git(*args: str) -> tuple[bool, str, str]:
                 return await run_git_command(
-                    list(args), cwd=local_path, env=worktree_env, isolated_env=True
+                    [*safe_args, *args],
+                    cwd=local_path,
+                    env=worktree_env,
+                    isolated_env=True,
                 )
 
             async def git(*args: str) -> str:
@@ -306,6 +311,7 @@ class BaseRepoManager(ABC):
                 )
                 ok, _, error = await run_git_command(
                     [
+                        *safe_args,
                         "fetch",
                         "--no-tags",
                         "--no-recurse-submodules",

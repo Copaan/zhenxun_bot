@@ -438,6 +438,45 @@ class AliyunFileInfo:
         return repository_id
 
     @classmethod
+    async def get_file_with_commit(
+        cls, file_path: str, repo: str, ref: str = "main"
+    ) -> tuple[str, str | None]:
+        """获取文件内容及其对应的提交 SHA
+
+        参数:
+            file_path: 文件路径
+            repo: 仓库名称
+            ref: 分支名称/标签名称/提交版本号
+
+        返回:
+            tuple[str, str | None]: 文件内容与提交 SHA
+        """
+        try:
+            repository_id = await cls._get_repository_id_or_raise(repo)
+            result = await cls._request(
+                f"/repositories/{repository_id}/files/{quote(file_path, safe='')}",
+                ref=ref,
+            )
+            if not result:
+                raise ValueError("获取阿里云文件内容失败")
+            content = result.get("content") or ""
+            if result.get("encoding") == "base64":
+                decoded = base64.b64decode(
+                    "".join(content.split()), validate=True
+                ).decode("utf-8")
+            elif result.get("encoding") in (None, "text", "utf-8"):
+                decoded = content
+            else:
+                raise ValueError("云效文件编码不受支持")
+            raw_commit = str(result.get("commitId") or "").strip().lower()
+            commit_id = (
+                raw_commit if re.fullmatch(r"[0-9a-f]{40}", raw_commit) else None
+            )
+            return decoded, commit_id
+        except Exception as e:
+            raise ValueError(f"获取阿里云文件内容失败: {e}")
+
+    @classmethod
     async def get_file_content(
         cls, file_path: str, repo: str, ref: str = "main"
     ) -> str:
@@ -451,24 +490,8 @@ class AliyunFileInfo:
         返回:
             str: 文件内容
         """
-        try:
-            repository_id = await cls._get_repository_id_or_raise(repo)
-            result = await cls._request(
-                f"/repositories/{repository_id}/files/{quote(file_path, safe='')}",
-                ref=ref,
-            )
-            if not result:
-                raise ValueError("获取阿里云文件内容失败")
-            content = result.get("content") or ""
-            if result.get("encoding") == "base64":
-                return base64.b64decode("".join(content.split()), validate=True).decode(
-                    "utf-8"
-                )
-            if result.get("encoding") not in (None, "text", "utf-8"):
-                raise ValueError("云效文件编码不受支持")
-            return content
-        except Exception as e:
-            raise ValueError(f"获取阿里云文件内容失败: {e}")
+        content, _ = await cls.get_file_with_commit(file_path, repo, ref)
+        return content
 
     @classmethod
     async def get_repository_tree(
