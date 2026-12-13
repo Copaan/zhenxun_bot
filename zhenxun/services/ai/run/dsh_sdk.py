@@ -363,9 +363,17 @@ class SdkClient:
         return recovered
 
     @classmethod
+    def begin_shutdown(cls):
+        """标记宿主进入关闭阶段并推进生命周期代次，阻止在途启动继续复用。"""
+        if not cls.closing:
+            cls._epoch += 1
+            cls.closing = True
+
+    @classmethod
     def start_lifecycle(cls):
         """开启新一轮宿主管理，丢弃已结束的关闭收据并接管跨重启遗留宿主。"""
         cls._drains = {k: v for k, v in cls._drains.items() if not v.done()}
+        cls._epoch += 1
         cls.closing = False
         cls._recover_owned_hosts()
 
@@ -682,9 +690,7 @@ class SdkClient:
         """封闭准入并排空所有归属当前项目的空闲 SDK 宿主。"""
         from zhenxun.services.lifecycle.deadline import remaining_timeout
 
-        if not cls.closing:
-            cls._epoch += 1
-        cls.closing = True
+        cls.begin_shutdown()
         if cls._launches:
             await asyncio.wait(
                 tuple(cls._launches.values()), timeout=remaining_timeout(2)

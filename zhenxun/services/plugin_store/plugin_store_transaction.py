@@ -802,7 +802,10 @@ def _matching_plugin_requirement_owners(
     matched: set[str] = set()
     for owner in declared:
         owner_key = str(owner)
-        owner_posix = owner_key.replace("\\", "/").lstrip("./")
+        owner_posix = owner_key.replace("\\", "/")
+        while owner_posix.startswith("./"):
+            owner_posix = owner_posix[2:]
+        owner_posix = owner_posix.lstrip("/")
         owner_path = Path(owner_key)
         owner_resolved = (
             owner_path.resolve()

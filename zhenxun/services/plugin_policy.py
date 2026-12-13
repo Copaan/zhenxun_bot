@@ -18,7 +18,7 @@ from zhenxun.models.plugin_info import PluginInfo
 from zhenxun.models.plugin_policy import BotPluginPolicyBinding, PluginPolicy
 from zhenxun.models.task_info import TaskInfo
 from zhenxun.services.cache.runtime_cache import BotMemoryCache
-from zhenxun.services.db_context.write import current_connection
+from zhenxun.services.db_context.write import current_connection, defer
 from zhenxun.services.log import logger
 from zhenxun.services.runtime_mutation import runtime_mutation_coordinator
 from zhenxun.utils.enum import BlockType, PluginType
@@ -462,17 +462,21 @@ class PluginPolicyService:
             plugin_host.schedule_sync_disabled()
         state = await self.global_state(task=task)
         if not task and not default and module in (None, "ai_chat"):
-            ai_enabled = state["switches"].get("ai_chat")
-            if ai_enabled is not None:
-                try:
-                    from zhenxun.builtin_plugins.ai_chat import sync_ai_runtime
+            if state["switches"].get("ai_chat") is not None:
 
-                    await sync_ai_runtime(bool(ai_enabled))
-                except Exception as error:
-                    logger.warning(
-                        f"同步内置 AI 运行时状态失败: {type(error).__name__}",
-                        "plugin_policy",
-                    )
+                async def _sync_ai() -> None:
+                    try:
+                        from zhenxun.builtin_plugins.ai_chat import sync_ai_runtime
+
+                        await sync_ai_runtime()
+                    except Exception as error:
+                        logger.warning(
+                            f"同步内置 AI 运行时状态失败: {type(error).__name__}",
+                            "plugin_policy",
+                        )
+
+                if not defer(("ai_runtime", "sync"), _sync_ai):
+                    await _sync_ai()
         return state
 
     async def catalog(self) -> dict[str, list[dict[str, Any]]]:

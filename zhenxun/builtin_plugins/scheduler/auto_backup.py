@@ -65,10 +65,10 @@ def _check_links(path: Path, *, stop_at: Path | None = None) -> None:
     """拒绝路径及已有父目录中的符号链接和重解析点。"""
     current = path
     while True:
-        if _is_link(current):
-            raise ValueError(f"backup_link_not_allowed:{current}")
         if stop_at is not None and current == stop_at:
             break
+        if _is_link(current):
+            raise ValueError(f"backup_link_not_allowed:{current}")
         parent = current.parent
         if parent == current:
             break
@@ -100,7 +100,12 @@ def _backup_paths(value: str, root: Path) -> tuple[Path, Path]:
         raise ValueError("backup_path_invalid")
     root_resolved = root.resolve()
     source = path if path.is_absolute() else root / path
-    source_stop = root if not path.is_absolute() else None
+    if not path.is_absolute() or source.is_relative_to(root):
+        source_stop: Path | None = root
+    elif source.is_relative_to(root_resolved):
+        source_stop = root_resolved
+    else:
+        source_stop = None
     _check_links(source, stop_at=source_stop)
     source = source.resolve()
     backup = root / "backup"

@@ -638,10 +638,8 @@ class Proactive:
                     st.pending, st.last_judge_at = 0, time.monotonic()
                     hint = await cls.judge(bot, group_id, claim)
                 else:
-                    claim.target = trigger
+                    claim.target = None
                     claim.anchor = trigger.sequence if trigger else 0
-                    if trigger and trigger.message_id:
-                        claim.watching[trigger.message_id] = trigger
                     hint = ""
                 if hint is None or claim.yielded or not cls.current(claim):
                     cls.release(claim)
@@ -683,8 +681,9 @@ class Proactive:
             target = target.strip().removeprefix("#")
             if target and (target not in targets or targets[target].withdrawn):
                 return None
-            claim.target = targets.get(target)
-            return f"可简短补充 #{target} 的话题" if target else "可简短补充全群话题"
+            selected = targets.get(target) if target else None
+            claim.target = selected
+            return f"可简短补充 #{target} 的话题" if selected else "可简短补充全群话题"
 
         return await cls._listen(
             bot, group_id, prompt, f"最近 {LISTEN_CONTEXT} 条群聊", select

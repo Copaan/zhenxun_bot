@@ -85,8 +85,9 @@ SILENT = "[SILENT]"
 """主动发言时模型放弃发言的沉默令牌"""
 PROACTIVE_PROMPT = (
     "你正在群里旁听，没人直接叫你，但现在适合自然地插一句话。"
-    "以群友口吻简短接话或顺手补充即可；如果确实没什么好说的再输出 "
-    f"{SILENT}。"
+    "以群友口吻简短接话或顺手补充即可；主动插话默认不会自动引用消息，"
+    "若群里同时有多个话题且需明确回复某条发言，可自行调用 send_message 并指定 "
+    f"reply_to；如果确实没什么好说的再输出 {SILENT}。"
 )
 """主动插话时附在本轮输入后的提醒"""
 REFERENCE_WORDS = ("刚才", "之前", "那个", "这个", "他", "她")
@@ -1083,7 +1084,9 @@ class AIChatManager:
 
         async def check_delivery():
             try:
-                if group_id:
+                if not await cls.is_globally_enabled():
+                    blocked = True
+                elif group_id:
                     blocked = await cls.blocked(bot, group_id, user_id)
                 else:
                     from zhenxun.services.scheduler.engine import _plugin_blocked
@@ -1123,6 +1126,8 @@ class AIChatManager:
             await Conversations.check(snapshot)
             if not turn.current:
                 raise asyncio.CancelledError("会话已重置")
+            if not await cls.is_globally_enabled():
+                raise asyncio.CancelledError("内置 AI 已停用")
             if group_id and await cls.blocked(bot, group_id, user_id):
                 raise asyncio.CancelledError("当前会话已停用")
             if proactive is None and (

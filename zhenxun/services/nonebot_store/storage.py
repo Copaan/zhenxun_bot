@@ -408,6 +408,26 @@ def save_dependency_sync_status(value: dict[str, Any]) -> None:
     )
 
 
+def _stale_plugin_requirement_owners(
+    manifest: dict[str, Any] | None,
+    source: dict[str, Any] | None,
+) -> set[str]:
+    """查找依赖层清单中归属于本次源码事务路径的旧插件依赖声明"""
+    if not source or not isinstance((manifest or {}).get("plugin_requirements"), dict):
+        return set()
+    from zhenxun.services.plugin_store.plugin_store_transaction import (
+        _live_path,
+        _matching_plugin_requirement_owners,
+    )
+
+    op_paths = [
+        _live_path(str(op["live_path"]))
+        for op in source.get("operations", [])
+        if isinstance(op, dict) and op.get("live_path")
+    ]
+    return _matching_plugin_requirement_owners(manifest or {}, op_paths)
+
+
 @transaction_lock()
 def merge_source_dependencies(
     layer_packages: dict[str, str], *, source: dict[str, Any] | None
@@ -421,9 +441,13 @@ def merge_source_dependencies(
     返回:
         dict[str, Any] | str | None: 写入的事务，失败时为错误码，无变化时为 None
     """
-    if not layer_packages:
-        return None
     current = pending_transaction()
+    preview_manifest = (
+        current.get("target_manifest") if isinstance(current, dict) else load_manifest()
+    )
+    stale_owners = _stale_plugin_requirement_owners(preview_manifest, source)
+    if not layer_packages and not stale_owners:
+        return None
     if current and current.get("restore"):
         return "cross_store_restore_owned"
     if current and current.get("state") != "pending_restart":
@@ -460,19 +484,8 @@ def merge_source_dependencies(
             return "cross_store_dependency_conflict"
         target_packages[name] = {"version": version}
 
-    if source and isinstance(target.get("plugin_requirements"), dict):
-        from zhenxun.services.plugin_store.plugin_store_transaction import (
-            _live_path,
-            _matching_plugin_requirement_owners,
-        )
-
-        op_paths = [
-            _live_path(str(op["live_path"]))
-            for op in source.get("operations", [])
-            if isinstance(op, dict) and op.get("live_path")
-        ]
-        for owner in _matching_plugin_requirement_owners(target, op_paths):
-            target["plugin_requirements"].pop(owner, None)
+    for owner in _stale_plugin_requirement_owners(target, source):
+        target["plugin_requirements"].pop(owner, None)
 
     source_build_confirmed = any(
         operation.get("source_build_confirmed")

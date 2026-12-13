@@ -1040,9 +1040,16 @@ async def configuration_summary() -> Result:
     response_class=JSONResponse,
 )
 async def get_configuration_file(file: str, response: Response) -> Result:
-    content = _read(_path(file))
+    file_path = _path(file)
+    content = _read(file_path)
     response.headers["Cache-Control"] = "no-store"
-    return Result.ok({"content": content, "revision": _revision(content)})
+    return Result.ok(
+        {
+            "content": content,
+            "revision": _revision(content),
+            "source_file": file_path.name,
+        }
+    )
 
 
 @router.post(
