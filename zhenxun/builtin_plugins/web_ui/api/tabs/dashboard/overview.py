@@ -25,8 +25,10 @@ from zhenxun.services.cache.runtime_cache import health_snapshot
 from zhenxun.services.lifecycle import lifecycle_kernel
 from zhenxun.services.log import logger
 from zhenxun.services.message_load import is_db_unhealthy
+from zhenxun.utils.time_utils import TimeUtils
 
 from ..main.data_source import bot_live
+from ..reply_status import cached_switch, current_reply
 from .model import (
     RuntimeBotStatus,
     RuntimeGettingStarted,
@@ -131,7 +133,7 @@ def _version() -> str:
 
 
 async def _timed_probe(
-    probe: Callable[[], Awaitable[None]],
+    probe: Callable[[], Awaitable[bool | None]],
     *,
     label: str,
     ready_code: str,
@@ -140,7 +142,8 @@ async def _timed_probe(
 ) -> RuntimeServiceStatus:
     started_at = time.perf_counter()
     try:
-        await asyncio.wait_for(probe(), timeout=_PROBE_TIMEOUT_SECONDS)
+        if await asyncio.wait_for(probe(), timeout=_PROBE_TIMEOUT_SECONDS) is False:
+            raise ConnectionError(f"{label}连接检查未通过")
     except Exception as error:
         _record_probe(label, error)
         return RuntimeServiceStatus(
@@ -481,7 +484,7 @@ async def build_runtime_overview(force: bool = False) -> RuntimeOverview:
     elif issues:
         overall_status = "warning"
     return RuntimeOverview(
-        generated_at=datetime.now(),
+        generated_at=TimeUtils.now(),
         overall_status=overall_status,
         process=RuntimeProcessStatus(
             version=_version(),
@@ -499,6 +502,7 @@ async def build_runtime_overview(force: bool = False) -> RuntimeOverview:
             connection_limit=33,
         ),
         protocols=RuntimeProtocolStatus(
+            available=not protocol_error,
             onebot_v11_connected=bool(protocol and protocol.onebot_v11_connected),
             qq_official_enabled=bool(protocol and protocol.qq_official_enabled),
             qq_official_connected=bool(protocol and protocol.qq_official_connected),
@@ -520,18 +524,15 @@ def _getting_started(driver_config) -> RuntimeGettingStarted:
     返回:
         RuntimeGettingStarted: 完成情况
     """
-    from zhenxun.services.ai.config import get_llm_config
-    from zhenxun.services.ai.llm.manager import resolve_routes
-
-    ai_ready = False
-    if chat := get_llm_config().default_models.chat:
-        with contextlib.suppress(Exception):
-            ai_ready = bool(resolve_routes(chat, "chat"))
+    enabled = cached_switch()
+    reply = current_reply()
     superusers = bool(getattr(driver_config, "superusers", None)) or any(
         BotConfig.platform_superusers.values()
     )
     return RuntimeGettingStarted(
-        ai_ready=ai_ready,
+        ai_ready=enabled is True and reply.chat in ("configured", "ready"),
+        ai_enabled=enabled,
+        reply=reply,
         superusers=superusers,
         self_nickname=BotConfig.self_nickname,
     )

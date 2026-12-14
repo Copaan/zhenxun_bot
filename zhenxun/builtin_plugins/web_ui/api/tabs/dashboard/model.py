@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from ..reply_status import ReplyStatus
+
 
 class BotConnectLogInfo(BaseModel):
     bot_id: str
@@ -68,6 +70,7 @@ class RuntimeBotStatus(BaseModel):
 
 
 class RuntimeProtocolStatus(BaseModel):
+    available: bool = True
     onebot_v11_connected: bool
     qq_official_enabled: bool
     qq_official_connected: bool
@@ -83,7 +86,9 @@ class RuntimeWebSocketStatus(BaseModel):
 
 class RuntimeGettingStarted(BaseModel):
     ai_ready: bool
-    """已设置可用的默认对话模型"""
+    """已启用 AI，当前执行器已配置或通过最近检查"""
+    ai_enabled: bool | None = None
+    reply: ReplyStatus | None = None
     superusers: bool
     """已设置超级用户"""
     self_nickname: str

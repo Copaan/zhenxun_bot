@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from datetime import timedelta
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from zhenxun.services.log import logger
 
-MODULE = "ai_chat"
-
 from ....base_model import Result
 from ....utils import authentication
+from ..reply_status import current_reply
 
+MODULE = "ai_chat"
 router = APIRouter()
 
 
@@ -24,15 +25,16 @@ class ChatSwitchRequest(BaseModel):
 
 @router.get("/chat/switch", dependencies=[authentication()], response_model=Result)
 async def chat_switch_state() -> Result:
-    from zhenxun.configs.config import Config
     from zhenxun.services.plugin_policy import plugin_policy_service
 
     state = await plugin_policy_service.global_state()
+    reply = current_reply(include_models=True)
     return Result.ok(
         {
             "enabled": state["switches"].get(MODULE, False),
             "revision": state["revision"],
-            "executor": Config.get_config(MODULE, "AGENT_RUNNER", "local"),
+            "executor": reply.executor,
+            "reply": reply.model_dump(),
             "verify_dsh_before_save": True,
         }
     )
@@ -65,6 +67,7 @@ async def update_chat_switch(payload: ChatSwitchRequest) -> Result:
         {
             "enabled": state["switches"].get(MODULE, False),
             "revision": state["revision"],
+            "reply": current_reply(include_models=True).model_dump(),
         },
         info=(
             "内置 AI 已全局启用。"
@@ -339,18 +342,57 @@ async def agent_state(
     limit: int = Query(50, ge=1, le=200),
     source: str | None = Query(None, max_length=16),
     status: str | None = Query(None, max_length=16),
+    view: Literal["full", "runs", "settings"] = "full",
+    before_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+    days: Annotated[int | None, Query(ge=1, le=365)] = None,
 ) -> Result:
-    from zhenxun.builtin_plugins.ai_chat._data_source import MODULE
-    from zhenxun.configs.config import Config
+    """按倒序游标读取运行摘要，设置和原有完整响应按需加载。"""
     from zhenxun.models.ai_agent_run import AIAgentRun
-    from zhenxun.services.ai.sandbox.manager import SandboxManager
+    from zhenxun.utils.time_utils import TimeUtils
 
     query = AIAgentRun.all()
     if source:
         query = query.filter(source=source)
     if status:
         query = query.filter(status=status)
-    runs = await query.order_by("-id").limit(limit)
+    if before_id is not None:
+        query = query.filter(id__lt=before_id)
+    if days is not None:
+        today = TimeUtils.now().date()
+        query = query.filter(
+            created_at__gte=TimeUtils.get_day_start(today - timedelta(days=days - 1)),
+            created_at__lt=TimeUtils.get_day_start(today + timedelta(days=1)),
+        )
+    if view == "runs":
+        rows = (
+            await query.order_by("-id")
+            .limit(limit + 1)
+            .values(
+                "id",
+                "run_id",
+                "source",
+                "user_id",
+                "group_id",
+                "model",
+                "input",
+                "status",
+                "duration",
+                "tools",
+                "tokens",
+                "created_at",
+            )
+        )
+        cursor = str(rows[limit - 1]["id"]) if len(rows) > limit else None
+        rows = rows[:limit]
+        for row in rows:
+            del row["id"]
+            row["created_at"] = row["created_at"].isoformat()
+        return Result.ok({"runs": rows, "next_cursor": cursor, "days": days})
+
+    from zhenxun.configs.config import Config
+    from zhenxun.services.ai.sandbox.manager import SandboxManager
+
+    runs = await query.order_by("-id").limit(limit) if view == "full" else []
     sandbox_ready, sandbox_reason = await SandboxManager.ready()
     return Result.ok(
         {

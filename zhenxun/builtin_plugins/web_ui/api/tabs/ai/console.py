@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 import hashlib
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 import anyio
@@ -35,6 +35,7 @@ class ConsoleRequest(ConsoleEntry):
     persona_id: int | None = None
     session_id: str | None = Field(default=None, max_length=255)
     executor: str | None = Field(default=None, max_length=16)
+    transport: Literal["desktop", "sdk"] | None = None
     revision: int | None = Field(default=None, ge=0)
 
 
@@ -124,7 +125,7 @@ async def resolve_console_session(
     request: Request, persona_id: int | None = None, owner: str | None = None
 ) -> Result:
     """只读当前控制台对话；共享 Agent 没有当前对话时为空，首次发送时新建。"""
-    from zhenxun.builtin_plugins.ai_chat._runner import agent_runner
+    from zhenxun.builtin_plugins.ai_chat._runner import agent_runner, dsh_settings
     from zhenxun.builtin_plugins.ai_chat._sessions import Conversations
 
     subject = management_subject(request)
@@ -132,10 +133,12 @@ async def resolve_console_session(
         raise HTTPException(422, detail={"message": "控制台不能指定其他使用者。"})
     personal = await Conversations.owner_entry(None, console_entry(subject))
     snapshot = await Conversations.inspect(personal) if personal else None
+    executor = agent_runner()
     return Result.ok(
         {
             "agent": bool(personal),
-            "executor": agent_runner(),
+            "executor": executor,
+            "transport": dsh_settings().transport if executor == "dsh" else None,
             "mode": "agent" if personal else "chat",
             "session_id": snapshot["session_id"]
             if snapshot
@@ -252,6 +255,7 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     from zhenxun.builtin_plugins.ai_chat._runner import (
         admission_issue,
         agent_runner,
+        dsh_settings,
         run_dsh,
         select_dsh_session,
     )
@@ -309,7 +313,10 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     runner = agent_runner()
     snapshot = None
     try:
-        if payload.executor and payload.executor != runner:
+        if (payload.executor and payload.executor != runner) or (
+            payload.transport
+            and (runner != "dsh" or payload.transport != dsh_settings().transport)
+        ):
             raise ValueError("执行器已变化")
         personal = await verify_entry()
         context.state["_personal_scene"] = personal
@@ -329,7 +336,9 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             persona = await Conversations.persona(snapshot, None, None)
             context.session_id = context.session.session_id = snapshot["session_id"]
         if runner == "dsh":
-            await select_dsh_session(context, persona)
+            binding = await select_dsh_session(context, persona)
+            if payload.transport and binding["transport"] != payload.transport:
+                raise ValueError("执行器已变化")
         if payload.session_id and payload.session_id != context.session_id:
             raise ValueError("会话已变化")
     except (Exception, RunInterrupted) as exc:
@@ -382,6 +391,7 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             "session_id": context.session_id,
             "revision": current_revision(),
             "executor": runner,
+            "transport": context.state.get("_dsh_binding", {}).get("transport"),
             "phase": "queued",
         }
     )
@@ -393,12 +403,12 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
         from zhenxun.services.ai.core.exceptions import LLMException
 
         await verify_entry()
-        if personal:
+        if snapshot is not None:
             await Conversations.check(snapshot)
         if agent_runner() != runner:
             raise LLMException("排队期间执行器已切换，请重新发送。")
 
-        if personal:
+        if snapshot is not None:
             persona = await Conversations.persona(snapshot, None, None)
         elif payload.persona_id is not None:
             persona = await AIPersona.get_or_none(id=payload.persona_id)

@@ -9,7 +9,7 @@ from nonebot.adapters import Bot
 from nonebot.utils import is_coroutine_callable
 from nonebot_plugin_alconna import SupportScope
 from nonebot_plugin_alconna.uniseg import Receipt, Target, UniMessage
-from nonebot_plugin_uninfo import SceneType, Uninfo, get_interface
+from nonebot_plugin_uninfo import SceneType, Uninfo, User, get_interface
 from pydantic import BaseModel
 
 from zhenxun.configs.config import BotConfig
@@ -857,26 +857,22 @@ class PlatformUtils:
         return len(create_list)
 
     @classmethod
-    async def get_friend_list(cls, bot: Bot) -> tuple[list[FriendUser], str]:
-        """获取好友列表
-
-        参数:
-            bot: Bot
-
-        返回:
-            list[FriendUser]: 好友列表
-        """
+    async def get_friend_profiles(cls, bot: Bot) -> tuple[list[User], str]:
+        """读取当前 Bot 的好友资料，保留适配器提供的昵称与备注。"""
         if cls.get_platform_scope(bot) == "qq_api":
             logger.warning(
                 "QQ 官方适配器不支持旧好友列表查询，已返回空列表。", "好友列表"
             )
             return [], cls.get_platform(bot)
         if interface := get_interface(bot):
-            user_list = await interface.get_users()
-            return [
-                FriendUser(user_id=u.id, user_name=u.name) for u in user_list
-            ], cls.get_platform(bot)
+            return await interface.get_users(), cls.get_platform(bot)
         return [], ""
+
+    @classmethod
+    async def get_friend_list(cls, bot: Bot) -> tuple[list[FriendUser], str]:
+        """获取用于好友同步的用户列表和平台。"""
+        profiles, platform = await cls.get_friend_profiles(bot)
+        return [FriendUser(user_id=u.id, user_name=u.name) for u in profiles], platform
 
     @classmethod
     def get_target(

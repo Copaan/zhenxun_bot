@@ -112,13 +112,16 @@ async def _(group: UpdateGroup) -> Result[str]:
 async def _(bot_id: str) -> Result[list[Friend]]:
     try:
         bot = nonebot.get_bot(bot_id)
-        friend_list, _ = await PlatformUtils.get_friend_list(bot)
-        result_list = []
-        for f in friend_list:
-            ava_url = AVA_URL.format(f.user_id)
-            result_list.append(
-                Friend(user_id=f.user_id, nickname=f.user_name or "", ava_url=ava_url)
+        profiles, _ = await PlatformUtils.get_friend_profiles(bot)
+        result_list = [
+            Friend(
+                user_id=f.id,
+                nickname=f.name or "",
+                remark=f.nick or "",
+                ava_url=AVA_URL.format(f.id),
             )
+            for f in profiles
+        ]
         return Result.ok(
             result_list,
             "拿到了新鲜出炉的数据!",

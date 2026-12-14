@@ -252,9 +252,9 @@ class ApiDataSource:
             UserDetail | None: 详情数据
         """
         bot = nonebot.get_bot(bot_id)
-        friend_list, _ = await PlatformUtils.get_friend_list(bot)
-        fd = [x for x in friend_list if x.user_id == user_id]
-        if not fd:
+        profiles, _ = await PlatformUtils.get_friend_profiles(bot)
+        user = next((profile for profile in profiles if profile.id == user_id), None)
+        if user is None:
             return None
         storage_bot_id = PlatformUtils.get_storage_bot_id(bot)
         like_plugin = {
@@ -264,12 +264,11 @@ class ApiDataSource:
                 "Manage.like_plugin",
             )
         }
-        user = fd[0]
         return UserDetail(
             user_id=user_id,
             ava_url=AVA_URL.format(user_id),
-            nickname=user.user_name,
-            remark="",
+            nickname=user.name or "",
+            remark=user.nick or "",
             is_ban=await BanConsole.is_ban(user_id),
             chat_count=await webui_db_call(
                 ChatHistory.filter(bot_id=storage_bot_id, user_id=user_id).count(),

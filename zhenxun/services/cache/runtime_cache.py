@@ -134,6 +134,12 @@ class PluginInfoMemoryCache(RuntimeMemoryCache):
             )
 
     @classmethod
+    def peek_by_module(cls, module: str) -> PluginInfoSnapshot | None:
+        """只读取已加载的插件快照，不触发初始化或数据库查询。"""
+        RuntimeCacheMutation.require_fresh(cls)
+        return cls._by_module.get(module)
+
+    @classmethod
     async def get_by_module(cls, module: str) -> "PluginInfo | None":
         if not cls._loaded:
             await cls.ensure_loaded()
