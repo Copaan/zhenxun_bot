@@ -172,22 +172,27 @@ def clear_launcher_restart_signal() -> None:
 
 
 def clear_pending_restart_state(
-    source: str, *, expected: dict[str, Any] | None = None
-) -> None:
-    def clear(state: dict[str, Any]) -> None:
-        pending = state.get(_PENDING_RESTARTS_KEY)
-        if not isinstance(pending, dict):
-            return
-        if expected is not None and pending.get(source) != expected:
-            return
-        pending.pop(source, None)
-        if pending:
-            state[_PENDING_RESTARTS_KEY] = pending
-        else:
-            state.pop(_PENDING_RESTARTS_KEY, None)
-            clear_restart_tickets(state)
+    source: str,
+    *,
+    expected: dict[str, Any] | None = None,
+    preserve_tickets: bool = False,
+) -> bool:
+    """只核销匹配的重启提示；后台结算可保留其他操作的重启授权。"""
 
-    mutate_restart_state(clear)
+    def clear(state: dict[str, Any]) -> bool:
+        pending = state.get(_PENDING_RESTARTS_KEY)
+        if not isinstance(pending, dict) or source not in pending:
+            return False
+        if expected is not None and pending.get(source) != expected:
+            return False
+        pending.pop(source, None)
+        if not pending:
+            state.pop(_PENDING_RESTARTS_KEY, None)
+            if not preserve_tickets:
+                clear_restart_tickets(state)
+        return True
+
+    return mutate_restart_state(clear, write_if=bool)
 
 
 __all__ = [

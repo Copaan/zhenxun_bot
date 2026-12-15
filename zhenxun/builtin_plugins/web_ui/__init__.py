@@ -161,15 +161,15 @@ async def _(context):
             if not available:
                 return
             try:
-                connection_code = await console_access.prepare()
-                if not connection_code:
-                    return
                 if not os.getenv("ZHENXUN_LAUNCHER_PID"):
                     from zhenxun.services.update.update_service import (
                         finalize_applied_update,
                     )
 
-                    finalize_applied_update()
+                    await asyncio.to_thread(finalize_applied_update)
+                connection_code = await console_access.prepare()
+                if not connection_code:
+                    return
                 from zhenxun.configs.webui_display import read_display
                 from zhenxun.configs.webui_tls import runtime_webui_settings
                 from zhenxun.services.webui_http import http_compat_state

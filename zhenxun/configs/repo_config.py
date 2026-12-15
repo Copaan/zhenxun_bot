@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 import re
 from typing import Literal
 
@@ -51,3 +53,23 @@ def version_numbers(value: object) -> tuple[int, ...] | None:
     version = str(value or "").removeprefix("__version__:").strip()
     match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version, re.IGNORECASE)
     return tuple(map(int, match.groups())) if match else None
+
+
+def git_worktree_environment() -> dict[str, str]:
+    """保留本机检出规则，不继承调用进程指定的其他工作区、索引或对象库。"""
+    overrides = {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_NAMESPACE",
+    }
+    return {k: v for k, v in os.environ.items() if k.upper() not in overrides}
+
+
+def safe_directory_args(directory: Path) -> list[str]:
+    """仅对本次 Git 调用信任指定项目目录。"""
+    return ["-c", f"safe.directory={directory.resolve().as_posix()}"]

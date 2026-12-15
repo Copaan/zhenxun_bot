@@ -16,7 +16,10 @@ from redis.backoff import NoBackoff
 from tortoise import Tortoise
 
 from zhenxun.builtin_plugins.web_ui.api.configure.setup_access import setup_access
-from zhenxun.builtin_plugins.web_ui.api.protocol import build_protocol_status
+from zhenxun.builtin_plugins.web_ui.api.protocol import (
+    build_protocol_status,
+    read_connection,
+)
 from zhenxun.builtin_plugins.web_ui.security import authenticated_websocket_count
 from zhenxun.configs.config import BotConfig
 from zhenxun.services.cache import cache_config
@@ -391,23 +394,45 @@ async def build_runtime_overview(force: bool = False) -> RuntimeOverview:
     )
     driver_config = nonebot.get_driver().config
     protocol_error = False
+    profiles = {}
+    if force:
+        try:
+            connected = list(nonebot.get_bots().values())
+            refreshed = await asyncio.gather(
+                *(read_connection(bot, refresh_qq=True) for bot in connected),
+                return_exceptions=True,
+            )
+            # 读取期间重连的账号不沿用上一条连接的回执。
+            current = nonebot.get_bots()
+            profiles = {
+                (row.platform, row.self_id): row
+                for bot, row in zip(connected, refreshed)
+                if not isinstance(row, BaseException)
+                and current.get(row.self_id) is bot
+            }
+        except Exception as error:
+            logger.debug(f"账号资料暂不可用: {type(error).__name__}", "WebUi")
     try:
         protocol = build_protocol_status()
     except Exception as error:
         logger.warning("WebUI runtime protocol status probe failed", "WebUi", e=error)
         protocol_error = True
         protocol = None
-    bots = [
-        RuntimeBotStatus(
-            self_id=item.self_id,
-            platform=item.platform,
-            adapter=item.adapter,
-            connect_seconds=max(
-                0, int(time.time() - (bot_live.get(item.self_id) or time.time()))
-            ),
+    bots = []
+    for item in protocol.connections if protocol else []:
+        profile = profiles.get((item.platform, item.self_id), item)
+        bots.append(
+            RuntimeBotStatus(
+                self_id=item.self_id,
+                platform=item.platform,
+                adapter=item.adapter,
+                nickname=profile.nickname,
+                ava_url=profile.avatar_url,
+                connect_seconds=max(
+                    0, int(time.time() - (bot_live.get(item.self_id) or time.time()))
+                ),
+            )
         )
-        for item in (protocol.connections if protocol else [])
-    ]
     issues: list[RuntimeIssue] = []
     if database.status != "ok":
         issues.append(

@@ -1,7 +1,7 @@
 import contextlib
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer
@@ -36,10 +36,14 @@ if token_file.exists():
         token_data = json.load(open(token_file, encoding="utf8"))
 
 
-_WEBUI_PLATFORMS = {"qq_client": "onebot_v11", "qq_api": "qq_official"}
+WebUIPlatform = Literal["onebot_v11", "qq_official", "other"]
+_WEBUI_PLATFORMS: dict[str, WebUIPlatform] = {
+    "qq_client": "onebot_v11",
+    "qq_api": "qq_official",
+}
 
 
-def webui_platform(bot) -> str:
+def webui_platform(bot) -> WebUIPlatform:
     """WebUI 展示用的协议类型
 
     参数:

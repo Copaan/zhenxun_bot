@@ -67,6 +67,8 @@ class RuntimeBotStatus(BaseModel):
     platform: str
     adapter: str
     connect_seconds: int = 0
+    nickname: str | None = None
+    ava_url: str | None = None
 
 
 class RuntimeProtocolStatus(BaseModel):

@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from datetime import datetime
 import importlib.metadata
 import os
+from pathlib import Path
 import platform
+import re
 import shutil
 import sys
 from typing import TextIO
@@ -93,13 +95,25 @@ def _wrap(text: str, width: int) -> list[str]:
     return [*result, row] if row else result
 
 
-def startup_information(role: str) -> list[str]:
+def bot_version() -> str:
+    """读取当前代码对应的本体版本，无有效版本文件时使用安装包版本。"""
+    path = Path(__file__).resolve().parents[2] / "__version__"
     try:
-        version = importlib.metadata.version("zhenxun-bot")
+        value = path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        value = ""
+    version = value.removeprefix("__version__:").strip()
+    if match := re.fullmatch(r"[vV]?(\d+\.\d+\.\d+[\w.+-]*)", version, re.ASCII):
+        return match[1]
+    try:
+        return importlib.metadata.version("zhenxun-bot")
     except importlib.metadata.PackageNotFoundError:
-        version = "unknown"
+        return "unknown"
+
+
+def startup_information(role: str) -> list[str]:
     return [
-        f"ZHENXUN  v{version}",
+        f"ZHENXUN  v{bot_version()}",
         "State: starting",
         f"Python: {platform.python_version()}",
         f"System: {platform.system()} / {platform.machine()}",

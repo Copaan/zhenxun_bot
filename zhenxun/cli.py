@@ -12,18 +12,15 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import os
 from pathlib import Path
 import sys
 
 
 def _print_version() -> None:
-    try:
-        ver = importlib.metadata.version("zhenxun-bot")
-    except importlib.metadata.PackageNotFoundError:
-        ver = "unknown"
-    sys.stdout.write(f"zhenxun-bot {ver}\n")
+    from zhenxun.services.startup_banner import bot_version
+
+    sys.stdout.write(f"zhenxun-bot {bot_version()}\n")
 
 
 def _ensure_project_root() -> Path:

@@ -9,7 +9,6 @@ from nonebot.drivers import Driver
 from tortoise.expressions import Q
 from tortoise.functions import Count
 
-from zhenxun.adapters.qq_official.diagnostics import public_identity, safe_avatar_url
 from zhenxun.models.bot_connect_log import BotConnectLog
 from zhenxun.models.bot_console import BotConsole
 from zhenxun.models.chat_history import ChatHistory
@@ -20,8 +19,9 @@ from zhenxun.services.log import logger
 from zhenxun.utils.platform import PlatformUtils
 from zhenxun.utils.time_utils import TimeUtils
 
-from ....config import AVA_URL, GROUP_AVA_URL, QueryDateType
-from ....utils import webui_db_call, webui_platform
+from ....config import GROUP_AVA_URL, QueryDateType
+from ....utils import webui_db_call
+from ...protocol import read_connection
 from .model import (
     ActiveGroup,
     BaseInfo,
@@ -140,22 +140,6 @@ class BotLive:
 bot_live = BotLive()
 
 
-def _bot_identity(bot: Bot) -> tuple[str, str, str, str, dict[str, bool]]:
-    runtime_bot_id = str(bot.self_id)
-    platform = webui_platform(bot)
-    storage_bot_id = PlatformUtils.get_storage_bot_id(bot)
-    bot_key = f"{platform}:{runtime_bot_id}"
-    onebot = platform == "onebot_v11"
-    capabilities = {
-        "dashboard": True,
-        "friend_list": onebot,
-        "group_list": onebot,
-        "chat": onebot,
-        "bot_manage": onebot,
-    }
-    return bot_key, runtime_bot_id, storage_bot_id, platform, capabilities
-
-
 @driver.on_bot_connect
 async def _(bot: Bot):
     bot_live.add(str(bot.self_id))
@@ -177,45 +161,25 @@ class ApiDataSource:
         返回:
             TemplateBaseInfo: bot信息
         """
-        bot_key, runtime_id, storage_id, platform, capabilities = _bot_identity(bot)
-        login_info = None
-        if platform == "onebot_v11":
-            try:
-                login_info = await bot.get_login_info()
-            except Exception as e:
-                logger.warning("调用接口get_login_info失败", "WebUi", e=e)
-        try:
-            self_info = getattr(bot, "self_info", None)
-        except Exception:
-            self_info = None
-        nickname = (
-            login_info.get("nickname")
-            if isinstance(login_info, dict) and login_info.get("nickname")
-            else getattr(self_info, "username", None) or runtime_id
-        )
-        cached_identity = (
-            public_identity(runtime_id) if platform == "qq_official" else None
-        )
-        if platform == "qq_official" and nickname == runtime_id and cached_identity:
-            nickname = cached_identity.username or runtime_id
-        avatar_url = (
-            AVA_URL.format(runtime_id)
-            if platform == "onebot_v11"
-            else safe_avatar_url(getattr(self_info, "avatar", None))
-            or (cached_identity.avatar_url if cached_identity else None)
-            or ""
-        )
+        profile = await read_connection(bot)
+        onebot = profile.platform == "onebot_v11"
         return TemplateBaseInfo(
             bot=bot,
-            self_id=runtime_id,
-            nickname=str(nickname),
-            ava_url=avatar_url,
-            bot_key=bot_key,
-            runtime_bot_id=runtime_id,
-            storage_bot_id=storage_id,
-            adapter=str(bot.adapter.get_name()),
-            platform=platform,
-            capabilities=capabilities,
+            self_id=profile.self_id,
+            nickname=profile.nickname or profile.self_id,
+            ava_url=profile.avatar_url or "",
+            bot_key=f"{profile.platform}:{profile.self_id}",
+            runtime_bot_id=profile.self_id,
+            storage_bot_id=PlatformUtils.get_storage_bot_id(bot),
+            adapter=profile.adapter,
+            platform=profile.platform,
+            capabilities={
+                "dashboard": True,
+                "friend_list": onebot,
+                "group_list": onebot,
+                "chat": onebot,
+                "bot_manage": onebot,
+            },
         )
 
     @classmethod
@@ -268,7 +232,9 @@ class ApiDataSource:
         if not bots:
             return None
         select_bot: BaseInfo
-        bot_list = [await cls.__build_bot_info(bot) for _, bot in bots.items()]
+        bot_list = await asyncio.gather(
+            *(cls.__build_bot_info(bot) for bot in bots.values())
+        )
         # 获取指定qq号的bot信息，若无指定   则获取第一个
         if _bl := [b for b in bot_list if b.bot_key == bot_id]:
             select_bot = _bl[0]
@@ -305,7 +271,7 @@ class ApiDataSource:
     async def today_counts(cls, bot_id: str | None) -> TodayCount:
         """按 Bot 时区统计今日用户消息与插件调用。"""
         now = TimeUtils.now()
-        filters = {
+        filters: dict[str, datetime | str] = {
             "create_time__gte": TimeUtils.get_day_start(now),
             "create_time__lt": TimeUtils.get_day_start(now.date() + timedelta(days=1)),
         }

@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsp
 
 import psutil
 
+from zhenxun.configs.repo_config import git_worktree_environment, safe_directory_args
 from zhenxun.services.log import logger
 from zhenxun.utils.github_utils.const import get_aliyun_token
 
@@ -635,21 +636,6 @@ async def get_aliyun_group_for_repo(repo_name: str) -> str | None:
     return None
 
 
-def git_worktree_environment() -> dict[str, str]:
-    """保留本机检出规则，不继承调用进程指定的其他工作区、索引或对象库。"""
-    overrides = {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_SHALLOW_FILE",
-        "GIT_NAMESPACE",
-    }
-    return {k: v for k, v in os.environ.items() if k.upper() not in overrides}
-
-
 def git_download_environment(
     policy: "ProxyPolicy", url: str, authentication: dict[str, str] | None = None
 ) -> tuple[dict[str, str], str]:
@@ -748,11 +734,6 @@ def update_git_transport(authenticated_url: str) -> tuple[str, dict[str, str]]:
         git_auth_environment(authenticated_url, url),
     )
     return url, env
-
-
-def safe_directory_args(directory: Path) -> list[str]:
-    """生成仅对本次调用生效的 safe.directory 参数，避免属主不一致导致 Git 拒绝执行。"""
-    return ["-c", f"safe.directory={directory.resolve().as_posix()}"]
 
 
 def _resolve_git_dir(directory: Path) -> Path | None:

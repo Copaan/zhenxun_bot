@@ -27,7 +27,9 @@ from packaging.version import Version
 from zhenxun.configs.repo_config import (
     GITHUB_REPOS,
     aliyun_mirrored,
+    git_worktree_environment,
     github_url,
+    safe_directory_args,
     version_numbers,
 )
 from zhenxun.services.lifecycle import lifecycle_kernel
@@ -111,6 +113,10 @@ _ARCHIVE_FORMAT = "https://github.com/{repo}/archive/refs/{kind}/{ref}.zip"
 
 class UpdateServiceError(RuntimeError):
     pass
+
+
+class _BotUpdateRolledBack(UpdateServiceError):
+    """本体更新失败，代码和依赖已恢复。"""
 
 
 class ResourceHotSwapUnavailable(UpdateServiceError):
@@ -604,11 +610,15 @@ def _update_job(job_id: str, **changes: Any) -> dict[str, Any]:
     job.update(changes)
     job["updated_at"] = _now_iso()
     _write_json(_job_path(job_id), job)
-    if job.get("state") in {"completed", "cancelled"} or job.get("rollback_confirmed"):
+    if (
+        job.get("state") in {"completed", "cancelled"}
+        or job.get("rollback_confirmed")
+        or job.get("apply_mode") == "not_applied"
+    ):
         from zhenxun.utils.restart_state import clear_pending_restart_state
 
         try:
-            clear_pending_restart_state(f"webui.update:{job_id}")
+            clear_pending_restart_state(f"webui.update:{job_id}", preserve_tickets=True)
         except Exception as error:
             logger.warning("更新已结算，重启提示待核验: %s", type(error).__name__)
     return job
@@ -631,16 +641,91 @@ def pending_job() -> dict[str, Any] | None:
 
 
 def applied_update_pending() -> bool:
-    return _APPLIED_FILE.is_file()
+    """已进入恢复处理的历史任务不再触发新一轮健康检查。"""
+    if not _APPLIED_FILE.is_file():
+        return False
+    try:
+        applied = json.loads(_APPLIED_FILE.read_text("utf-8"))
+        job_id = str(applied["job_id"])
+        job = read_job(job_id)
+    except (KeyError, TypeError, OSError, ValueError, UpdateServiceError):
+        return True
+    return job.get("job_id") != job_id or job.get("state") != "failed"
 
 
-def _git_dirty() -> bool:
+def is_legacy_dependency_failure(job: dict[str, Any]) -> bool:
+    """判断已启动实例上的旧更新是否只剩失败历史，不代表更新成功。"""
+    return (
+        job.get("component") == "bot"
+        and job.get("state") == "failed"
+        and job.get("apply_mode") in {"restart_requested", "restart_pending"}
+        and job.get("error")
+        in {"dependency_sync_failed", "dependency_tool_unavailable"}
+        and not job.get("rollback_error")
+        and job.get("rollback_confirmed") is not False
+        and not _PENDING_FILE.exists()
+        and not _APPLIED_FILE.exists()
+    )
+
+
+def _installed_package_digest(
+    root: Path, *, applied_at: float | None = None
+) -> str | None:
+    """按当前 Git 基准和本体覆盖范围核对文件，排除插件与字节码。"""
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    try:
+        head = subprocess.check_output(
+            ["git", *safe_directory_args(_ROOT), "rev-parse", "--verify", "HEAD"],
+            cwd=_ROOT,
+            env=git_worktree_environment(),
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        digest = hashlib.sha256(head.strip())
+        files = [root / name for name in _BOT_ROOT_FILES if (root / name).is_file()]
+        package = root / "zhenxun"
+        if package.is_symlink():
+            return None
+        for directory, children, names in os.walk(package, onerror=unreadable):
+            if Path(directory) == package and "plugins" in children:
+                children.remove("plugins")
+            if "__pycache__" in children:
+                children.remove("__pycache__")
+            if any((Path(directory) / name).is_symlink() for name in children):
+                return None
+            files.extend(
+                Path(directory) / name
+                for name in names
+                if not name.endswith((".pyc", ".pyo"))
+            )
+        for path in sorted(files):
+            if path.is_symlink():
+                return None
+            metadata = path.stat()
+            if (
+                applied_at is not None
+                and max(metadata.st_mtime, metadata.st_ctime) > applied_at
+            ):
+                return None
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(bytes([bool(metadata.st_mode & stat.S_IXUSR)]))
+            content = hashlib.sha256()
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    content.update(chunk)
+            digest.update(content.digest())
+        return digest.hexdigest()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+
+
+def _git_dirty() -> bool | None:
+    """检查本体改动；Git 未能读取工作区时返回 None，供来源修复后复查。"""
     if not os.path.lexists(_ROOT / ".git"):
         return False
-    from zhenxun.utils.repo_utils.utils import (
-        git_worktree_environment,
-        safe_directory_args,
-    )
 
     try:
         result = subprocess.run(
@@ -649,18 +734,37 @@ def _git_dirty() -> bool:
                 *safe_directory_args(_ROOT),
                 "status",
                 "--porcelain",
+                "-z",
                 "--untracked-files=no",
             ],
             cwd=_ROOT,
             env=git_worktree_environment(),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=10,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        return True
+    if result.returncode:
+        return None
+    if not result.stdout:
         return False
-    return result.returncode == 0 and bool(result.stdout.strip())
+    # 更新只替换工作区，不改写管理员的 Git 分支和暂存区。
+    for change in result.stdout.rstrip("\0").split("\0"):
+        path = change[3:]
+        if change[:3] not in {" M ", " D "} or not (
+            path in _BOT_ROOT_FILES
+            or (path.startswith("zhenxun/") and not path.startswith("zhenxun/plugins/"))
+        ):
+            return True
+    try:
+        saved = json.loads((_UPDATE_ROOT / "bot-baseline.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return True
+    expected = saved.get("digest") if isinstance(saved, dict) else None
+    return not expected or _installed_package_digest(_ROOT) != expected
 
 
 async def _latest_ref(
@@ -845,7 +949,7 @@ async def _webui_release() -> dict[str, Any]:
         if not isinstance(manifest, dict):
             raise ValueError
         Version(str(manifest["version"]))
-        if int(manifest.get("api_version")) != _WEBUI_API_VERSION:
+        if int(manifest["api_version"]) != _WEBUI_API_VERSION:
             raise UpdateServiceError("webui_api_incompatible")
         for key in ("revision", "commit"):
             if manifest.get(key) is not None and not isinstance(manifest[key], str):
@@ -1027,7 +1131,7 @@ async def _retry_resource_update() -> None:
                 if current:
                     job_id = current["job_id"]
                 await _recover_resource_components()
-                if job_id:
+                if job_id and current:
                     _update_job(
                         job_id,
                         runtime_ready=True,
@@ -1626,7 +1730,7 @@ def _remove_tree(path: Path) -> None:
 
 
 def _prune_backups(keep_job_id: str) -> None:
-    """只保留指定任务的更新备份，删除其余任务的备份
+    """清理已结算的旧备份，保留当前任务及恢复未完成的备份
 
     参数:
         keep_job_id: 要保留备份的任务 ID
@@ -1636,7 +1740,16 @@ def _prune_backups(keep_job_id: str) -> None:
     for item in _BACKUP_ROOT.iterdir():
         if (item / "resource-startup").exists():
             continue
-        if item.name != keep_job_id:
+        if item.name == keep_job_id:
+            continue
+        try:
+            previous = read_job(item.name)
+        except UpdateServiceError:
+            continue
+        if previous.get("job_id") == item.name and (
+            previous.get("state") in {"completed", "cancelled"}
+            or previous.get("rollback_confirmed")
+        ):
             _remove_tree(item)
 
 
@@ -1869,7 +1982,12 @@ async def _prepare_job(job_id: str) -> None:
     )
     try:
         _update_job(job_id, state="preparing", progress=10)
-        if component == "bot" and _git_dirty() and not job["force"]:
+        dirty = (
+            await _webui_disk(_git_dirty)
+            if component == "bot" and not job["force"]
+            else False
+        )
+        if dirty:
             raise UpdateServiceError("working_tree_dirty")
         installed = {
             "bot": _ROOT,
@@ -1889,6 +2007,8 @@ async def _prepare_job(job_id: str) -> None:
                 )
             except RepoUpdateError as exc:
                 raise UpdateServiceError("update_origin_unverified") from exc
+        if dirty is None and await _webui_disk(_git_dirty) is not False:
+            raise UpdateServiceError("working_tree_dirty")
         ref = (job.get("webui_target") or {}).get("dist_commit") or (
             await asyncio.wait_for(
                 _latest_ref(component, job["channel"], job["source"]), 30
@@ -1944,13 +2064,15 @@ async def _prepare_job(job_id: str) -> None:
                 else await download
             )
             logger.info("更新包下载完成 component=%s", component)
-            disk = (
-                _webui_disk if component in {"webui", "resource"} else asyncio.to_thread
-            )
-            extract = (
-                extract_resources_zip if component == "resource" else _safe_extract
-            )
-            root = await disk(extract, archive, stage / "content")
+            if component == "bot":
+                root = await asyncio.to_thread(
+                    _safe_extract, archive, stage / "content"
+                )
+            else:
+                extract = (
+                    extract_resources_zip if component == "resource" else _safe_extract
+                )
+                root = await _webui_disk(extract, archive, stage / "content")
             _update_job(
                 job_id,
                 effective_source="github",
@@ -1958,6 +2080,8 @@ async def _prepare_job(job_id: str) -> None:
             )
         _update_job(job_id, phase="validating")
         _validate_staging(component, root)
+        if component == "bot" and not job.get("skip_dependency_sync"):
+            await _webui_disk(_check_update_lock, root)
         if job.get("webui_target") and not _same_webui(
             _webui_manifest(root), job["webui_target"]
         ):
@@ -2034,6 +2158,10 @@ async def _prepare_job(job_id: str) -> None:
             "skip_dependency_sync": bool(job.get("skip_dependency_sync")),
             "created_at": _now_iso(),
         }
+        if component == "bot" and (_ROOT / ".git").exists():
+            pending["package_digest"] = await _webui_disk(
+                _installed_package_digest, root
+            )
         _write_json(_PENDING_FILE, pending)
         launcher_managed = bool(os.getenv("ZHENXUN_LAUNCHER_PID"))
         _update_job(
@@ -2097,7 +2225,7 @@ async def create_update_job(
     async with _JOB_LOCK:
         if _ACTIVE_TASK is not None and not _ACTIVE_TASK.done():
             raise UpdateServiceError("update_in_progress")
-        if _PENDING_FILE.exists():
+        if _PENDING_FILE.exists() or (component == "bot" and applied_update_pending()):
             raise UpdateServiceError("pending_update_exists")
         if component == "resource":
             previous = resource_startup_status()
@@ -2297,6 +2425,7 @@ def _apply_bot_update(
         source = _ROOT / name
         if source.exists():
             shutil.copy2(source, backup / name)
+    syncing = False
     try:
         _replace_package(staged / "zhenxun", current_package)
         for name in _BOT_ROOT_FILES:
@@ -2306,10 +2435,16 @@ def _apply_bot_update(
         if skip_dependency_sync:
             logger.info("WebUIUpdate: 已按更新设置跳过依赖同步")
         else:
+            syncing = True
             _sync_dependencies()
-    except Exception:
-        _restore_bot_update(backup, skip_dependency_sync=skip_dependency_sync)
-        raise
+    except Exception as error:
+        _restore_bot_update(backup, skip_dependency_sync=not syncing)
+        code = (
+            str(error)
+            if isinstance(error, UpdateServiceError)
+            else type(error).__name__
+        )
+        raise _BotUpdateRolledBack(code) from error
 
 
 def _restore_bot_update(backup: Path, *, skip_dependency_sync: bool = False) -> None:
@@ -2322,23 +2457,77 @@ def _restore_bot_update(backup: Path, *, skip_dependency_sync: bool = False) -> 
         else:
             destination.unlink(missing_ok=True)
     if not skip_dependency_sync:
-        _sync_dependencies(raise_on_error=False)
+        _sync_dependencies()
 
 
-def _sync_dependencies(*, raise_on_error: bool = True) -> None:
+def _run_update_uv(root: Path, *args: str, timeout: int) -> None:
+    """使用当前项目的安装策略，只向控制台和更新任务返回分类错误码。"""
+    from zhenxun.services.installer_network import (
+        project_environment,
+        resolver_failure,
+        uv_executable,
+    )
+    from zhenxun.services.network_proxy import ProxyPolicyError
+
+    uv = uv_executable()
+    if uv is None:
+        raise UpdateServiceError("dependency_tool_unavailable")
+    try:
+        result = subprocess.run(
+            [uv, *args],
+            cwd=root,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=project_environment(),
+        )
+    except ProxyPolicyError:
+        raise UpdateServiceError("dependency_proxy") from None
+    except subprocess.TimeoutExpired:
+        raise UpdateServiceError("dependency_timeout") from None
+    except OSError:
+        raise UpdateServiceError("dependency_tool_unavailable") from None
+    if not result.returncode:
+        return
+    text = result.stderr.decode("utf-8", errors="replace")
+    if "lockfile" in text.lower() and "needs to be updated" in text.lower():
+        raise UpdateServiceError("dependency_lock_stale")
+    if "incompatible with the project's python requirement" in text.lower():
+        raise UpdateServiceError("dependency_python")
+    if args[0] == "lock":
+        raise UpdateServiceError("dependency_lock_unverified")
+    code = resolver_failure(text)["code"]
+    if code == "dependency_resolution_failed":
+        code = "dependency_sync_failed"
+    raise UpdateServiceError(code)
+
+
+def _check_update_lock(root: Path) -> None:
+    """在暂存目录离线核对解释器和锁文件，不安装、构建或改写依赖。"""
+    if not (root / "uv.lock").is_file():
+        raise UpdateServiceError("staged_package_incomplete")
+    _run_update_uv(
+        root,
+        "lock",
+        "--check",
+        "--offline",
+        "--no-build",
+        "--no-python-downloads",
+        "--python",
+        sys.executable,
+        timeout=60,
+    )
+
+
+def _sync_dependencies() -> None:
     """按 uv.lock 同步核心虚拟环境
 
     本体为可编辑安装，入口程序被运行中的启动器占用，同步时不重装本体，也不安装
     开发依赖组。本体不再依赖、也没有其他来源需要的包随之移除，锁文件之外的其他
     已安装包保留。
-
-    参数:
-        raise_on_error: 同步失败时是否抛出异常
     """
     if not (_ROOT / "uv.lock").is_file():
         return
-    from zhenxun.services.installer_network import project_environment, uv_executable
-    from zhenxun.services.network_proxy import ProxyPolicyError
     from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
     from zhenxun.services.nonebot_store.environment import (
         capture_environment,
@@ -2346,46 +2535,30 @@ def _sync_dependencies(*, raise_on_error: bool = True) -> None:
         dropped_core_packages,
     )
 
-    uv = uv_executable()
-    if uv is None:
-        if raise_on_error:
-            raise UpdateServiceError("dependency_tool_unavailable")
-        return
-    try:
-        environment = project_environment()
-    except ProxyPolicyError:
-        if raise_on_error:
-            raise UpdateServiceError("dependency_sync_failed") from None
-        return
     try:
         previous = core_packages(capture_environment())
     except DependencyAnalysisError:
         previous = set()
-    result = subprocess.run(
-        [uv, "sync", "--locked", "--inexact", "--no-install-project", "--no-dev"],
-        cwd=_ROOT,
-        capture_output=True,
+    _run_update_uv(
+        _ROOT,
+        "sync",
+        "--locked",
+        "--inexact",
+        "--no-install-project",
+        "--no-dev",
+        "--python",
+        sys.executable,
         timeout=900,
-        check=False,
-        env=environment,
     )
-    if result.returncode == 0:
-        try:
-            dropped = dropped_core_packages(previous)
-        except DependencyAnalysisError:
-            dropped = []
-        if dropped:
-            logger.info("移除本体不再依赖的包: %s", ", ".join(dropped))
-            result = subprocess.run(
-                [uv, "pip", "uninstall", "--python", sys.executable, *dropped],
-                cwd=_ROOT,
-                capture_output=True,
-                timeout=300,
-                check=False,
-                env=environment,
-            )
-    if result.returncode and raise_on_error:
-        raise UpdateServiceError("dependency_sync_failed")
+    try:
+        dropped = dropped_core_packages(previous)
+    except DependencyAnalysisError:
+        dropped = []
+    if dropped:
+        logger.info("移除本体不再依赖的包: %s", ", ".join(dropped))
+        _run_update_uv(
+            _ROOT, "pip", "uninstall", "--python", sys.executable, *dropped, timeout=300
+        )
 
 
 def _apply_resource_update(staged: Path, backup: Path, *, force: bool = False) -> None:
@@ -2415,11 +2588,31 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
     allowed_root = _STAGING_ROOT.resolve()
     if allowed_root not in staged.parents:
         raise UpdateServiceError("staged_path_invalid")
-    _update_job(job_id, state="applying", progress=90)
+    job = _update_job(job_id, state="applying", progress=90)
+    blocked = None
+    if component == "bot":
+        digest = pending.get("package_digest")
+        if digest and digest != _installed_package_digest(staged):
+            blocked = "update_package_changed"
+        elif not job.get("force") and _git_dirty() is not False:
+            blocked = "working_tree_dirty"
+    if blocked:
+        _update_job(
+            job_id,
+            state="failed",
+            error=blocked,
+            restart_required=False,
+            progress=100,
+            apply_mode="not_applied",
+        )
+        _PENDING_FILE.unlink(missing_ok=True)
+        _remove_tree(_STAGING_ROOT / job_id)
+        logger.warning("本体更新复核未通过，未应用更新: %s", blocked)
+        return False
     backup = _BACKUP_ROOT / job_id / component
     skip_dependency_sync = component == "bot" and (
         bool(pending.get("skip_dependency_sync"))
-        or bool(read_job(job_id).get("skip_dependency_sync"))
+        or bool(job.get("skip_dependency_sync"))
     )
     try:
         if component == "bot":
@@ -2428,18 +2621,40 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
 
             precompile_path(_ROOT / "zhenxun")
         elif component == "resource":
-            _apply_resource_update(
-                staged, backup, force=bool(read_job(job_id).get("force"))
-            )
+            _apply_resource_update(staged, backup, force=bool(job.get("force")))
         else:
             raise UpdateServiceError("pending_component_invalid")
+    except _BotUpdateRolledBack as exc:
+        _update_job(
+            job_id,
+            state="failed",
+            error=str(exc),
+            progress=100,
+            rollback_confirmed=True,
+            restart_required=False,
+            apply_mode="rolled_back",
+        )
+        _PENDING_FILE.unlink(missing_ok=True)
+        _remove_tree(_STAGING_ROOT / job_id)
+        logger.error("本体更新失败（%s），已回滚，继续启动原版本", exc)
+        return False
     except Exception as exc:
         code = (
             str(exc)
             if isinstance(exc, UpdateServiceError | ResourceInstallError)
             else exc.__class__.__name__
         )
-        _update_job(job_id, state="failed", error=code, progress=100)
+        _update_job(
+            job_id,
+            state="failed",
+            error=code,
+            progress=100,
+            apply_mode="recovery_required",
+            restart_required=False,
+            backup_path=backup.relative_to(_ROOT).as_posix()
+            if backup.is_dir()
+            else None,
+        )
         _PENDING_FILE.unlink(missing_ok=True)
         _remove_tree(_STAGING_ROOT / job_id)
         raise
@@ -2453,6 +2668,7 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
                 "job_id": job_id,
                 "component": component,
                 "backup": str(backup.resolve().relative_to(_ROOT.resolve())),
+                "package_digest": pending.get("package_digest"),
                 "skip_dependency_sync": skip_dependency_sync,
                 "applied_at": _now_iso(),
             },
@@ -2484,6 +2700,12 @@ def finalize_applied_update() -> bool:
         return False
     applied = json.loads(_APPLIED_FILE.read_text(encoding="utf-8"))
     job_id = str(applied.get("job_id") or "")
+    job = read_job(job_id)
+    if job.get("job_id") != job_id or job.get("state") not in {
+        "verifying",
+        "completed",
+    }:
+        return False
     _update_job(
         job_id,
         state="completed",
@@ -2492,6 +2714,26 @@ def finalize_applied_update() -> bool:
         restart_required=False,
         apply_mode="applied",
     )
+    digest = applied.get("package_digest")
+    if (
+        "package_digest" not in applied
+        and job.get("state") == "verifying"
+        and job.get("component") == applied.get("component") == "bot"
+        and (_ROOT / ".git").exists()
+        and (_BACKUP_ROOT / job_id / "bot" / "zhenxun").is_dir()
+    ):
+        # 旧启动器没有暂存摘要。仅在本次启动核验时接收未再改写的安装结果。
+        with suppress(KeyError, TypeError, ValueError, OSError, OverflowError):
+            applied_at = datetime.fromisoformat(applied["applied_at"]).timestamp()
+            if 0 <= time.time() - applied_at <= 600:
+                digest = _installed_package_digest(_ROOT, applied_at=applied_at)
+    if digest:
+        try:
+            _write_json(
+                _UPDATE_ROOT / "bot-baseline.json", {"job_id": job_id, "digest": digest}
+            )
+        except Exception as error:
+            logger.warning("本体更新基准未保存: %s", type(error).__name__)
     _APPLIED_FILE.unlink(missing_ok=True)
     return True
 
@@ -2502,6 +2744,9 @@ def rollback_applied_update() -> bool:
         return False
     applied = json.loads(_APPLIED_FILE.read_text(encoding="utf-8"))
     job_id = str(applied.get("job_id") or "")
+    job = read_job(job_id)
+    if job.get("job_id") != job_id or job.get("state") != "verifying":
+        return False
     backup = (_ROOT / str(applied.get("backup") or "")).resolve()
     allowed_root = _BACKUP_ROOT.resolve()
     if allowed_root not in backup.parents:
@@ -2519,7 +2764,9 @@ def rollback_applied_update() -> bool:
             progress=100,
             restart_required=False,
             apply_mode="recovery_required",
+            backup_path=applied["backup"],
         )
+        _APPLIED_FILE.unlink(missing_ok=True)
         raise
     _update_job(
         job_id,
@@ -2543,6 +2790,7 @@ __all__ = [
     "check_updates",
     "create_update_job",
     "finalize_applied_update",
+    "is_legacy_dependency_failure",
     "pending_job",
     "read_job",
     "request_update_apply",

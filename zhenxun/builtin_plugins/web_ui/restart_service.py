@@ -204,7 +204,7 @@ def _transaction_state(transaction: dict[str, Any]) -> str:
         "committing": "verifying",
         "failed": "recovery_required",
         "recovery_required": "recovery_required",
-    }.get(transaction.get("state"), "unknown")
+    }.get(transaction.get("state", ""), "unknown")
 
 
 def _restart_records() -> dict | None:
@@ -256,9 +256,26 @@ def _restart_changes(records, configuration) -> tuple[list[dict[str, Any]], bool
                 known = False
         elif source.startswith("webui.update:"):
             try:
-                from zhenxun.services.update.update_service import read_job
+                from zhenxun.services.update.update_service import (
+                    is_legacy_dependency_failure,
+                    read_job,
+                )
+                from zhenxun.utils.restart_state import clear_pending_restart_state
 
-                job = read_job(source.split(":", 1)[1])
+                job_id = source.split(":", 1)[1]
+                job = read_job(job_id)
+                if job.get("job_id") != job_id:
+                    raise ValueError("update_job_mismatch")
+                if (
+                    is_legacy_dependency_failure(job)
+                    and record.get("boot_id")
+                    and record["boot_id"] != startup_coordinator.boot_id
+                    and startup_coordinator.runtime_ready
+                    and clear_pending_restart_state(
+                        source, expected=record, preserve_tickets=True
+                    )
+                ):
+                    continue
                 state = {
                     "queued": "preparing",
                     "preparing": "preparing",
@@ -271,7 +288,7 @@ def _restart_changes(records, configuration) -> tuple[list[dict[str, Any]], bool
                     "cancelled": "rolled_back",
                     "failed": "recovery_required",
                     "recovery_required": "recovery_required",
-                }.get(job.get("state"), "unknown")
+                }.get(job.get("state", ""), "unknown")
                 if job.get("rollback_confirmed"):
                     state = "rolled_back"
                 elif state == "applied" and job.get("cleanup_error"):
@@ -280,6 +297,7 @@ def _restart_changes(records, configuration) -> tuple[list[dict[str, Any]], bool
                     {
                         "source": source,
                         "state": state,
+                        "component": job.get("component"),
                         "reasons": record.get("reasons", []),
                         "reason": "update_" + str(job.get("state", "unknown")),
                     }
@@ -349,7 +367,7 @@ def _restart_changes(records, configuration) -> tuple[list[dict[str, Any]], bool
                 "succeeded": "applied",
                 "canceled": "rolled_back",
                 "failed": "attention_required",
-            }.get(sync.get("status"), "unknown")
+            }.get(sync.get("status", ""), "unknown")
             changes.append(
                 {
                     "source": "webui.nonebot-store",
@@ -434,25 +452,21 @@ def _restart_changes(records, configuration) -> tuple[list[dict[str, Any]], bool
     return list(unique.values()), known
 
 
-def _restart_status_data(records, configuration, access_urls) -> dict[str, Any]:
+def _restart_status_data(
+    records, configuration, access_urls: list[str] | None
+) -> dict[str, Any]:
     tls = runtime_webui_settings()
     desired = load_webui_tls_settings()
     snapshot = InterfaceSnapshot()
     urls = preferred_access_urls(tls.host, tls.port, settings=tls, snapshot=snapshot)
-    target_urls = list(
-        dict.fromkeys(
-            [
-                *(access_urls or []),
-                *preferred_access_urls(
-                    getattr(desired, "host", "127.0.0.1"),
-                    getattr(desired, "port", 8080),
-                    settings=desired,
-                    http_available=True,
-                    snapshot=snapshot,
-                ),
-            ]
-        )
+    configured = preferred_access_urls(
+        getattr(desired, "host", "127.0.0.1"),
+        getattr(desired, "port", 8080),
+        settings=desired,
+        http_available=True,
+        snapshot=snapshot,
     )
+    target_urls = list(dict.fromkeys((access_urls or []) + configured))
     targets = access_targets(urls)
     changes, status_known = _restart_changes(records, configuration)
     pending_items = [item for item in changes if item["state"] == "restart_pending"]
