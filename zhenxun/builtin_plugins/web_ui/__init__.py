@@ -19,6 +19,7 @@ from zhenxun.utils.network import emit_webui_console_banner
 from .api.configure import router as configure_router
 from .api.configure.persistence import ensure_webui_secret
 from .api.configure.setup_access import setup_access
+from .api.extensions import router as extensions_router
 from .api.logs import router as ws_log_routes
 from .api.menu import router as menu_router
 from .api.protocol import router as protocol_router
@@ -108,6 +109,7 @@ BaseApiRouter.include_router(backup_file_router)
 BaseApiRouter.include_router(backup_setup_router)
 BaseApiRouter.include_router(system_router)
 BaseApiRouter.include_router(menu_router)
+BaseApiRouter.include_router(extensions_router)
 BaseApiRouter.include_router(configure_router)
 BaseApiRouter.include_router(protocol_router)
 
