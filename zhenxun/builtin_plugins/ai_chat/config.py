@@ -9,6 +9,8 @@ from zhenxun.services.ai.run.dsh import DshSettings
 from zhenxun.utils.pydantic_compat import model_dump
 
 _ORDER = count(1)
+DEFAULT_COOLDOWN = 120
+DEFAULT_MAX_UNANSWERED = 2
 
 
 def _options(**labels: str) -> list[dict[str, str]]:
@@ -106,7 +108,7 @@ CONFIGS = [
         20,
         int,
         "群聊背景消息数",
-        "回复时一并交给 AI 的群聊近期消息条数，0 为不附带",
+        "回复时附带的群聊背景条数。插话只取最近 5 分钟的消息；0 为不附带额外背景",
         unit="条",
     ),
     _config(
@@ -115,7 +117,7 @@ CONFIGS = [
         False,
         bool,
         "引用触发消息",
-        "群聊回复时引用触发回复的那条消息",
+        "定向回复时引用触发消息。插话不自动引用随机触发的消息，跨消息接话时引用所选发言",
     ),
     _config(
         "回复",
@@ -259,7 +261,8 @@ CONFIGS = [
         0.0,
         float,
         "插话概率",
-        "概率模式下每条没叫 Bot 的群消息触发插话的概率（0~1），0 为不插话；可按群设置",
+        "概率模式下每条普通群消息进入判断的概率（0~1），不是实际发言率。"
+        "0 为不插话，可按群设置；建议先试 0.05~0.1",
         visible_when=_when("PROACTIVE_MODE", "probability"),
     ),
     _config(
@@ -294,7 +297,7 @@ CONFIGS = [
     _config(
         "主动插话",
         "PROACTIVE_COOLDOWN",
-        0,
+        DEFAULT_COOLDOWN,
         int,
         "插话冷却",
         "同一个群两次插话的最小间隔，0 为不限制；可按群设置",
@@ -304,11 +307,11 @@ CONFIGS = [
     _config(
         "主动插话",
         "PROACTIVE_MAX_UNANSWERED",
-        0,
+        DEFAULT_MAX_UNANSWERED,
         int,
         "没人理就停",
-        "同一个群连续插话这么多次都没人 @ 或回复 Bot 时暂停插话，有人叫 Bot 后恢复；"
-        "0 为不限制",
+        "连续插话无人回应达到此次数后暂停。唤醒、引用上次插话，或原发言人"
+        "在 45 秒内紧接着明确致谢、表示理解时恢复；0 为不限制",
         unit="次",
         visible_when=_when("PROACTIVE_MODE", "off", "neq"),
     ),

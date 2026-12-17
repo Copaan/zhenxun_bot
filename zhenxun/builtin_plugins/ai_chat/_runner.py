@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 import hashlib
 import json
 import time
@@ -646,6 +647,13 @@ async def _run_dsh(
                         metadata = {
                             k: v for k, v in metadata.items() if k != "background_claim"
                         }
+                        if claim := context.state.get("_interjection"):
+                            claim.watch()
+                            context.state["_background_snapshots"][snapshot.claim] = (
+                                replace(
+                                    snapshot, sequences=(), text=None, truncated=True
+                                )
+                            )
                     token.raise_if_cancelled()
                     if (
                         agent_runner() != "dsh"

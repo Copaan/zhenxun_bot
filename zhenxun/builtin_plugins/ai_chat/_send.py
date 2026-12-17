@@ -92,20 +92,25 @@ class Scene:
             and (self.group_id or self.user_id or "").isdigit()
         )
 
-    async def quote_id(self, value: str) -> str | ToolResult:
-        """核对当前群的消息编号，官方群聊还需转换为平台引用索引。"""
+    async def quote_id(
+        self, value: str, context: RunContext | None = None
+    ) -> str | ToolResult:
+        """核对同群引用；插话保留原消息号，在投递锁内统一转换平台索引。"""
         if not value.strip():
             return ""
         message_id = _message_id(self.bot, value)
-        if (
-            not self.group_id
-            or not message_id
-            or await GroupHistory.message(self.bot, self.group_id, message_id) is None
-        ):
+        if not self.group_id or not message_id:
             return ToolResult(output="只能引用当前群里的消息。").as_error()
-        if not self.group_id.startswith(f"qq_api:{self.bot.self_id}:group:"):
+        claim = context.state.get("_interjection") if context else None
+        if claim:
+            if not claim.candidate(message_id):
+                if claim.yielded:
+                    return ToolResult(output="插话已让位，不要补发。").as_error(False)
+                return ToolResult(output="请只引用本轮可用的目标消息。").as_error()
             return message_id
-        index = ChatBuffer.quote_index(self.bot.self_id, self.group_id, message_id)
+        if await GroupHistory.message(self.bot, self.group_id, message_id) is None:
+            return ToolResult(output="只能引用当前群里的消息。").as_error()
+        index = ChatBuffer.quote_ref(self.bot.self_id, self.group_id, message_id)
         if not index:
             return ToolResult(output="无法确认该消息的引用索引，未发送。").as_error(
                 False
@@ -486,6 +491,11 @@ class QQSendToolkit(BaseToolkit):
             group = bool(scene and scene.group_id)
             mention = bool(group and scene and scene.numeric_qq)
             address = "第一条可用 reply_to 引用本群消息。" if group else ""
+            if group and context and context.run.source == "interject":
+                address = (
+                    "接最新一句通常不引用。跨消息或多话题时用 send_message 的 reply_to "
+                    "填写本轮要接的消息编号，不是用户号；已指定目标时不要换人。"
+                )
             if mention:
                 address += "有文字时 at 可填本群成员 QQ 号。"
             purpose = (
@@ -687,7 +697,7 @@ class QQSendToolkit(BaseToolkit):
                 return ToolResult(output="纯表情不能 @，请加文字或省略 at。").as_error()
             if not await scene.is_member(at):
                 return ToolResult(output="只能 @ 本群成员的 QQ 号。").as_error()
-        quote = await scene.quote_id(reply_to)
+        quote = await scene.quote_id(reply_to, context)
         if isinstance(quote, ToolResult):
             return quote
         reply_to = quote
@@ -704,22 +714,20 @@ class QQSendToolkit(BaseToolkit):
             return ToolResult(output=reason).as_error(False)
 
         async def send(message, first):
-            segments: list[Segment] = []
-            if first and reply_to:
-                segments.append(Reply(reply_to))
-            if first and at:
-                segments += [At("user", at), Text(" ")]
             return await send_to_turn(
-                scene.bot,
-                scene.user_id,
-                scene.group_id,
-                UniMessage(segments) + message,
-                context,
+                scene.bot, scene.user_id, scene.group_id, message, context
             )
 
         result = DeliveryResult()
         if texts:
             try:
+                segments: list[Segment] = [Reply(reply_to)] if reply_to else []
+                if at:
+                    segments += [At("user", at), Text(" ")]
+                chunks = [
+                    (UniMessage([*(segments if i == 0 else []), Text(text)]), text)
+                    for i, text in enumerate(texts)
+                ]
                 result = await _deliver(
                     "\n".join(texts),
                     scene.bot,
@@ -730,13 +738,15 @@ class QQSendToolkit(BaseToolkit):
                     result=result,
                     context=context,
                     origin="tool",
-                    chunks=[(UniMessage(Text(text)), text) for text in texts],
+                    chunks=chunks,
                     target=target,
                     request_key=request_key,
                 )
             finally:
                 SendQuota.refund(scene.key, max(0, reserve - result.attempted))
             if result.status != "sent":
+                if result.status == "skipped" and result.error:
+                    return ToolResult(output=result.error).as_error(False)
                 if sticker_id is not None:
                     sticker_issue(context, sticker_id, "正文投递未完成，不再补发表情。")
                 notice = (

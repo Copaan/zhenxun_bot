@@ -76,6 +76,7 @@ class BackgroundSnapshot:
     sequences: tuple[int, ...]
     text: str | None
     truncated: bool = False
+    latest_only: bool = False
 
 
 def source_message_id(event: Event) -> str | None:
@@ -225,8 +226,8 @@ class ChatBuffer:
     MAX_LINES = 50
 
     @classmethod
-    def record(cls, bot_id: str, group_id: str, line: ChatLine) -> None:
-        """记录一条群消息
+    def record(cls, bot_id: str, group_id: str, line: ChatLine) -> bool:
+        """记录一条群消息；空消息或重复上报沿用原边界，不计作新发言
 
         参数:
             bot_id: Bot id
@@ -234,7 +235,7 @@ class ChatBuffer:
             line: 消息
         """
         if not line.text:
-            return
+            return False
         key = (bot_id, group_id)
         if key not in cls._lines:
             cls._lines[key] = deque(maxlen=cls.MAX_LINES)
@@ -242,13 +243,14 @@ class ChatBuffer:
             for row in reversed(cls._lines[key]):
                 if row.message_id == line.message_id:
                     line.sequence = row.sequence
-                    return
+                    return False
         line.text = media_summary(line.text)[:4096]
         cls._sequence += 1
         line.sequence = cls._sequence
         if len(cls._lines[key]) == cls.MAX_LINES:
             cls._evicted[key] = cls._lines[key][0].sequence
         cls._lines[key].append(line)
+        return True
 
     @staticmethod
     def message_index(event) -> str | None:
@@ -263,8 +265,10 @@ class ChatBuffer:
         return indices.pop() if len(indices) == 1 else None
 
     @classmethod
-    def quote_index(cls, bot_id, group, message_id) -> str | None:
-        """返回同群未撤回消息的唯一引用索引。"""
+    def quote_ref(cls, bot_id: str, group: str, message_id: str | None) -> str | None:
+        """普通引用使用消息号，QQ 官群引用必须转换成同群唯一索引。"""
+        if not message_id or not group.startswith(f"qq_api:{bot_id}:group:"):
+            return message_id
         rows = cls._lines.get((bot_id, group), ())
         matches = [row for row in rows if row.message_id == message_id]
         if len(matches) != 1 or matches[0].withdrawn:
@@ -403,8 +407,10 @@ class ChatBuffer:
         )
 
     @classmethod
-    def recent(cls, bot: str, group: str, size: int) -> list[ChatLine]:
-        """取得监听模型可见的群记录，保留结构化引用和稳定序号。"""
+    def recent(
+        cls, bot: str, group: str, size: int, *, since: float = 0, through: int = 0
+    ) -> list[ChatLine]:
+        """按时间下限和消息序号上限取得最近可见的群记录。"""
         if size <= 0:
             return []
         boundary = cls.boundary(bot, group)
@@ -412,6 +418,8 @@ class ChatBuffer:
             line
             for line in cls._lines.get((bot, group), ())
             if line.sequence > boundary
+            and line.at >= since
+            and (not through or line.sequence <= through)
             and not line.cancelled_input
             and not line.withdrawn
         ][-size:]
@@ -433,6 +441,7 @@ class ChatBuffer:
         size: int,
         *,
         anchor: int | None = None,
+        since: float = 0,
     ) -> str | None:
         """生成最近群聊记录的背景提示（含 Bot 的发言），聊天内容按不可信内容包裹
 
@@ -447,7 +456,7 @@ class ChatBuffer:
         """
         lines = [
             line
-            for line in cls.recent(bot_id, group_id, cls.MAX_LINES)
+            for line in cls.recent(bot_id, group_id, cls.MAX_LINES, since=since)
             if (not exclude_id or line.message_id != exclude_id)
             and (anchor is None or line.sequence < anchor)
         ][-size:]
@@ -497,8 +506,10 @@ class ChatBuffer:
         run_id: str,
         revision: int,
         excluded: frozenset[int] = frozenset(),
+        *,
+        recent_since: float | None = None,
     ) -> BackgroundSnapshot:
-        """按消息边界读取未消费背景，不改变消费位置。"""
+        """按锚点读取未消费背景；插话只取时间窗口内最靠近锚点的一段。"""
         key = (bot_id, group_id)
         since = cls._cursors.get(key, 0)
         buffered = list(cls._lines.get(key, ()))
@@ -513,7 +524,11 @@ class ChatBuffer:
             and line.sequence not in confirmed
             and line.sequence not in excluded
         ]
-        selected = lines[: max(0, size)]
+        if recent_since is None:
+            selected = lines[: max(0, size)]
+        else:
+            recent = [line for line in lines if line.at >= recent_since]
+            selected = recent[-size:] if size > 0 else []
         text = (
             "你上次发言之后群里的新消息：\n"
             + wrap_untrusted(cls._format(selected), "group_chat")
@@ -530,11 +545,12 @@ class ChatBuffer:
             tuple(line.sequence for line in selected),
             text,
             len(selected) < len(lines) or cls._evicted.get(key, 0) > since,
+            recent_since is not None,
         )
 
     @classmethod
     def confirm(cls, snapshot: BackgroundSnapshot, run_id: str, revision: int) -> bool:
-        """幂等确认本轮采用的锚点，保留尚未消费区段。"""
+        """仅有效结算后推进游标；插话截止到触发点，普通对话保留未消费区段。"""
         key = snapshot.key
         if (
             snapshot.run_id != run_id
@@ -545,6 +561,8 @@ class ChatBuffer:
         confirmed = cls._confirmed.setdefault(key, set())
         confirmed.update((*snapshot.sequences, snapshot.anchor))
         cursor = cls._cursors.get(key, 0)
+        if snapshot.latest_only:
+            cursor = max(cursor, snapshot.anchor)
         lines = cls._lines.get(key, ())
         for line in lines:
             if line.sequence <= cursor:

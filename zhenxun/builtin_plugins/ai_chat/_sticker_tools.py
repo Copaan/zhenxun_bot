@@ -366,7 +366,7 @@ class StickerToolkit(BaseToolkit):
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
-        quote = await scene.quote_id(reply_to)
+        quote = await scene.quote_id(reply_to, context)
         if isinstance(quote, ToolResult):
             return quote
         if reason := await send_marked(context, sticker_id, reply_to=quote):

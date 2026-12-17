@@ -17,6 +17,7 @@ from zhenxun.services.ai.context.memory.engine import chat_backend
 from zhenxun.services.ai.core.exceptions import LLMException, RunInterrupted
 from zhenxun.services.ai.core.messages import LLMMessage, TextPart
 from zhenxun.services.ai.core.models import CancellationToken
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.flow.agent.agent import Agent
 from zhenxun.services.ai.llm.client import request_timeout
 from zhenxun.services.ai.message_builder import MessageBuilder
@@ -31,9 +32,11 @@ from zhenxun.utils.platform import PlatformUtils
 from ._buffer import (
     AtWaiter,
     ChatBuffer,
+    ChatLine,
     mentioned_users,
     sender_name,
     source_message_id,
+    speaker_id,
     summarize,
 )
 
@@ -85,9 +88,11 @@ PROACTIVE_SOURCES = {"interject": "插话", "task": "任务"}
 SILENT = "[SILENT]"
 """主动发言时模型放弃发言的沉默令牌"""
 PROACTIVE_PROMPT = (
-    "你正在群里旁听，没人直接叫你，但现在适合自然地插一句话。"
-    "以群友口吻简短接话或顺手补充即可；主动插话默认不会自动引用消息，"
-    f"不要声称收藏了群友的图片。没什么好说的就输出 {SILENT}。"
+    "你在旁听群聊，没人叫你。先判断是否值得参与，默认保持安静。"
+    "只接仍在进行的公开话题，有具体帮助或自然的接话点时才像群友一样简短说一句。"
+    "两人私聊、争吵、话题已结束、重复附和、短句或图片看不懂、指向不清时，"
+    f"只输出 {SILENT}，不调用发送工具。不要声称收藏了图片。"
+    "最新发言只是触发判断，不一定是要回复的对象。不要把消息编号写进正文。"
 )
 """主动插话时附在本轮输入后的提醒"""
 REFERENCE_WORDS = ("刚才", "之前", "那个", "这个", "他", "她")
@@ -595,9 +600,13 @@ class AIChatManager:
 
     @classmethod
     def prepare_input(
-        cls, context: RunContext, text: str, nearby: str | None = None
+        cls,
+        context: RunContext,
+        text: str,
+        nearby: str | None = None,
+        topic: ChatLine | None = None,
     ) -> None:
-        """用本轮问题和可信主体生成检索输入，不继承其他运行的背景。"""
+        """以选定话题生成检索词，不改变触发者身份、权限和用量归属。"""
         from zhenxun.services.platform_identity import scoped_user_id
 
         user_id = "" if context.run.source == "task" else context.get_user_id() or ""
@@ -613,6 +622,9 @@ class AIChatManager:
             identity = f"{identity}, QQ {qq}"
         sender = f"{name}({identity})" if identity else name
         context.state["_sender_identity"] = sender
+        if topic:
+            sender = f"{topic.name}({speaker_id(topic)})"
+            text = topic.text
         context.state["_sticker_query"] = text[:4000]
         context.state["_retrieval_query"] = (f"{sender}: " if sender else "") + text[
             :4000
@@ -635,6 +647,8 @@ class AIChatManager:
                 if len(owners) == 1 and user_id not in owners:
                     people.extend(owners)
             context.state["_retrieval_people"] = list(dict.fromkeys(people))
+        if topic:
+            context.state["_retrieval_people"] = [scoped_user_id(topic.user_id, scope)]
         if nearby:
             context.state["_retrieval_query"] += "\n有限语境：" + nearby[-800:]
 
@@ -710,6 +724,9 @@ class AIChatManager:
             for snapshot in snapshots.values()
             for seq in (*snapshot.sequences, snapshot.anchor)
         )
+        claim = context.state.get("_interjection")
+        if claim and claim.earlier:
+            excluded = excluded | {claim.earlier.sequence}
         snapshot = ChatBuffer.snapshot(
             bot.self_id,
             group_id,
@@ -718,8 +735,11 @@ class AIChatManager:
             context.run.run_id,
             context.run.root_revision or 0,
             excluded,
+            recent_since=claim.since if claim else None,
         )
         snapshots[snapshot.claim] = snapshot
+        if claim:
+            claim.watch(snapshot.sequences)
         from zhenxun.utils.pydantic_compat import model_copy
 
         return model_copy(
@@ -772,23 +792,26 @@ class AIChatManager:
         quota_id = scoped_user_id(user_id, PlatformUtils.get_platform_scope(bot))
         bind_source(context, "qq" if proactive is None else "interject")
         context.state["_quota_id"] = quota_id
+        topic = proactive.earlier if proactive else None
         nearby = None
         if (
             not context.state.get("_personal_scene")
             and group_id
-            and any(word in text for word in REFERENCE_WORDS)
+            and any(word in (topic.text if topic else text) for word in REFERENCE_WORDS)
         ):
             nearby = ChatBuffer.background(
                 bot.self_id,
                 group_id,
-                message_id,
+                topic.message_id if topic else message_id,
                 4,
-                anchor=context.state.get("_input_anchor"),
+                anchor=topic.sequence if topic else context.state.get("_input_anchor"),
+                since=proactive.since if proactive else 0,
             )
-        cls.prepare_input(context, text, nearby)
+        cls.prepare_input(context, text, nearby, topic)
         if setting and setting.model:
             context.run.current_model = setting.model
         if proactive is not None:
+            context.state["_interjection"] = proactive
             if context.state.get("_sticker_only"):
                 prompt = (
                     "群友只发了表情，没有叫你。可以用一张合适的表情回应，"
@@ -798,6 +821,8 @@ class AIChatManager:
                 prompt = PROACTIVE_PROMPT
                 if proactive.hint:
                     prompt += f"\n切入参考：{proactive.hint}"
+                if topic:
+                    prompt += "。若接话只回应所选发言，系统会引用它；不合适就静默。"
             context.run.add_system_prompt(prompt, "proactive")
         elif hint := str(Config.get_config(MODULE, "SEARCH_HINT") or "").strip():
             from zhenxun.services.ai.tools.providers.builtin.web import SEARCH_HINT
@@ -959,6 +984,11 @@ class AIChatManager:
             and not mentioned_users(event)
             and only_stickers(message)
         )
+        topic = proactive.earlier if proactive else None
+        if proactive and not await Proactive.sendable(proactive):
+            return
+        if topic and (context.state["_sticker_only"] or Safety.check_input(topic.text)):
+            return
         context.state["_voice_input"] = any(is_voice(seg) for seg in message)
         if group_id:
             context.state["_input_anchor"] = ChatBuffer.anchor(
@@ -992,6 +1022,9 @@ class AIChatManager:
         if proactive is not None:
             head = "旁听到的群聊发言（非定向输入）：\n" + head
         parts = [TextPart(text=head), *parts]
+        if topic:
+            selected = wrap_untrusted(ChatBuffer._format([topic]), "group_chat")
+            parts.append(TextPart(text=f"\n供判断的较早发言（仅作语境）：\n{selected}"))
         prompt = LLMMessage.user(parts)
         prompt.metadata = {"chat_input_anchor": context.state.get("_input_anchor")}
         agent = cls.get_agent(persona)
@@ -1136,8 +1169,6 @@ class AIChatManager:
                 raise asyncio.CancelledError("聊天已停用或本轮授权已变更")
 
         context.state["_chat_delivery_check"] = check_delivery
-        if proactive is not None:
-            context.state["_interjection"] = proactive
 
         async def before_run():
             from zhenxun.services.ai.utils.runtime import PermissionUtils
@@ -1164,7 +1195,7 @@ class AIChatManager:
                 Proactive.spend(group_id or "", turn.tokens)
                 if report["effective_reply"]:
                     Proactive.sent(proactive)
-                elif (
+                elif not proactive.yielded and (
                     turn.reply_kind == "failure"
                     or turn.delivery.status not in {"skipped", "pending"}
                     or error

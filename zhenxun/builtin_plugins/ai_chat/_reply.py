@@ -652,6 +652,26 @@ async def _deliver(
             _delivery_queues.pop(key, None)
 
 
+def _interjection_message(claim, message: UniMessage) -> UniMessage | None:
+    """发送前核对工具引用；首段缺少引用时仅为已选定的较早发言补上引用。"""
+    explicit = message[Reply, 0] if message.has(Reply) else None
+    if explicit:
+        target = claim.candidate(explicit.id)
+    elif not claim.delivered and claim.earlier:
+        target = claim.earlier
+    else:
+        return message
+    ref = target and ChatBuffer.quote_ref(claim.bot, claim.group, target.message_id)
+    if not ref or message.has(Reference):
+        claim.give_way("quote_unavailable")
+        return None
+    claim.target = target
+    if explicit:
+        explicit.id = ref
+        return message
+    return UniMessage(Reply(ref)) + message
+
+
 async def _deliver_unlocked(
     text: str,
     bot: Bot | None,
@@ -667,6 +687,8 @@ async def _deliver_unlocked(
     notice=False,
 ) -> DeliveryResult:
     """按相同规则发送语音、长消息或文字，逐段保存平台确认结果。"""
+    from ._proactive import Proactive
+
     result = result if result is not None else DeliveryResult()
     text, _ = Safety.filter_output(clean_output(text))
     if not text.strip():
@@ -717,11 +739,14 @@ async def _deliver_unlocked(
                 if check := context.state.get("_chat_delivery_check"):
                     await check()
             if claim:
-                from ._proactive import Proactive
-
-                if not Proactive.sendable(claim):
+                if not await Proactive.sendable(claim):
                     result.status = "partial" if result.parts else "skipped"
-                    result.error = "插话已让位或目标消息已撤回，没有发出，不要补发。"
+                    result.error = "插话已让位，没有发出，不要补发。"
+                    return result
+                message = _interjection_message(claim, message)
+                if message is None:
+                    result.status = "partial" if result.parts else "skipped"
+                    result.error = "无法准确引用所选发言，插话已让位，不要补发。"
                     return result
             sending = True
             result.attempted += 1
@@ -742,8 +767,6 @@ async def _deliver_unlocked(
                     interrupt_run("delivery_unknown")
                 return result
             sending = False
-            if claim:
-                claim.first_sent = True
             result.parts.append(visible)
             result.receipts.append(
                 {
@@ -751,6 +774,10 @@ async def _deliver_unlocked(
                     "message_ids": _receipt_ids(confirmed),
                 }
             )
+            if claim and not notice:
+                if claim.target and message.has(Reply):
+                    claim.quoted = claim.target.message_id
+                Proactive.sent(claim, result.receipts[-1]["message_ids"])
         result.status = "sent" if result.parts else "skipped"
     except asyncio.CancelledError:
         result.status = (
@@ -1068,7 +1095,7 @@ async def send_reply(
     *,
     context=None,
 ) -> DeliveryResult:
-    """向当前事件发送回复并返回逐段投递结果；主动插话默认不自动引用消息。"""
+    """向当前事件发送回复并返回逐段投递结果；插话不跟随定向回复的引用开关。"""
     claim = context.state.get("_interjection") if context else None
 
     async def send(message: UniMessage, first: bool) -> bool:

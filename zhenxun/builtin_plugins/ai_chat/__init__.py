@@ -150,6 +150,7 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
     deps = NoneBotDeps(bot=bot, event=event)
     group_id = ContextUtils.extract_group_id(deps)
     line = None
+    recorded = False
     if group_id:
         user_id = ContextUtils.extract_user_id(deps) or ""
         if await AIChatManager.blocked(bot, group_id, user_id, event=event):
@@ -165,7 +166,7 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
             native_user=address.native_user,
             qq=qq,
         )
-        ChatBuffer.record(bot.self_id, group_id, line)
+        recorded = ChatBuffer.record(bot.self_id, group_id, line)
         state["ai_chat_anchor"] = line.sequence
         Proactive.wake(bot, group_id)
         await Steal.observe(bot, group_id, user_id, message)
@@ -177,9 +178,10 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
             if event.is_tome() and is_blank(strip_slash(message)):
                 AtWaiter.expect(bot.self_id, group_id, line.user_id, line.message_id)
         return True
-    if not group_id or not line or not line.text:
+    if not group_id or not line or not recorded:
         return False
-    Proactive.observe(bot, group_id, line)
+    if Proactive.observe(bot, group_id, line):
+        return False
     if (hint := await Proactive.decide(bot, group_id, line)) is not None:
         state[PROACTIVE_KEY] = hint
         return True
@@ -204,8 +206,7 @@ async def _group_recall(event: Event, state: T_State) -> bool:
 
 @on_notice(rule=_group_recall, priority=1, block=False).handle()
 async def _withdraw(bot: Bot, state: T_State):
-    if not AIChatManager.globally_enabled():
-        return
+    """按撤回通知作废已有的内存记录，不依赖当前插件开关缓存。"""
     group, message_id = state["ai_chat_recall"]
     from zhenxun.utils.platform import PlatformUtils
 

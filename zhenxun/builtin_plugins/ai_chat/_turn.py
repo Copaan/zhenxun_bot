@@ -306,6 +306,14 @@ class ChatTurn:
             and self.reply_kind != "failure"
         ):
             report["reply_kind"] = "silent"
+        if claim := self.context.state.get("_interjection"):
+            report["interjection"] = {
+                "mode": claim.mode,
+                "trigger_id": claim.trigger.message_id if claim.trigger else None,
+                "target_id": claim.target.message_id if claim.target else None,
+                "quoted_id": claim.quoted,
+                "yield_reason": claim.reason or None,
+            }
         report["chargeable_reply"] = (
             self.source == "qq"
             and not error
@@ -562,3 +570,12 @@ class ChatTurn:
             "truncated": any(s.truncated for s in snapshots.values()),
             "reason": reason,
         }
+        if self.source == "interject":
+            snapshot = next(iter(snapshots.values()))
+            seq = snapshot.sequences
+            self.context.state["_background_receipt"].update(
+                count=len(seq),
+                first=seq[0] if seq else None,
+                last=seq[-1] if seq else None,
+                anchor=snapshot.anchor,
+            )
