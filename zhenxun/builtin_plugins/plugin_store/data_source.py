@@ -644,7 +644,7 @@ class StoreManager:
         if mode == "restart_requested":
             return f"插件 {plugin_name} 已{action}，已请求受控重启"
         if mode == "restart_pending":
-            return f"插件 {plugin_name} 已{action}，等待重启后生效"
+            return f"插件 {plugin_name} {action}已暂存，等待重启后生效"
         reason = operation.get("reason") or ""
         if reason.startswith("plugin_configuration_required:"):
             key = reason.partition(":")[2]

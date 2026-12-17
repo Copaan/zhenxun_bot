@@ -38,6 +38,7 @@ from .model import PluginIr, PluginReloadPayload
 
 router = APIRouter(prefix="/store")
 _ACTIVE_OPERATIONS: dict[str, tuple[str, asyncio.Task]] = {}
+_BUILD_CONFIRMATION = "source_build_confirmation_required"
 
 
 class PreviewStore:
@@ -333,27 +334,30 @@ async def _decorate_operation(operation: dict, store_key: str) -> dict:
     return operation
 
 
-def _record_failed_operation(
-    operation_id: str | None, store_key: str | None, reason: str
+def _record_operation_issue(
+    operation_id: str | None, store_key: str | None, action: str, reason: str
 ) -> None:
+    """记录商店预检待确认或操作失败的原因。"""
     if not operation_id or not store_key:
         return
-    record_operation(
-        store_key,
-        {
-            "operation_id": operation_id,
-            "status": "failed",
-            "apply_mode": "failed",
-            "reason": reason,
-            "reason_codes": [reason],
-            "rolled_back": True,
-        },
-    )
+    mode = "attention_required" if reason == _BUILD_CONFIRMATION else "failed"
+    result = {
+        "operation_id": operation_id,
+        "action": action,
+        "status": mode,
+        "apply_mode": mode,
+        "reason": reason,
+        "reason_codes": [reason],
+    }
+    if mode == "failed":
+        result["rolled_back"] = True
+    record_operation(store_key, result)
 
 
 def _replayed_operation(
     operation_id: str | None, store_key: str, download_source: str | None = None
-) -> dict[str, Any] | None:
+) -> Result | None:
+    """按操作编号重放商店结果，预检要求的授权不能通过重放获得。"""
     if not operation_id:
         return None
     entry = operation_status(operation_id)
@@ -376,7 +380,11 @@ def _replayed_operation(
         # and on-disk state is reconciled by the pending transaction and receipts.
         return None
     result = entry.get("result")
-    return result if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        return None
+    if result.get("reason") == _BUILD_CONFIRMATION:
+        return Result.fail(_BUILD_CONFIRMATION, code=409)
+    return Result.ok(result, info="重复请求已复用原操作结果")
 
 
 async def _finish_operation(
@@ -527,7 +535,7 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                     param.operation_id, param.store_key, param.download_source
                 )
             ):
-                return Result.ok(replayed, info="重复请求已复用原操作结果")
+                return replayed
             require("plugin_store")
             from zhenxun.builtin_plugins.plugin_store import StoreManager
 
@@ -550,7 +558,7 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
             if replayed := _replayed_operation(
                 param.operation_id, journal_store_key, param.download_source
             ):
-                return Result.ok(replayed, info="重复请求已复用原操作结果")
+                return replayed
             journal_operation_id = begin_operation(
                 journal_store_key,
                 action,
@@ -585,8 +593,8 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
         return Result.fail("plugin_operation_in_progress", code=409)
     except Exception as e:
         reason = _safe_store_error(e)
-        _record_failed_operation(journal_operation_id, journal_store_key, reason)
-        if reason == "source_build_confirmation_required":
+        _record_operation_issue(journal_operation_id, journal_store_key, action, reason)
+        if reason == _BUILD_CONFIRMATION:
             return Result.fail(reason, code=409)
         if error_code := getattr(e, "code", None):
             raw_details = _safe_store_details(getattr(e, "details", None) or {})
@@ -654,7 +662,7 @@ async def _(param: PluginIr) -> Result:
             if param.store_key and (
                 replayed := _replayed_operation(param.operation_id, param.store_key)
             ):
-                return Result.ok(replayed, info="重复请求已复用原操作结果")
+                return replayed
             pending_install = next(
                 (
                     item
@@ -677,7 +685,7 @@ async def _(param: PluginIr) -> Result:
             source = _validate_requested_source(param, is_external=is_external)
             journal_store_key = _store_key(source, plugin_info.module)
             if replayed := _replayed_operation(param.operation_id, journal_store_key):
-                return Result.ok(replayed, info="重复请求已复用原操作结果")
+                return replayed
             journal_operation_id = begin_operation(
                 journal_store_key, "uninstall", param.operation_id
             )
@@ -694,7 +702,9 @@ async def _(param: PluginIr) -> Result:
         return Result.fail("plugin_operation_in_progress", code=409)
     except Exception as e:
         reason = _safe_store_error(e)
-        _record_failed_operation(journal_operation_id, journal_store_key, reason)
+        _record_operation_issue(
+            journal_operation_id, journal_store_key, "uninstall", reason
+        )
         if reason == "legacy_lifecycle_not_transactional":
             return Result.fail(reason, code=409)
         return Result.fail(f"移除插件失败: {reason}")
@@ -734,7 +744,7 @@ async def _(param: PluginReloadPayload) -> Result:
                 raise ValueError("plugin_runtime_module_required")
             journal_store_key = param.store_key or module
             if replayed := _replayed_operation(param.operation_id, journal_store_key):
-                return Result.ok(replayed, info="重复请求已复用原操作结果")
+                return replayed
             journal_operation_id = begin_operation(
                 journal_store_key, "reload", param.operation_id
             )
@@ -754,9 +764,10 @@ async def _(param: PluginReloadPayload) -> Result:
         return Result.fail("plugin_operation_in_progress", code=409)
     except Exception as e:
         logger.error(f"插件手动热重载失败: {_safe_store_error(e)}", "WebUi")
-        _record_failed_operation(
+        _record_operation_issue(
             journal_operation_id,
             journal_store_key,
+            "reload",
             "plugin_reload_failed",
         )
         return Result.fail("plugin_reload_failed")
