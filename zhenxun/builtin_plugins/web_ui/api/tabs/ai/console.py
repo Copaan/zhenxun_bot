@@ -161,15 +161,6 @@ def console_session(persona_id: int | None) -> str:
     return f"{CONSOLE_PREFIX}{persona_id if persona_id is not None else 'default'}"
 
 
-def _shorten(value: Any, limit: int = 2000) -> str:
-    text = (
-        value
-        if isinstance(value, str)
-        else json.dumps(value, ensure_ascii=False, default=str)
-    )
-    return text if len(text) <= limit else f"{text[:limit]}…"
-
-
 def _event_item(event: Any) -> dict[str, Any] | None:
     """把 Agent 工具事件转为推送给前端的数据，回复正文只随结束事件推送
 
@@ -179,6 +170,7 @@ def _event_item(event: Any) -> dict[str, Any] | None:
     返回:
         dict[str, Any] | None: 推送数据，不需要推送的事件为空
     """
+    from zhenxun.builtin_plugins.ai_chat._agent import _shorten
     from zhenxun.services.ai.core.stream_events import (
         ToolCallEndEvent,
         ToolCallStartEvent,
@@ -433,6 +425,12 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             return
         finalized = True
         output = turn.resolve_reply(result, error)
+        if output:
+            from zhenxun.builtin_plugins.ai_chat._stickers import split_sticker
+
+            output, marker = split_sticker(output)
+            if marker is not None and not output:
+                output = "当前控制台不发送 QQ 表情。"
         if (
             turn.reply_kind == "failure"
             and not turn.tool_texts

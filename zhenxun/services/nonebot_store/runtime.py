@@ -5,7 +5,7 @@ from collections.abc import Callable
 import contextlib
 from copy import deepcopy
 from hashlib import sha256
-import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -26,7 +26,7 @@ from zhenxun.utils.pythonpath import (
     subprocess_pythonpath,
 )
 
-from .dependencies import protected_core, safe_process_error
+from .dependencies import PROJECT_NAME, protected_core, safe_process_error
 from .storage import (
     LAYER_ROOT,
     PENDING_FILE,
@@ -101,7 +101,7 @@ def environment_signature() -> dict[str, str]:
 
     返回:
         dict[str, str]: python 为解释器的首选 wheel 标签，base 为核心虚拟环境
-            site-packages 中全部包版本的摘要
+            site-packages 中除本体外的包版本摘要
     """
     from importlib import metadata
     import sysconfig
@@ -110,9 +110,9 @@ def environment_signature() -> dict[str, str]:
 
     paths = sorted({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")})
     packages = sorted(
-        f"{canonicalize_name(dist.name)}=={dist.version}"
+        f"{name}=={dist.version}"
         for dist in metadata.distributions(path=paths)
-        if dist.name
+        if dist.name and (name := canonicalize_name(dist.name)) != PROJECT_NAME
     )
     return {
         "python": str(next(iter(sys_tags()))),
@@ -900,7 +900,7 @@ def reconcile_operation(value: dict[str, Any]) -> bool:
             ),
             "committed": ("applied", "completed"),
             "cleanup_pending": ("applied", "completed"),
-        }.get(state, (value.get("apply_mode"), value.get("status")))
+        }.get(state or "", (value.get("apply_mode"), value.get("status")))
         value["status"], value["apply_mode"] = status, mode
         value.setdefault("result", {}).update(
             status=status,

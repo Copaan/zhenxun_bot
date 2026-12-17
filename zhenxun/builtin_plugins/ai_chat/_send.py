@@ -18,12 +18,13 @@ from zhenxun.services.ai.tools.models import (
     ToolResult,
 )
 from zhenxun.services.log import logger
+from zhenxun.utils.platform import PlatformUtils
 
 from ._buffer import ChatBuffer, ChatLine
 from ._data_source import MODULE
-from ._reply import clean_markdown, clean_output
+from ._reply import DeliveryResult, clean_markdown, collection_reply, parse_silent
 from ._safety import Safety, prune
-from ._tools import GroupHistory
+from ._tools import GroupHistory, _message_id
 
 SEND_MAX_MESSAGES = 5
 """send_message 单次最多条数"""
@@ -31,7 +32,7 @@ SEND_MAX_CHARS = 500
 """send_message 每条最多字数"""
 SEND_LIMIT_HINT = (
     "这次没有发出。本轮不要等待、重试或再调用发送类工具，把要说的内容直接写进"
-    "最终答复（最终答复不受此限制），不要提及发送上限或发送失败。"
+    "最终答复（最终文字答复不受此限制）。没有送达的图片或语音不能声称已发送。"
 )
 """发送类工具超限时给模型的处理提示"""
 REPLY_CLOSED = "本轮答复已结束，没有发出，不要补发；表情或图片须在最终答复之前发送。"
@@ -69,7 +70,7 @@ class Scene:
 
     @classmethod
     def of(cls, context: RunContext) -> "Scene | None":
-        """从运行上下文取当前会话，不在会话中或是发往私聊的主动任务时返回 None
+        """从运行上下文取当前会话，后台私聊仅使用已核验的目标
 
         参数:
             context: 运行上下文
@@ -78,12 +79,38 @@ class Scene:
             Scene | None: 会话
         """
         bot, group_id = context.get_bot(), context.get_group_id()
-        user_id = context.get_user_id()
-        if bot is None or not (group_id or user_id):
-            return None
-        if not group_id and getattr(context.deps, "schedule_id", None) is not None:
+        user_id = context.get_recipient_id()
+        if bot is None or context.run.source == "webui" or not (group_id or user_id):
             return None
         return cls(bot, group_id, None if group_id else user_id)
+
+    @property
+    def numeric_qq(self) -> bool:
+        """是否支持依赖数字 QQ 号的成员互动。"""
+        return (
+            PlatformUtils.get_platform_scope(self.bot) == "qq_client"
+            and (self.group_id or self.user_id or "").isdigit()
+        )
+
+    async def quote_id(self, value: str) -> str | ToolResult:
+        """核对当前群的消息编号，官方群聊还需转换为平台引用索引。"""
+        if not value.strip():
+            return ""
+        message_id = _message_id(self.bot, value)
+        if (
+            not self.group_id
+            or not message_id
+            or await GroupHistory.message(self.bot, self.group_id, message_id) is None
+        ):
+            return ToolResult(output="只能引用当前群里的消息。").as_error()
+        if not self.group_id.startswith(f"qq_api:{self.bot.self_id}:group:"):
+            return message_id
+        index = ChatBuffer.quote_index(self.bot.self_id, self.group_id, message_id)
+        if not index:
+            return ToolResult(output="无法确认该消息的引用索引，未发送。").as_error(
+                False
+            )
+        return index
 
     async def is_member(self, user_id: str) -> bool:
         """判断用户是否为当前群成员（仅 OneBot V11 群聊）
@@ -200,7 +227,7 @@ class ReplyCompletion:
 
         self.run_id = context.run.run_id
         self.target = delivery_target(
-            context.get_bot(), context.get_group_id(), context.get_user_id()
+            context.get_bot(), context.get_group_id(), context.get_recipient_id()
         )
         self.epoch = 0
         self.closed = False
@@ -227,7 +254,7 @@ class ReplyCompletion:
         if context.run.run_id != self.run_id or context.run.parent_run_id:
             return "子代理只能提交中途内容，由父任务确认答复结束。"
         if self.target != delivery_target(
-            context.get_bot(), context.get_group_id(), context.get_user_id()
+            context.get_bot(), context.get_group_id(), context.get_recipient_id()
         ):
             return "答复目标与当前运行不一致。"
         record = delivery_record(context, self.target)
@@ -259,9 +286,10 @@ class ReplyCompletion:
 
         if reason := self.check(context):
             return ToolResult(output=reason).as_error(False)
+        record = delivery_record(context, self.target)
         entries = [
             entry
-            for entry in delivery_record(context, self.target)["entries"]
+            for entry in record["entries"]
             if entry.get("reply_epoch", 0) == self.epoch
         ]
         if not entries or any(
@@ -272,14 +300,62 @@ class ReplyCompletion:
             ).as_error()
         reused = self.closed
         self.closed = True
+        notes = [
+            f"表情 #{sticker_id} 未发送：{reason}"
+            for (epoch, sticker_id), reason in record.get("sticker_partial", {}).items()
+            if epoch == self.epoch
+        ]
+        notes.extend(
+            f"{label}未发送：{reason}"
+            for (epoch, label), reason in record.get("media_issues", {}).items()
+            if epoch == self.epoch
+        )
+        note = "；".join(notes)
         return ToolResult(
             output={
-                "delivery_status": "accepted",
+                "delivery_status": "partial" if note else "accepted",
                 "reply_state": "closed",
                 "accepted_count": len(entries),
+                **({"note": note} if note else {}),
             },
             reused=reused,
         )
+
+    async def search_hint(self, context: RunContext, hint: str) -> None:
+        """本轮首次 API 搜索前发送配置的提示，单独记录，不能作为答复收据。"""
+        from ._reply import delivery_record
+        from ._stickers import split_sticker
+
+        scene = Scene.of(context)
+        if (
+            self.closed
+            or not scene
+            or context.run.source != "qq"
+            or context.run.parent_run_id
+            or context.run.run_id != self.run_id
+        ):
+            return
+        record = delivery_record(context)
+        if "search_hint" in record:
+            return
+        text, _ = split_sticker(parse_silent(hint) or "")
+        text, blocked = Safety.filter_output(text)
+        if blocked or not text.strip() or len(text) > SEND_MAX_CHARS:
+            record["search_hint"] = {"status": "skipped", "reason": "提示内容无效"}
+            return
+        if SendQuota.take(scene.key):
+            record["search_hint"] = {"status": "skipped", "reason": "已达发送上限"}
+            return
+        result = DeliveryResult()
+        record["search_hint"] = {"status": "pending"}
+        try:
+            result = await deliver_tool_message(
+                context, UniMessage(Text(text)), text, result=result, notice=True
+            )
+        finally:
+            if not result.attempted:
+                SendQuota.refund(scene.key, 1)
+            record["search_hint"] = result.as_dict()
 
 
 def reply_completion(context: RunContext) -> ReplyCompletion:
@@ -289,11 +365,29 @@ def reply_completion(context: RunContext) -> ReplyCompletion:
     return context.run.reply_control
 
 
+def media_issue(context: RunContext, label: str, reason: str | None) -> None:
+    """按当前答复段登记未交付的媒体，确认送达后清除对应记录。"""
+    from ._reply import delivery_record
+
+    control = reply_completion(context)
+    issues = delivery_record(context).setdefault("media_issues", {})
+    if reason:
+        issues[control.epoch, label] = reason
+    else:
+        issues.pop((control.epoch, label), None)
+
+
 async def deliver_tool_message(
-    context: RunContext, message: UniMessage, label: str, *, media_key=None
-):
-    """媒体工具使用同一投递队列和收据账本，不发送说明文字。"""
-    from ._reply import DeliveryResult, _deliver, delivery_target, send_to_turn
+    context: RunContext,
+    message: UniMessage,
+    label: str,
+    *,
+    media_key=None,
+    result: DeliveryResult | None = None,
+    notice: bool = False,
+) -> DeliveryResult:
+    """媒体工具和配置的进度提示共用当前目标的投递队列。"""
+    from ._reply import _deliver, delivery_target, send_to_turn
 
     control = reply_completion(context)
     scene = Scene.of(context)
@@ -312,11 +406,12 @@ async def deliver_tool_message(
         label,
         scene.bot,
         send,
+        result=result,
         context=context,
-        origin="tool",
+        origin="notice" if notice else "tool",
         chunks=[(message, label)],
         target=target,
-        request_key=(control.epoch, "media", media_key or label),
+        request_key=None if notice else (control.epoch, "media", media_key or label),
     )
 
 
@@ -325,7 +420,6 @@ async def can_speak(context) -> bool:
     from zhenxun.services.ai.core.exceptions import ConfigurationException
     from zhenxun.services.ai.llm.deepseek_tools import api_key
     from zhenxun.services.ai.llm.manager import resolve_routes
-    from zhenxun.utils.platform import PlatformUtils
 
     from ._reply import voice_route
 
@@ -364,14 +458,12 @@ class QQSendToolkit(BaseToolkit):
 
     _poke_methods: ClassVar[dict[tuple[str, str], str]] = {}
 
-    default_instructions = (
-        "## QQ 发送工具\n"
-        "需要中途发言或分段连发时用 `send_message`（`purpose=progress` 为中途消息，"
-        "`purpose=final` 为最终答复，第一条支持 `reply_to` 或 `at`）；`poke` 可戳对方。"
-        "用 `purpose=final` 发完直接结束，不要复述；戳一戳或收藏表情后仍需正常回复。"
-    )
-
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
+        from ._reply import voice_max_chars
+
+        scene = Scene.of(context) if context else None
+        if context and not scene:
+            return ResolvedToolPayload()
         send_enabled = bool(Config.get_config(MODULE, "SEND_TOOLS", True))
         speak_enabled = await can_speak(context)
         if not send_enabled and not speak_enabled:
@@ -381,18 +473,62 @@ class QQSendToolkit(BaseToolkit):
             payload.tools = [t for t in payload.tools if t.name == "speak"]
         elif not speak_enabled:
             payload.tools = [t for t in payload.tools if t.name != "speak"]
-        required = {t.name for t in payload.tools if t.name != "speak"}
-        instructions = self.get_instructions()
-        payload.instruction_builders = []
-        if send_enabled and instructions and required:
+        child = bool(context and context.run.parent_run_id)
+        if child:
+            payload.tools = [t for t in payload.tools if t.name != "finish_reply"]
+        if (
+            not scene
+            or not scene.numeric_qq
+            or (context and context.run.source == "task")
+        ):
+            payload.tools = [t for t in payload.tools if t.name != "poke"]
+        if send_enabled:
+            group = bool(scene and scene.group_id)
+            mention = bool(group and scene and scene.numeric_qq)
+            address = "第一条可用 reply_to 引用本群消息。" if group else ""
+            if mention:
+                address += "有文字时 at 可填本群成员 QQ 号。"
+            purpose = (
+                "子代理只能用 purpose=progress 提交中途内容，结果交给父任务。"
+                if child
+                else "后面还有图或补充内容用 purpose=progress；"
+                "purpose=final 发完结束，不要补发或复述。"
+            )
+            for item in payload.tools:
+                if item.name != "send_message":
+                    continue
+                definition = await item.get_definition(context)
+                definition.description = (
+                    f"向当前会话发送 1 到 5 条文字，每条最多 500 字。{address}{purpose}"
+                )
+                props = dict(definition.parameters.get("properties", {}))
+                if not mention:
+                    props.pop("at", None)
+                if not group:
+                    props.pop("reply_to", None)
+                if child:
+                    props["purpose"] = {"type": "string", "enum": ["progress"]}
+                definition.parameters = {**definition.parameters, "properties": props}
+            instructions = (
+                "## QQ 发送工具\n需要中途发言或分段连发时用 send_message。"
+                + address
+                + purpose
+            )
             payload.instruction_builders.append(
-                lambda names: [instructions] if required <= names else []
+                lambda names: [instructions] if "send_message" in names else []
+            )
+            payload.instruction_builders.append(
+                lambda names: ["poke 可戳一戳对方，不代替正常答复。"]
+                if "poke" in names
+                else []
             )
         if speak_enabled:
+            limit = voice_max_chars()
+            tip = f"单次最多 {limit} 字，超长请缩短或改为文字；" if limit else ""
             payload.instruction_builders.append(
                 lambda names: [
                     "用户想听朗读或语音回复时调用 `speak(text)` 发送语音；"
-                    "语音发完后不必再用文字重复相同内容。"
+                    f"{tip}只填朗读正文，语音发完后不必再用文字重复相同内容。"
                 ]
                 if "speak" in names
                 else []
@@ -405,23 +541,43 @@ class QQSendToolkit(BaseToolkit):
         rules=ToolOptions(metadata={"reply_action": "media"}),
     )
     async def speak(self, context: RunContext, text: str) -> ToolResult:
-        from ._reply import voice_max_chars, voice_segment
+        from ._attachments import tool_attachment_error
+        from ._reply import _clean_for_speech, voice_max_chars, voice_segment
+        from ._stickers import split_sticker
 
         control = reply_completion(context)
         scene = Scene.of(context)
-        if not scene or not await can_speak(context) or control.closed:
+        if not scene or control.closed:
             return ToolResult(output="当前会话暂不支持发送语音。").as_error(False)
-        text = text.strip()
-        limit = voice_max_chars()
-        if not text or (limit and len(text) > limit):
-            tip = f"最多 {limit} 字" if limit else "不能为空"
-            return ToolResult(output=f"请提供合适的朗读文本（{tip}）。").as_error()
+        if not await can_speak(context):
+            media_issue(context, "语音", "当前会话不支持语音")
+            return ToolResult(output="当前会话暂不支持发送语音。").as_error(False)
+        text, marker = split_sticker(parse_silent(text) or "")
+        if reason := tool_attachment_error(context, text):
+            media_issue(context, "语音", "朗读内容包含附件指令或临时路径")
+            return ToolResult(output=reason).as_error()
+        text = collection_reply(context, text)
+        if not text:
+            media_issue(context, "语音", "缺少可朗读的正文")
+            return ToolResult(output="没有可朗读的正文，未发送语音。").as_error()
         safe, blocked = Safety.filter_output(text)
-        if blocked or not safe.strip():
+        if blocked:
+            media_issue(context, "语音", "朗读内容未通过安全检查")
             return ToolResult(output="这段内容不太适合转成语音发送。").as_error(False)
+        spoken = _clean_for_speech(safe)
+        limit = voice_max_chars()
+        if not spoken:
+            media_issue(context, "语音", "缺少可朗读的正文")
+            return ToolResult(output="去掉链接和格式后没有可朗读的正文。").as_error()
+        if limit and len(spoken) > limit:
+            media_issue(context, "语音", "超过朗读上限")
+            return ToolResult(
+                output=f"单次朗读最多 {limit} 字，请缩短或改用文字回复。"
+            ).as_error()
         if reason := SendQuota.take(scene.key):
+            media_issue(context, "语音", "已达发送上限")
             return ToolResult(output=reason).as_error(False)
-        sending = False
+        result = DeliveryResult()
         try:
             if check := context.state.get("_chat_delivery_check"):
                 await check()
@@ -429,21 +585,30 @@ class QQSendToolkit(BaseToolkit):
                 safe, False, "always", scene.bot, context=context, explicit=True
             )
             if voice is None:
+                media_issue(context, "语音", "合成失败")
                 return ToolResult(output="语音合成失败，请改用文字回复。").as_error(
                     False
                 )
-            sending = True
             result = await deliver_tool_message(
-                context, UniMessage(voice), safe, media_key=("voice", safe)
+                context,
+                UniMessage(voice),
+                spoken,
+                media_key=("voice", spoken),
+                result=result,
             )
-            sending = bool(result.attempted and not result.reused)
             if result.status != "sent":
+                media_issue(context, "语音", result.error or "未确认送达")
                 return ToolResult(output="语音发送未成功，请改用文字回复。").as_error(
                     False, uncertain=result.uncertain
                 )
-            return ToolResult(output="语音已发送，无需用文字重复相同内容。")
+            media_issue(context, "语音", None)
+            note = "表情标记不属于朗读正文，未发表情。" if marker is not None else ""
+            return ToolResult(
+                output="语音已发送，无需用文字重复相同内容。" + note,
+                reused=result.reused,
+            )
         finally:
-            if not sending:
+            if not result.attempted:
                 SendQuota.refund(scene.key, 1)
 
     @tool(
@@ -452,7 +617,7 @@ class QQSendToolkit(BaseToolkit):
             "立刻向当前会话发送 1 到 5 条文字消息（每条最多 500 字），"
             "按长度间隔发送。reply_to：第一条引用的消息 id（仅群聊）；"
             "at：第一条 @ 的本群成员 QQ 号。"
-            "purpose 必填：progress 为中途发言，final 为完整最终答复。"
+            "purpose 必填：还要单独发图或继续说话用 progress；final 发完立即结束。"
         ),
         rules=ToolOptions(metadata={"reply_action": "send"}),
     )
@@ -467,6 +632,8 @@ class QQSendToolkit(BaseToolkit):
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
+        if not Config.get_config(MODULE, "SEND_TOOLS", True):
+            return ToolResult(output="发送工具已关闭。").as_error(False)
         control = reply_completion(context)
         if purpose not in {"progress", "final"}:
             return ToolResult(output="purpose 必须为 progress 或 final。").as_error()
@@ -474,21 +641,35 @@ class QQSendToolkit(BaseToolkit):
             return ToolResult(output={"reply_state": "closed", "sent": False}).as_error(
                 False
             )
-        if context.run.parent_run_id:
-            purpose = "progress"
+        if context.state.get("_sticker_only"):
+            return ToolResult(output="本轮只能回复一张表情或静默。").as_error(False)
+        if context.run.parent_run_id and purpose != "progress":
+            return ToolResult(
+                output="子代理只能提交 progress，最终结果交给父任务。"
+            ).as_error()
         if purpose == "final" and (reason := control.check(context)):
             return ToolResult(output=reason).as_error(False)
-        from ._stickers import send_marked, split_sticker
+        from ._attachments import tool_attachment_error
+        from ._stickers import send_marked, split_sticker, sticker_issue
 
         texts, sticker_id = [], None
         for m in messages:
-            text, marked = split_sticker(clean_output(m or ""))
-            text = clean_markdown(text).strip()
+            text, marked = split_sticker(parse_silent(m or "") or "")
+            if reason := tool_attachment_error(context, text):
+                return ToolResult(output=reason).as_error()
+            text = collection_reply(context, clean_markdown(text).strip())
             if sticker_id is None:
                 sticker_id = marked
             if text:
                 texts.append(text)
-        if (not texts and sticker_id is None) or len(texts) > SEND_MAX_MESSAGES:
+        if not texts and sticker_id is None:
+            hint = (
+                "需要静默时直接输出 [SILENT]，不要调用发送工具。"
+                if context.run.source in {"interject", "task"}
+                else "请直接回答，不要发送空消息或静默标记。"
+            )
+            return ToolResult(output="没有可发送的正文，未发送。" + hint).as_error()
+        if len(texts) > SEND_MAX_MESSAGES:
             return ToolResult(output="一次发送 1 到 5 条消息。").as_error()
         if any(len(m) > SEND_MAX_CHARS for m in texts):
             return ToolResult(output="每条消息最多 500 字。").as_error()
@@ -498,28 +679,29 @@ class QQSendToolkit(BaseToolkit):
                 output="消息包含安全词或疑似密钥，未发送，不要再尝试发送这些内容。"
             ).as_error(False)
         texts = [m for m, _ in checked]
-        reply_to, at = reply_to.strip().lstrip("#"), at.strip()
-        if at and not (at.isdigit() and await scene.is_member(at)):
-            return ToolResult(output="只能 @ 本群成员的 QQ 号。").as_error()
-        if reply_to and (
-            not scene.group_id
-            or await GroupHistory.message(scene.bot, scene.group_id, reply_to) is None
-        ):
-            return ToolResult(output="只能引用当前群里的消息。").as_error()
-        if (
-            reply_to
-            and scene.group_id
-            and scene.group_id.startswith(f"qq_api:{scene.bot.self_id}:group:")
-        ):
-            index = ChatBuffer.quote_index(scene.bot.self_id, scene.group_id, reply_to)
-            if not index:
-                return ToolResult(output="无法确认该消息的引用索引，未发送。").as_error(
-                    False
-                )
-            reply_to = index
-        if reason := SendQuota.take(scene.key, len(texts)):
+        at = at.strip()
+        if at:
+            if not scene.group_id or not scene.numeric_qq:
+                return ToolResult(output="当前会话不支持 @，请省略 at。").as_error()
+            if not texts:
+                return ToolResult(output="纯表情不能 @，请加文字或省略 at。").as_error()
+            if not await scene.is_member(at):
+                return ToolResult(output="只能 @ 本群成员的 QQ 号。").as_error()
+        quote = await scene.quote_id(reply_to)
+        if isinstance(quote, ToolResult):
+            return quote
+        reply_to = quote
+        from ._reply import _deliver, delivery_record, delivery_target, send_to_turn
+
+        target = delivery_target(scene.bot, scene.group_id, scene.user_id)
+        record = delivery_record(context, target)
+        before = len(record["entries"])
+        request_key = (control.epoch, tuple(texts), reply_to, at)
+        reserve = 0 if request_key in record["requests"] else len(texts)
+        if reserve and (reason := SendQuota.take(scene.key, reserve)):
+            if sticker_id is not None:
+                sticker_issue(context, sticker_id, "正文已达发送上限，图文均未发送。")
             return ToolResult(output=reason).as_error(False)
-        from ._reply import DeliveryResult, _deliver, delivery_target, send_to_turn
 
         async def send(message, first):
             segments: list[Segment] = []
@@ -549,12 +731,14 @@ class QQSendToolkit(BaseToolkit):
                     context=context,
                     origin="tool",
                     chunks=[(UniMessage(Text(text)), text) for text in texts],
-                    target=delivery_target(scene.bot, scene.group_id, scene.user_id),
-                    request_key=(control.epoch, tuple(texts), reply_to, at),
+                    target=target,
+                    request_key=request_key,
                 )
             finally:
-                SendQuota.refund(scene.key, max(0, len(texts) - result.attempted))
+                SendQuota.refund(scene.key, max(0, reserve - result.attempted))
             if result.status != "sent":
+                if sticker_id is not None:
+                    sticker_issue(context, sticker_id, "正文投递未完成，不再补发表情。")
                 notice = (
                     f"共 {len(texts)} 条，已发送 {len(result.parts)} 条，其余发送失败。"
                 )
@@ -562,29 +746,48 @@ class QQSendToolkit(BaseToolkit):
                     False, uncertain=result.uncertain
                 )
         note = ""
-        if sticker_id is not None and not result.reused:
-            if reason := await send_marked(context, sticker_id):
-                if not texts:
-                    return ToolResult(output=f"标记的表情未发送：{reason}").as_error()
+        if sticker_id is not None:
+            reason = await send_marked(
+                context, sticker_id, reply_to="" if texts else reply_to
+            )
+            if reason:
                 note = f"标记的表情未发送：{reason}"
-            else:
-                context.state["_chat_sticker_sent"] = True
+                if not texts:
+                    return ToolResult(output=note).as_error(
+                        "不在本轮" in reason, uncertain=record["uncertain"]
+                    )
+                if record["uncertain"]:
+                    return ToolResult(
+                        output=f"文字已确认，表情发送结果未确认，不要重发。{reason}"
+                    ).as_error(False, uncertain=True)
         if purpose == "final":
             return control.finish(context)
+        accepted = len(record["entries"]) - before
+        can_finish = (
+            not context.run.parent_run_id
+            and "finish_reply" in context.state.get("_available_tool_names", ())
+            and "finish_reply" not in context.state.get("_disabled_tools", ())
+        )
+        next_step = (
+            "结果交给父任务，由父任务结束答复。"
+            if context.run.parent_run_id
+            else "已经说完就调用 finish_reply。"
+            if can_finish
+            else "有新内容再补充。"
+        )
         return ToolResult(
             output={
-                "delivery_status": "accepted",
+                "delivery_status": "partial" if note else "accepted",
                 "reply_state": "open",
-                "accepted_count": len(result.parts),
-                "note": note + "用户已看到这些内容，之后不要复述；"
-                "还有新内容就继续发送或写在最终答复里，已经说完就调用 finish_reply。",
+                "accepted_count": accepted,
+                "note": note + "已确认的内容不要复述；" + next_step,
             },
-            reused=result.reused,
+            reused=not accepted and not note,
         )
 
     @tool(
         name="finish_reply",
-        description="已通过 send_message 等工具完整回复后调用，结束本轮不再补充文字。",
+        description="已通过工具完整回复后调用，结束本轮不再补充文字。",
         rules=ToolOptions(metadata={"reply_action": "finish"}),
     )
     async def finish_reply(self, context: RunContext) -> ToolResult:
@@ -599,6 +802,12 @@ class QQSendToolkit(BaseToolkit):
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
+        if (
+            not scene.numeric_qq
+            or context.run.source == "task"
+            or not Config.get_config(MODULE, "SEND_TOOLS", True)
+        ):
+            return ToolResult(output="当前会话不支持戳一戳。").as_error(False)
         target = user_id.strip() or context.get_user_id() or ""
         if scene.group_id:
             if not await scene.is_member(target):

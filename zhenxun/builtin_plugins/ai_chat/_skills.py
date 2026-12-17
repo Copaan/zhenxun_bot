@@ -246,9 +246,22 @@ async def _copy_to_sandbox(skill: Skill, context: RunContext) -> str | None:
         str | None: 沙箱中的目录，不能复制时为空
     """
     from zhenxun.services.ai.sandbox.manager import SandboxManager
+    from zhenxun.services.ai.tools.providers.builtin.sandbox import SandboxToolkit
 
     from ._agent import AgentCapability
 
+    available = context.state.get("_available_tool_names", set()) - set(
+        context.state.get("_disabled_tools", ())
+    )
+    if "_dsh_binding" in context.state or not any(
+        tool.name in {"execute_code", "execute_terminal_command"}
+        and tool.name in available
+        and isinstance(
+            getattr(tool.get_signature_target(), "__self__", None), SandboxToolkit
+        )
+        for tool in context.run.bound_tools.values()
+    ):
+        return None
     if not await AgentCapability().active(context):
         return None
     if not (await SandboxManager.ready())[0]:
@@ -310,7 +323,7 @@ class SkillToolkit(BaseToolkit):
         note = (
             f"技能文件已放在沙箱的 {folder}/ 中，可以在沙箱里运行。"
             if folder
-            else "这个技能附带的脚本只有超级用户在沙箱中才能运行，"
+            else "当前执行环境未接入这些技能文件，不能直接运行脚本，"
             "现在只能按说明中不需要脚本的部分去做。"
         )
         listing = "\n".join(f"- {f}" for f in files)

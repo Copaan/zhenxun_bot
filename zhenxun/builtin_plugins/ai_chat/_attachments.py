@@ -4,6 +4,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import tempfile
+from typing import TypeGuard
 
 from nonebot_plugin_alconna import File, Image, UniMessage
 
@@ -61,11 +62,11 @@ def export_instruction(path):
     return (
         f"仅当用户明确要求发文件或图片时，将成品写入 {path}（最多 8 MiB），"
         '并在回复最后一行单独写 {"qq_attachment":"文件名.扩展名"} 由机器人发送；'
-        "无附件时直接正常回复，不要提及临时路径。"
+        "如另有表情标记，放在附件声明之前的正文末尾。无附件时直接正常回复，不要提及临时路径。"
     )
 
 
-def _valid_attachment_name(name: object) -> bool:
+def _valid_attachment_name(name: object) -> TypeGuard[str]:
     """校验附件展示文件名，禁止路径穿越、控制字符和系统保留名。"""
     if not isinstance(name, str):
         return False
@@ -79,30 +80,57 @@ def _valid_attachment_name(name: object) -> bool:
     return not Safety.filter_output(name)[1]
 
 
+def split_declaration(text: str) -> tuple[str, str | None]:
+    """分离代码外的附件控制行。仅接受唯一的末行声明，错位或重复返回空声明。"""
+    from ._reply import _segments
+
+    if '"qq_attachment"' not in text:
+        return text, None
+    body, declarations = [], []
+    for code, block in _segments(text.strip()):
+        for line in block.split("\n"):
+            if not code and re.match(r'^\s*\{\s*"qq_attachment"\s*:', line):
+                declarations.append((len(body), line.strip()))
+            else:
+                body.append(line)
+    if not declarations:
+        return text, None
+    position, line = declarations[0]
+    valid = len(declarations) == 1 and position == len(body)
+    return "\n".join(body).strip(), line if valid else ""
+
+
+def tool_attachment_error(context, text: str) -> str | None:
+    """普通发送与语音只接收正文，不发送附件控制行和临时路径。"""
+    path = context.state.get("_attachment_export_path")
+    if path and path in text:
+        return "不能发送附件临时路径，请只传入正文。"
+    if split_declaration(text)[1] is None:
+        return None
+    if path:
+        return "这里只接收正文，附件声明请单独放在最终回复末行。"
+    return "当前会话不支持发送附件，请只传入正文。"
+
+
 def collect_export(context, slot, text):
     """校验交付声明并读取预留路径的有限字节，保留模型伴随正文。"""
     _, path = slot
     target = Path(path)
-    stripped = text.strip()
-    body, _, line = (
-        stripped.rpartition("\n") if "\n" in stripped else ("", "", stripped)
-    )
-    declared = line.startswith("{") and '"qq_attachment"' in line
+    body, line = split_declaration(text)
     try:
         size = (
             0 if not target.exists() or target.is_symlink() else target.stat().st_size
         )
     except OSError:
         size = 0
-    if not size and not declared:
+    if not size and line is None:
         return text.replace(path, "[临时文件]")
     try:
-        obj = json.loads(line) if declared else {}
-        name = (
-            str(obj.get("qq_attachment") or "").strip() if isinstance(obj, dict) else ""
-        )
+        obj = json.loads(line) if line else {}
+        name = obj.get("qq_attachment") if isinstance(obj, dict) else None
         if not _valid_attachment_name(name):
             raise ValueError
+        name = name.strip()
         if target.is_symlink() or not 0 < size <= MAX_BYTES:
             raise ValueError
         with target.open("rb") as stream:
@@ -110,8 +138,11 @@ def collect_export(context, slot, text):
         if not 0 < len(data) <= MAX_BYTES:
             raise ValueError
     except (KeyError, TypeError, ValueError, OSError):
-        context.run.operations["attachment"] = {"status": "invalid"}
-        kept = (body if declared else stripped).replace(path, "[临时文件]").strip()
+        kept = body.replace(path, "[临时文件]").strip()
+        context.run.operations["attachment"] = {
+            "status": "invalid",
+            "notice_only": not kept,
+        }
         notice = "（附件未能发送：请确保文件非空、不超过 8 MiB 且文件名有效。）"
         return f"{kept}\n\n{notice}" if kept else notice
     context.state["_qq_attachment"] = (name, data)

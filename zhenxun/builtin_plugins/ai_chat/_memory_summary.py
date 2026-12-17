@@ -15,6 +15,7 @@ from zhenxun.models.ai_agent_run import AIAgentRun
 from zhenxun.models.ai_chat_message import AIChatMessage
 from zhenxun.models.ai_memory import AIMemory
 from zhenxun.models.ai_memory_cursor import AIMemoryCursor
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.session import session_manager
 from zhenxun.services.log import logger
 from zhenxun.utils.time_utils import TimeUtils
@@ -211,7 +212,7 @@ async def summarize(
                             start=selected[0].created_at.isoformat(),
                             end=selected[-1].created_at.isoformat(),
                             extra=extra,
-                            chat="\n".join(lines),
+                            chat=wrap_untrusted("\n".join(lines), "chat_log"),
                         )
                         response = await chat(prompt, model=model, timeout=120)
                         output = response.text

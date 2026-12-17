@@ -65,6 +65,46 @@ class ToolExecutor:
     """
 
     @staticmethod
+    def limit_output(text: str, limit: int, *, strict: bool = False) -> str:
+        """长文本保留首尾，JSON 超限时返回有显式标记的有效预览。"""
+        if limit <= 0 or len(text) <= limit:
+            return text
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                value = json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                summary: dict[str, Any] = {
+                    "truncated": True,
+                    "original_length": len(text),
+                }
+                if isinstance(value, dict):
+                    for field in ("status_code", "_tool_notice"):
+                        if field in value and len(str(value[field])) <= 256:
+                            summary[field] = value[field]
+                size = limit
+                while size > 0:
+                    preview = text[:size] + "…（结果过长，已截断）"
+                    result = json.dumps(
+                        {**summary, "preview": preview}, ensure_ascii=False
+                    )
+                    if len(result) <= limit:
+                        return result
+                    size -= max(1, (len(result) - limit + 1) // 2)
+                small = json.dumps(summary, ensure_ascii=False)
+                return small if len(small) <= limit else '{"truncated":true}'
+        marker = f"\n...[结果过长，已截去中间 {len(text) - limit} 字]...\n"
+        if strict:
+            marker = "\n...[结果过长，已截去中间内容]...\n"
+            if limit <= len(marker):
+                return "已截断" if limit >= 3 else "…"
+            limit -= len(marker)
+        head = limit * 2 // 3
+        tail = limit - head
+        return text[:head] + marker + (text[-tail:] if tail else "")
+
+    @staticmethod
     def assemble_tool_message(
         original_call: ToolCallPart,
         res_or_exc: BaseException | tuple[ToolCallPart, ToolResult],
@@ -111,14 +151,7 @@ class ToolExecutor:
 
             usage = getattr(tool_res, "usage", None)
 
-        if max_chars and len(final_content) > max_chars:
-            head = max_chars * 2 // 3
-            tail = max_chars - head
-            cut = len(final_content) - max_chars
-            final_content = (
-                f"{final_content[:head]}\n...[结果过长，已截去中间 {cut} 字]...\n"
-                f"{final_content[-tail:] if tail else ''}"
-            )
+        final_content = ToolExecutor.limit_output(final_content, max_chars)
 
         msg = LLMMessage.tool_response(
             original_call.id, original_call.tool_name, final_content
@@ -285,6 +318,14 @@ class ToolExecutor:
                 validation_error=e,
             )
 
+    @staticmethod
+    def confirmation_blocked(context: RunContext, tool: Any) -> bool:
+        """人工确认失效后只允许读取和答复。"""
+        metadata = getattr(tool, "metadata", None) or {}
+        return bool(context.run.operations.get("confirmation_failed")) and not (
+            metadata.get("read_only") or metadata.get("reply_action")
+        )
+
     async def execute_tool_call(
         self,
         validated: ValidatedToolCall,
@@ -307,6 +348,10 @@ class ToolExecutor:
                 output="该工具不在父代理允许的范围内，未执行。"
             ).as_error(False)
         metadata = getattr(tool, "metadata", None) or {}
+        if self.confirmation_blocked(context, tool):
+            return validated.call, ToolResult(
+                output="本轮未获得有效确认，相关操作已中止。"
+            ).as_error(False)
         if metadata.get("read_only") is True or metadata.get("delegates") is True:
             return await self._execute_tool_call_unlocked(validated, context, event_bus)
         operations = context.run.operations
@@ -371,6 +416,10 @@ class ToolExecutor:
                 f":caller:{safe_context.run.run_id}"
                 f":input:{safe_context.run.reply_control.epoch}"
             )
+        replay = metadata.get("replay")
+        http_get = replay == "http" and arguments.get("method", "GET") == "GET"
+        if replay == "call" or http_get:
+            signature += f":run:{safe_context.run.run_id}:call:{validated.call.id}"
 
         async def inner_handler(args_inner: dict) -> Any:
             nonlocal started
@@ -380,6 +429,15 @@ class ToolExecutor:
             restricted = await PermissionUtils.tool_restrictions(safe_context)
             if restricted is None or identity in restricted:
                 return ToolResult(output="当前身份无权使用此工具。").as_error(False)
+            if self.confirmation_blocked(safe_context, executable):
+                return ToolResult(output="未获得有效确认，已停止操作。").as_error(False)
+            if replay and validated.call.id:
+                call_key = (safe_context.run.run_id, identity, validated.call.id)
+                seen = operations.setdefault("call_signatures", {})
+                if seen.setdefault(call_key, signature) != signature:
+                    return ToolResult(
+                        output="调用编号已使用且参数不一致，未执行。"
+                    ).as_error(False)
             completed = operations.setdefault("completed_operations", {})
             if mutating and signature in completed:
                 operations["reused_operations"] = (
@@ -396,10 +454,12 @@ class ToolExecutor:
             try:
                 return await asyncio.wait_for(call, timeout)
             except asyncio.TimeoutError:
-                metadata = getattr(executable, "metadata", None) or {}
                 return ToolResult(
                     output=f"工具执行超时（{timeout} 秒），执行结果未确认。"
-                ).as_error(metadata.get("read_only") is True, uncertain=mutating)
+                ).as_error(
+                    metadata.get("read_only") is True,
+                    uncertain=mutating and not http_get,
+                )
 
         async with self._tool_stream_scope(
             event_bus, tool_name, arguments, safe_context, validated.call.id
@@ -429,8 +489,11 @@ class ToolExecutor:
                     ).as_error(False, uncertain=started and mutating)
             if mutating and result.uncertain:
                 operations.setdefault("uncertain_tools", set()).add(identity)
+                result.add_notice("外部操作结果未确认，本轮不要重发。")
             elif mutating and started and not result.is_error:
                 operations.setdefault("completed_operations", {})[signature] = result
+            if result.reused:
+                result.add_notice("已复用本轮先前的结果，未再次执行。")
             box["result"] = result
 
         return validated.call, box["result"]
@@ -455,11 +518,15 @@ class ToolExecutor:
                 结果，出错的调用对应异常对象；遇到中止或取消后不再执行后续调用
         """
         size = len(validated_calls)
-        control = context.run.reply_control if context else None
+        control = (
+            context.run.reply_control
+            if context and not context.run.parent_run_id
+            else None
+        )
         terminal = [
             i
             for i, call in enumerate(validated_calls)
-            if control and not context.run.parent_run_id and control.terminal(call)
+            if control and control.terminal(call)
         ]
         if len(terminal) > 1:
             for i in terminal:

@@ -14,8 +14,9 @@ from zhenxun.services.update.update_service import (
     _branch_commit,
     _latest_release,
     _repo_text,
+    bot_dependency_digest,
 )
-from zhenxun.utils._restart_utils import request_dependency_restart
+from zhenxun.utils._restart_utils import request_dependency_restart, request_restart
 from zhenxun.utils.http_utils import AsyncHttpx
 from zhenxun.utils.manager.zhenxun_repo_manager import (
     ZhenxunRepoConfig,
@@ -234,6 +235,8 @@ class UpdateManager:
             f"当前版本：{cur_version}\n正在核对更新源并准备更新...",
             user_id,
         )
+        root = ZhenxunRepoConfig.ZHENXUN_BOT_VERSION_FILE.parent
+        dependencies = await asyncio.to_thread(bot_dependency_digest, root)
         needs_restart = True
         if zip:
             new_version = await ZhenxunRepoManager.zhenxun_zip_update(version_type)
@@ -297,10 +300,15 @@ class UpdateManager:
                 )
         if not needs_restart:
             return result_message + resource_warning
-        _, dependency_message = await request_dependency_restart(
-            "auto_update", {Path("pyproject.toml"), Path("uv.lock")}
-        )
-        return f"{result_message}\n{dependency_message}{resource_warning}"
+        if dependencies is not None and dependencies == await asyncio.to_thread(
+            bot_dependency_digest, root
+        ):
+            _, message = await request_restart("auto_update")
+        else:
+            _, message = await request_dependency_restart(
+                "auto_update", {Path("pyproject.toml"), Path("uv.lock")}
+            )
+        return f"{result_message}\n{message}{resource_warning}"
 
     @classmethod
     def __get_version(cls) -> str:

@@ -61,9 +61,8 @@ class StuckDetectionCapability(AbstractCapability):
             ).as_error(False)
         result = await handler(arguments)
         if count >= 3 and isinstance(result, ToolResult):
-            result.output = (
-                f"{result.output}\n[提醒] 相同调用已重复 {count} 次，"
-                "请停止重复并总结现有结果。"
+            result.add_notice(
+                f"[提醒] 相同调用已重复 {count} 次，" "请停止重复并总结现有结果。"
             )
         return result
 
@@ -160,7 +159,7 @@ class ToolRetryAndReflectionCapability(AbstractCapability):
         context.run.tool_retries[tool_name] = failures
         if not result.is_retryable or failures > context.run.tool_max_retries:
             disabled.add(tool_name)
-            result.output = f"{result.output}（本轮不再重试该工具，请继续回复。）"
+            result.add_notice("该工具本轮停用，本轮不再重试。请如实说明未完成的部分。")
             result.is_retryable = False
         return result
 

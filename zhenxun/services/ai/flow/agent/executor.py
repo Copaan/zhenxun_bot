@@ -28,6 +28,7 @@ from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.run.models import AgentRunResult
 from zhenxun.services.ai.run.session import session_manager
 from zhenxun.services.ai.tools.engine.executor import ToolExecutor
+from zhenxun.services.ai.tools.engine.registry import ToolCollection
 from zhenxun.services.ai.tools.models import ToolResult
 from zhenxun.services.ai.utils.logger import log_agent as logger
 from zhenxun.utils.pydantic_compat import model_construct, model_copy
@@ -73,15 +74,14 @@ class AgentExecutor:
                 and resources.config.enable_fallback_summary
             ):
                 return await self._fallback(state, resources)
+            summary = remaining == 1 and bool(run.budget.get("reserve_summary"))
+            self._refresh_tools(state, resources.run_context, summary=summary)
             self._build_request(state, resources)
             state.current_response = await self._invoke_and_record(
                 state,
                 resources,
                 state.current_request_messages,
-                list(state.tools)
-                if state.tools
-                and not (remaining == 1 and run.budget.get("reserve_summary"))
-                else None,
+                list(state.tools) if state.tools and not summary else None,
             )
             if await self._collect_tool_calls(state, resources):
                 session_id = resources.run_context.session_id or "default_session"
@@ -102,6 +102,42 @@ class AgentExecutor:
             cycle = 0 if state.should_reset_cycle else cycle + 1
             state.should_reset_cycle = False
         return await self._fallback(state, resources)
+
+    @staticmethod
+    def _refresh_tools(
+        state: AgentState, context: RunContext, *, summary: bool
+    ) -> None:
+        """只收窄本轮工具和说明，不重新检索资料或扩大授权。"""
+        if not state.tools:
+            return
+        disabled = context.state.get("_disabled_tools", ())
+        uncertain = context.run.operations.get("uncertain_tools", ())
+        keep = [
+            tool
+            for tool in state.tools
+            if tool.name not in disabled
+            and tool.identity not in uncertain
+            and not ToolExecutor.confirmation_blocked(context, tool)
+        ]
+        if len(keep) == len(state.tools) and not summary:
+            return
+        state.tools = ToolCollection(keep)
+        bound = {tool.identity: tool for tool in keep}
+        context.run.bound_tools = bound
+        context.run.available_tools = frozenset(bound)
+        available = {tool.name for tool in keep}
+        context.state["_available_tool_names"] = available
+        names = frozenset() if summary else frozenset(available)
+        if state._instruction_builders:
+            prompts = [p for build in state._instruction_builders for p in build(names)]
+            state.static_system_prompt = list(
+                dict.fromkeys([*state._base_prompts, *prompts])
+            )
+        removed = {
+            text for key, text in state._tool_reminders.items() if key not in bound
+        }
+        if removed:
+            state.reminders = [text for text in state.reminders if text not in removed]
 
     @staticmethod
     def _finish(state: AgentState, resources: AgentRunResources, output: Any) -> None:
@@ -329,6 +365,7 @@ class AgentExecutor:
         ]
         if count(fitted) > limit:
             pruner = ToolPrunerReducer(keep_recent_turns=2, trigger_tokens=0)
+            old = [msg for i, msg in enumerate(old) if i not in omitted]
             current, _, _ = await pruner.reduce(
                 current, count(fitted), model, count([*head, *old])
             )
@@ -497,7 +534,7 @@ class AgentExecutor:
             event_bus=run_context.run.event_bus,
             parallel=resources.config.enable_parallel_calls,
         )
-        max_chars = get_llm_config().agent_settings.tool_output_max_chars
+        max_chars = run_context.tool_output_limit
         for call, res_or_exc in zip(state.current_tool_calls, results):
             tool_res = None if isinstance(res_or_exc, BaseException) else res_or_exc[1]
             msg, usage = ToolExecutor.assemble_tool_message(
@@ -528,6 +565,7 @@ class AgentExecutor:
                 f"超过最大工具调用循环次数 ({max_cycles})。",
             )
         logger.warning(f"达到最大循环次数 ({max_cycles})，触发兜底总结机制。")
+        self._refresh_tools(state, run_context, summary=True)
         hint = LLMMessage.user(
             "[收尾提示] 工具步骤已用完。请根据已有信息回答，"
             "如实说明未完成的部分，不再调用工具。"

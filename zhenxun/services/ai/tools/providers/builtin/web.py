@@ -42,6 +42,14 @@ _FETCH_GUIDANCE = "对方给出网页链接并询问内容时，优先读取链�
 _NO_FETCH_GUIDANCE = "当前仅能查看搜索摘要，无法直接抓取完整网页正文。"
 
 
+def _web_instructions(names: frozenset[str]) -> list[str]:
+    """按实际可用的搜索与网页正文工具生成说明。"""
+    fetch = names & {"web_fetch", "url_context"}
+    if names & {"web_search", "google_search"}:
+        return [_WEB_GUIDANCE + (_FETCH_GUIDANCE if fetch else _NO_FETCH_GUIDANCE)]
+    return ["## 网页阅读\n" + _FETCH_GUIDANCE] if fetch else []
+
+
 def _search_service(
     vendor: str | None = None,
 ) -> tuple[str, list[str], str | None] | None:
@@ -262,7 +270,10 @@ async def fetch_web(url: str) -> str:
 class WebSearchToolkit(BaseToolkit):
     """联网搜索工具箱：通过 AI.web_search 配置的搜索服务搜索网页、读取网页正文"""
 
-    default_instructions = _WEB_GUIDANCE + _FETCH_GUIDANCE
+    async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
+        payload = await super().resolve(context)
+        payload.instruction_builders.append(_web_instructions)
+        return payload
 
     @tool(name="web_search", rules=ToolOptions(metadata={"read_only": True}))
     async def web_search(self, context: RunContext, query: str) -> ToolResult:
@@ -273,7 +284,10 @@ class WebSearchToolkit(BaseToolkit):
             query: 搜索关键词，写具体名称加要查的内容；外文作品可用原文。
         """
         if hint := context.state.pop(SEARCH_HINT, None):
-            await context.run.emit(UserCustomEvent(display=hint))
+            if notify := getattr(context.run.reply_control, "search_hint", None):
+                await notify(context, hint)
+            elif not context.run.parent_run_id:
+                await context.run.emit(UserCustomEvent(display=hint))
         try:
             output = wrap_untrusted(await search_web(query), "search_results")
             return ToolResult(output=output)
@@ -316,7 +330,7 @@ def web_tools(model: str | None = None) -> list[Any]:
     if mode == "off":
         return []
     if mode == "api":
-        return [WebSearchToolkit()]
+        return [WebSearchToolkit()] if _search_service() is not None else []
     try:
         routes = resolve_routes(model)
         support = [
@@ -326,8 +340,10 @@ def web_tools(model: str | None = None) -> list[Any]:
         ]
     except LLMException:
         routes, support = [], []
+    if mode == "native" and not any(support):
+        return []
     if mode == "native" or (support and all(support)):
-        tools = [Native.web_search()]
+        tools: list[Any] = [Native.web_search()]
         if routes and all(
             (detect_preset(r.base_url) == "deepseek" or r.protocol == "gemini")
             and native_tool_allowed(r, "url_context")
@@ -392,11 +408,5 @@ class WebTools:
             tools = web_tools(model or self.model)
         payload = await resolve_tools(tools, context)
         if tools and not isinstance(tools[0], WebSearchToolkit):
-            required = frozenset(t.name for t in tools)
-            hint = _WEB_GUIDANCE + (
-                _FETCH_GUIDANCE if len(tools) > 1 else _NO_FETCH_GUIDANCE
-            )
-            payload.instruction_builders.append(
-                lambda names: [hint] if required <= names else []
-            )
+            payload.instruction_builders.append(_web_instructions)
         return payload

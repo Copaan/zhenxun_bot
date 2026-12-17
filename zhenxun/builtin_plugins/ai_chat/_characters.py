@@ -17,6 +17,7 @@ import httpx
 from PIL import Image
 
 from zhenxun.configs.config import Config
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -27,7 +28,7 @@ from zhenxun.utils.http_utils import get_async_client
 
 from ._char_local import TAGGERS, Candidate, LocalModels, normalize
 from ._data_source import MODULE
-from ._tools import fetch_image, locate_images, pick_images
+from ._tools import MAX_IMAGES, fetch_image, locate_images, pick_images
 
 TIERS = ("off", "cloud", "lite", "full")
 """识别档位"""
@@ -371,6 +372,8 @@ class CharacterRecognizer:
         返回:
             str: 说明文字
         """
+        if not recognition.ran:
+            return "角色识别暂时不可用。"
         if not recognition.candidates:
             return "未识别出明确的角色。"
         items = []
@@ -381,8 +384,8 @@ class CharacterRecognizer:
             work = f"作品 {c.work}；" if c.work and c.work not in c.key else ""
             items.append(f"{c.key}（{work}{basis}）")
         return (
-            "角色识别候选（自动识别，可能有误，与画面明显不符时以画面为准；"
-            "需要角色资料时可用 character_info 查询）：" + "；".join(items)
+            "角色识别候选（自动识别，可能有误，与画面明显不符时以画面为准）："
+            + "；".join(items)
         )
 
     @classmethod
@@ -416,7 +419,8 @@ class CharacterRecognizer:
                 ):
                     continue
                 r = await client.get(f"/v0/characters/{item['id']}/subjects")
-                subjects = r.json() if r.status_code == 200 else []
+                r.raise_for_status()
+                subjects = r.json()
                 works = [s.get("name_cn") or s.get("name") or "" for s in subjects]
                 names = [
                     n for s in subjects for n in (s.get("name"), s.get("name_cn")) if n
@@ -486,25 +490,41 @@ def _large(data: bytes) -> bool:
 class CharacterToolkit(BaseToolkit):
     """AI 聊天的角色识别与资料工具，开启角色识别时提供"""
 
-    default_instructions = (
-        "## 角色识别\n"
-        "对方询问图片中的动漫/游戏角色是谁时，用 `recognize_character` 识别"
-        "并按把握程度说明；需要核对二次元角色资料时可用 `character_info`"
-        "（Bangumi），未收录时可配合联网搜索。"
-    )
+    @staticmethod
+    def _instructions(names: frozenset[str]) -> list[str]:
+        """提示本轮可用的角色识别与资料查询方式。"""
+        lines = []
+        if "recognize_character" in names:
+            lines.append(
+                "询问图中动漫或游戏角色时用 recognize_character，按把握程度说明。"
+            )
+        if "character_info" in names:
+            lines.append("核对角色资料用 character_info（Bangumi）。")
+            if names & {"web_search", "google_search"}:
+                lines.append("未找到时可配合联网搜索。")
+        return ["## 角色识别\n" + "".join(lines)] if lines else []
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
         if tier() == "off":
             return ResolvedToolPayload()
-        return await super().resolve(context)
+        payload = await super().resolve(context)
+        if context and (
+            not context.get_bot()
+            or (not context.get_event() and not context.get_group_id())
+        ):
+            payload.tools = [
+                t for t in payload.tools if t.name != "recognize_character"
+            ]
+        payload.instruction_builders.append(self._instructions)
+        return payload
 
     @tool(
         name="recognize_character",
         description=(
             "识别图片里的动漫 / 游戏角色。只在需要知道图中是谁时调用，"
             "message_id 为空时取当前消息（或它引用的消息）里的图片；"
-            "indexes 是要识别第几张图片（从 1 开始），为空时识别全部，"
-            "多张图片一次调用即可。结果是候选列表，可能有误。"
+            f"indexes 从 1 开始，单次最多 {MAX_IMAGES} 张，默认取前 {MAX_IMAGES} 张，"
+            "其余按原编号分批选择。结果是候选列表，可能有误。"
         ),
     )
     async def recognize_character(
@@ -513,7 +533,7 @@ class CharacterToolkit(BaseToolkit):
         message_id: str = "",
         indexes: list[int] | None = None,
     ) -> ToolResult:
-        located = await locate_images(context, message_id.strip().lstrip("#"))
+        located = await locate_images(context, message_id.strip())
         if isinstance(located, str):
             return ToolResult(output=located).as_error()
         picked = pick_images(located[0], indexes)
@@ -530,6 +550,11 @@ class CharacterToolkit(BaseToolkit):
             f"第 {index} 张：{text}" if len(picked) > 1 else text
             for (index, _), (text, _) in zip(picked, results)
         ]
+        if not indexes and len(located[0]) > MAX_IMAGES:
+            lines.append(
+                f"共 {len(located[0])} 张，本次只处理前 {MAX_IMAGES} 张，"
+                f"其余请用 indexes 从 {MAX_IMAGES + 1} 到 {len(located[0])} 分批选择。"
+            )
         result = ToolResult(output="\n".join(lines))
         return result if any(ok for _, ok in results) else result.as_error(False)
 
@@ -552,9 +577,10 @@ class CharacterToolkit(BaseToolkit):
         if not _large(raw):
             return "图片太小，无法识别。", False
         result = await CharacterRecognizer.recognize(raw)
-        if not result.ran:
-            return "角色识别暂时不可用。", False
-        return CharacterRecognizer.note(result), True
+        note = CharacterRecognizer.note(result)
+        return (
+            wrap_untrusted(note, "characters") if result.candidates else note
+        ), result.ran
 
     @tool(
         name="character_info",
@@ -569,10 +595,15 @@ class CharacterToolkit(BaseToolkit):
         try:
             text = await CharacterRecognizer.character_info(name, work)
         except Exception as e:
-            logger.warning(f"Bangumi 查询失败: {e}", "AI角色识别")
-            return ToolResult(output=f"Bangumi 查询失败：{e}")
+            logger.warning(f"Bangumi 查询失败: {type(e).__name__}", "AI角色识别")
+            return ToolResult(output="Bangumi 查询失败，暂时无法核对资料。").as_error()
         if not text:
-            return ToolResult(
-                output="Bangumi 未收录该角色，可改用联网搜索查询，查不到再如实说明。"
+            available = set(context.state.get("_available_tool_names", ())).difference(
+                context.state.get("_disabled_tools", ())
             )
-        return ToolResult(output=text)
+            online = available & {"web_search", "google_search"} or (
+                context.run.operations.get("dsh", {}).get("search_source") == "native"
+            )
+            hint = "可改用联网搜索核对。" if online else "请如实说明未查到。"
+            return ToolResult(output="Bangumi 未找到匹配资料。" + hint)
+        return ToolResult(output=wrap_untrusted(text, "bangumi"))

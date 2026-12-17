@@ -1,10 +1,13 @@
-from zhenxun.services.ai.core.exceptions import AbortException, ToolFatalError
+from zhenxun.services.ai.core.exceptions import ToolFatalError
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.run.hitl import HITLController
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
-from zhenxun.services.ai.tools.models import ResolvedToolPayload, ToolResult
-from zhenxun.services.ai.utils.logger import log_tool as logger
+from zhenxun.services.ai.tools.models import (
+    ResolvedToolPayload,
+    ToolOptions,
+    ToolResult,
+)
 
 
 class HITLToolkit(BaseToolkit):
@@ -29,6 +32,7 @@ class HITLToolkit(BaseToolkit):
 
     @tool(
         name="ask_user_for_help",
+        rules=ToolOptions(metadata={"replay": "call"}),
         description="向当前对话的用户提一个问题并等待回答，用于补全关键信息或确认操作意图。",
     )
     async def ask_user_for_help(
@@ -36,18 +40,26 @@ class HITLToolkit(BaseToolkit):
         question: str,
         context: RunContext,
     ) -> ToolResult:
+        answered = False
         try:
             user_reply = await HITLController(context).ask_text(
                 f"🤖 [AI 提问]\n{question}\n\n(请在 60 秒内回复，或回复'取消')",
                 timeout=60.0,
             )
-        except ToolFatalError:
+            if not user_reply.strip():
+                raise ToolFatalError("未收到有效回答。")
+            answered = True
+        except ToolFatalError as error:
             return ToolResult(
-                output="用户未在规定时间内回复 (超时未响应)，"
-                "你必须尝试自行解决或中止任务。",
-            ).as_error()
-        except AbortException as e:
-            raise e
+                output=f"{error.message} 未获得有效确认，"
+                "停止相关操作，不要代替用户决定。",
+            ).as_error(False)
+        except Exception:
+            return ToolResult(
+                output="提问或接收回答失败，未获得有效确认，停止相关操作。"
+            ).as_error(False, uncertain=True)
+        finally:
+            if not answered:
+                context.run.operations["confirmation_failed"] = True
 
-        logger.info(f"收到用户求助回复: {user_reply}")
         return ToolResult(output=f"用户提供的回复是: {user_reply}")

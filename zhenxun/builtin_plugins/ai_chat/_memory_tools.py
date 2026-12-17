@@ -3,6 +3,7 @@
 import re
 
 from zhenxun.models.ai_memory import AIMemory
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -51,7 +52,7 @@ class MemoryToolkit(BaseToolkit):
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
         mode = memory_mode()
         scope = context_scope(context)
-        if mode == "off" or scope is None:
+        if context is None or mode == "off" or scope is None:
             return ResolvedToolPayload()
         payload = await super().resolve(context)
         if scope[0] and not await can_forget(context):
@@ -93,19 +94,27 @@ class MemoryToolkit(BaseToolkit):
                     context.state.setdefault("_recalled_memories", []).extend(
                         m.id for m, _ in hits
                     )
-                    payload.reminders.append(INJECT_HEADER + format_memories(hits))
+                    payload.reminders.append(
+                        INJECT_HEADER
+                        + wrap_untrusted(format_memories(hits), "memories")
+                    )
         scene = "群" if scope[0] else "用户"
         payload.instruction_builders.append(
-            lambda names: self._instructions(names, scene)
+            lambda names: self._instructions(names, scene, mode == "inject")
         )
         return payload
 
     @staticmethod
-    def _instructions(names: frozenset[str], scene: str) -> list[str]:
+    def _instructions(names: frozenset[str], scene: str, auto: bool) -> list[str]:
         """只说明本轮实际提供的记忆操作。"""
         lines = []
         if "recall_memory" in names:
-            lines.append(RECALL_PROMPT)
+            lines.append(
+                "优先参考本轮附带的长期记忆；缺少相关资料时再用 recall_memory，"
+                "不要重复查询或编造。"
+                if auto
+                else RECALL_PROMPT
+            )
         if "memorize" in names:
             lines.append("明确要求记住或有长期价值的信息，可以用 `memorize` 记录。")
         if "forget" in names:
@@ -133,12 +142,13 @@ class MemoryToolkit(BaseToolkit):
         context.state.setdefault("_recalled_memories", []).extend(m.id for m, _ in hits)
         if not hits:
             return ToolResult(output="没有相关的记忆。")
-        return ToolResult(output=format_memories(hits))
+        return ToolResult(output=wrap_untrusted(format_memories(hits), "memories"))
 
     @tool(
         name="memorize",
         description=(
-            "记录一条长期记忆。content 用第一人称写清人物（名字加用户ID）与具体日期，"
+            "记录一条长期记忆。content 最多 500 字，"
+            "用第一人称写清人物（名字加用户ID）与具体日期，"
             "importance 为 0~1 的重要度。"
         ),
     )
@@ -155,6 +165,10 @@ class MemoryToolkit(BaseToolkit):
         content = content.strip()
         if not content:
             return ToolResult(output="记忆内容不能为空。").as_error()
+        if len(content) > 500:
+            return ToolResult(
+                output="记忆内容最多 500 字，请压缩或拆分后再记录。"
+            ).as_error()
         from zhenxun.services.platform_identity import scoped_user_id
 
         from ._agent import source_policy
@@ -170,7 +184,7 @@ class MemoryToolkit(BaseToolkit):
         )
         memory, created = await Memory.add(
             scope,
-            content[:500],
+            content,
             importance=importance,
             source="tool",
             author_id=author,
@@ -181,9 +195,14 @@ class MemoryToolkit(BaseToolkit):
             return ToolResult(
                 output=f"已有完全相同的记忆 #{memory.id}，未覆盖其他内容。"
             )
-        related = await Memory.recall(scope, content[:500], top_k=3, reinforce=False)
-        older = [f"#{m.id}：{m.content[:120]}" for m, _ in related if m.id != memory.id]
-        detail = "相关旧记忆仍保留：" + "；".join(older) if older else ""
+        related = await Memory.recall(scope, content, top_k=3, reinforce=False)
+        older = [(m, score) for m, score in related if m.id != memory.id]
+        detail = ""
+        if older:
+            summary = format_memories(older)
+            if context.call.current_tool:
+                summary = wrap_untrusted(summary, "memories")
+            detail = "相关旧记忆仍保留：" + summary
         return ToolResult(output=f"已记下 #{memory.id}。{detail}")
 
     @tool(

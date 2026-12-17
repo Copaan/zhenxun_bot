@@ -516,14 +516,22 @@ class Agent:
                 tools.append(tool)
         context.run.available_tools = frozenset(tool.identity for tool in tools)
         context.run.bound_tools = {tool.identity: tool for tool in tools}
+        context.state["_available_tool_names"] = {tool.name for tool in tools}
         if context.prepare_chat_reminders and not defer_tool_reminders:
             for identity, build_reminder in payload.tool_reminders.items():
-                if identity in context.run.bound_tools and (
-                    reminder := await build_reminder()
-                ):
+                if identity not in context.run.bound_tools:
+                    continue
+                reminder = await build_reminder()
+                if callable(reminder):
+                    reminder = reminder(None)
+                if reminder:
                     payload.reminders.append(reminder)
-        context.state["_available_tool_names"] = {tool.name for tool in tools}
+                    payload.rendered_reminders[identity] = reminder
         names = frozenset(tool.name for tool in tools)
+        if payload.injected_prompts:
+            fixed = payload.injected_prompts
+            payload.instruction_builders.insert(0, lambda _: fixed)
+            payload.injected_prompts = []
         for build in payload.instruction_builders:
             payload.injected_prompts.extend(build(names))
         payload.injection_sources.append(
@@ -555,9 +563,9 @@ class Agent:
         """
         static, reminders = await self._build_prompts(context, resources.capability)
         tools, payload = await self.resolve_run_tools(context, resources.capability)
-        static.extend(payload.injected_prompts)
+        base_prompts = static
         reminders.extend(payload.reminders)
-        static = list(dict.fromkeys(static))
+        static = list(dict.fromkeys([*base_prompts, *payload.injected_prompts]))
         reminders = list(
             dict.fromkeys(text for text in reminders if text not in static)
         )
@@ -586,6 +594,9 @@ class Agent:
         state = AgentState(
             static_system_prompt=static, reminders=reminders, tools=tools
         )
+        state._base_prompts = base_prompts
+        state._instruction_builders = payload.instruction_builders
+        state._tool_reminders = payload.rendered_reminders
         memory = resources.memory_context
         messages = (
             await memory.read(

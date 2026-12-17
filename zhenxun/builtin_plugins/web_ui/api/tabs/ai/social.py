@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from datetime import timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -121,6 +122,67 @@ async def list_stickers(
             "blocked": await AIStickerBlock.all().count(),
             "limit": int(Config.get_config(MODULE, "STICKER_LIMIT") or 0),
             "analyzing": Stickers.analyze_status(),
+        }
+    )
+
+
+@router.get(
+    "/chat/stickers/usage", dependencies=[authentication()], response_model=Result
+)
+async def sticker_usage() -> Result:
+    """按 Bot 当日的群聊运行统计选图和平台回执，不推算缺少表情明细的旧记录。"""
+    from tortoise.timezone import localtime
+
+    from zhenxun.models.ai_agent_run import AIAgentRun
+    from zhenxun.utils.time_utils import TimeUtils
+
+    start = TimeUtils.get_day_start()
+    query = AIAgentRun.filter(
+        created_at__gte=localtime(start),
+        created_at__lt=localtime(start + timedelta(days=1)),
+        source__in=["qq", "interject"],
+        group_id__not_isnull=True,
+    ).exclude(group_id="")
+    runs = candidates = replies = selected = sent = images = 0
+    cursor = 0
+    while True:
+        rows = (
+            await query.filter(id__gt=cursor)
+            .order_by("id")
+            .limit(200)
+            .values("id", "details")
+        )
+        for row in rows:
+            details = row["details"]
+            delivery = details.get("delivery") if isinstance(details, dict) else None
+            if not isinstance(delivery, dict) or not isinstance(
+                info := delivery.get("stickers"), dict
+            ):
+                continue
+            receipts = [
+                item
+                for item in delivery.get("receipts") or []
+                if isinstance(item, dict) and item.get("accepted") is True
+            ]
+            count = sum(bool(item.get("sticker_id")) for item in receipts)
+            runs += 1
+            candidates += bool(info.get("candidates"))
+            replies += bool(receipts and delivery.get("effective_reply"))
+            selected += bool(count or info.get("issues"))
+            sent += bool(count)
+            images += count
+        if len(rows) < 200:
+            break
+        cursor = rows[-1]["id"]
+    return Result.ok(
+        {
+            "date": start.date().isoformat(),
+            "runs": runs,
+            "candidate_rounds": candidates,
+            "reply_rounds": replies,
+            "selected_rounds": selected,
+            "sent_rounds": sent,
+            "images": images,
         }
     )
 

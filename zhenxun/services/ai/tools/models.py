@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from zhenxun.services.ai.core.messages import ToolCallPart, UsageInfo
+from zhenxun.services.ai.core.messages import TextPart, ToolCallPart, UsageInfo
 
 
 class ToolResult(BaseModel):
@@ -28,6 +28,19 @@ class ToolResult(BaseModel):
     """外部操作可能已经执行，不能按普通失败重放。"""
     reused: bool = False
     """返回本轮已经完成的操作结果，没有再次执行。"""
+
+    def add_notice(self, notice: str) -> None:
+        """附加工具状态提示，保留图文片段和结构化字段。"""
+        if isinstance(self.output, list):
+            self.output = [*self.output, TextPart(text=notice)]
+        elif isinstance(self.output, dict):
+            previous = self.output.get("_tool_notice", "")
+            self.output = {
+                **self.output,
+                "_tool_notice": f"{previous} {notice}".strip(),
+            }
+        else:
+            self.output = f"{self.output}\n{notice}"
 
     def as_error(
         self, is_retryable: bool = True, *, uncertain: bool = False
@@ -94,6 +107,10 @@ class ValidatedToolCall(BaseModel):
     """验证失败时的异常信息"""
 
 
+ToolReminder = str | Callable[[int | None], str | None]
+"""已准备好的工具数据，或按执行端剩余字节数生成完整数据的函数。"""
+
+
 @dataclass
 class ResolvedToolPayload:
     """解析后的工具上下文包"""
@@ -109,9 +126,11 @@ class ResolvedToolPayload:
     """根据最终可用工具生成操作说明，不持久化回调。"""
     injection_sources: list[dict[str, Any]] = field(default_factory=list)
     """来源、长度与生命周期摘要，不包含注入正文。"""
-    tool_reminders: dict[str, Callable[[], Awaitable[str | None]]] = field(
+    tool_reminders: dict[str, Callable[[], Awaitable[ToolReminder | None]]] = field(
         default_factory=dict
     )
+    rendered_reminders: dict[str, str] = field(default_factory=dict)
+    """本地运行已放入请求的工具资料，以工具身份为键。"""
 
     def merge(self, other: "ResolvedToolPayload") -> "ResolvedToolPayload":
         """将另一个解析载荷合并到当前载荷中"""

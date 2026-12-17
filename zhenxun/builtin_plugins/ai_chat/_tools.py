@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import binascii
+import re
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -81,6 +82,16 @@ def _v11(bot: Bot | None) -> Any:
     return bot if isinstance(bot, V11Bot) else None
 
 
+def _message_id(bot: Bot, value: str) -> str | None:
+    """解析聊天记录里的消息编号，保留官方适配器的非数字标识。"""
+    value = value.strip().removeprefix("#").strip()
+    if not value or value.startswith("#") or any(c.isspace() for c in value):
+        return None
+    if _v11(bot):
+        return str(int(value)) if re.fullmatch(r"-?[0-9]{1,20}", value) else None
+    return value
+
+
 def format_lines(lines: list[ChatLine]) -> str:
     """把聊天记录格式化为带消息 id 的文本
 
@@ -159,7 +170,9 @@ class GroupHistory:
         if not _v11(bot) or not group_id.isdigit():
             return None
         params: dict[str, Any] = {"group_id": int(group_id), "count": count}
-        if before and before.lstrip("-").isdigit():
+        if before:
+            if not (before := _message_id(bot, before)):
+                return None
             params["message_seq"] = int(before)
             params["message_id"] = int(before)
         try:
@@ -257,6 +270,8 @@ class GroupHistory:
             list[ChatLine]: 按时间正序的聊天记录
         """
         count = max(1, min(count, HISTORY_MAX))
+        if before and not (before := _message_id(bot, before)):
+            return []
         lines = await cls.from_protocol(bot, group_id, count, before)
         if lines:
             return lines
@@ -310,8 +325,11 @@ class GroupHistory:
         返回:
             tuple | None: 发送者名字, 发送者 id, 时间, 消息
         """
+        message_id = _message_id(bot, message_id) or ""
+        if not message_id:
+            return None
         local = await cls.find(bot, group_id, message_id)
-        if _v11(bot) and message_id.lstrip("-").isdigit():
+        if _v11(bot):
             try:
                 data = await bot.call_api("get_msg", message_id=int(message_id))
             except Exception as e:
@@ -537,7 +555,7 @@ async def locate_images(
 def pick_images(
     segments: list[Segment], numbers: list[int] | None
 ) -> list[tuple[int, Segment]] | str:
-    """按编号选出图片，编号从 1 开始，为空时选全部
+    """按编号选出图片，编号从 1 开始，为空时取前 MAX_IMAGES 张
 
     参数:
         segments: 消息中的图片
@@ -546,30 +564,57 @@ def pick_images(
     返回:
         list[tuple[int, Segment]] | str: 编号与图片，编号超出范围时为原因
     """
-    numbers = list(dict.fromkeys(numbers or range(1, len(segments) + 1)))
+    numbers = list(
+        dict.fromkeys(numbers or range(1, min(MAX_IMAGES, len(segments)) + 1))
+    )
     if bad := [n for n in numbers if not 1 <= n <= len(segments)]:
         return (
             f"这条消息里只有 {len(segments)} 张图片，没有第 "
             f"{'、'.join(map(str, bad))} 张。"
         )
-    return [(n, segments[n - 1]) for n in numbers[:MAX_IMAGES]]
+    if len(numbers) > MAX_IMAGES:
+        return f"每次最多处理 {MAX_IMAGES} 张图片，请按原编号分批选择；本次未处理。"
+    return [(n, segments[n - 1]) for n in numbers]
 
 
 class QQToolkit(BaseToolkit):
     """AI 聊天的 QQ 群工具：聊天记录、消息详情、活跃成员、成员资料、等待新消息"""
 
-    default_instructions = (
-        "## QQ 群工具\n"
-        "需要回溯前文且当前记录里没有时，用 `get_group_history` 往前翻；"
-        "需要查看 `[图片]`、`[合并转发]` 详情时用 `get_message_detail`；"
-        "按需用 `get_active_members`、`get_group_member_info` 查活跃度或成员资料，"
-        "对方话未说完可用 `wait_for_messages` 稍等。聊天记录中 # 后是消息 id。"
-    )
+    @staticmethod
+    def _instructions(names: frozenset[str]) -> list[str]:
+        """按本轮实际可用的群工具生成操作说明。"""
+        lines = []
+        if "get_group_history" in names:
+            lines.append(
+                "缺少前文时用 get_group_history 往前翻，before_id 可填 #消息编号。"
+            )
+        if "get_message_detail" in names:
+            lines.append(
+                "查看图片、合并转发等详情用 get_message_detail，# 后是消息编号。"
+            )
+        if "get_active_members" in names:
+            lines.append("用 get_active_members 查看近期发言抽样，不代表全群完整统计。")
+        if "get_group_member_info" in names:
+            lines.append("用 get_group_member_info 查可用的成员资料。")
+        if "wait_for_messages" in names:
+            lines.append("对方话未说完可用 wait_for_messages 稍等。")
+        return ["## QQ 群工具\n" + "".join(lines)] if lines else []
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
-        if context is None or not context.get_group_id():
+        if context is None or not context.get_group_id() or context.get_bot() is None:
             return ResolvedToolPayload()
-        return await super().resolve(context)
+        payload = await super().resolve(context)
+        payload.instruction_builders.append(self._instructions)
+        if not _v11(context.get_bot()):
+            member = next(
+                (t for t in payload.tools if t.name == "get_group_member_info"), None
+            )
+            if member:
+                definition = await member.get_definition(context)
+                definition.description = (
+                    "按当前群的成员标识查询已记录的成员资料，字段取决于平台。"
+                )
+        return payload
 
     @tool(
         name="get_group_history",
@@ -585,6 +630,10 @@ class QQToolkit(BaseToolkit):
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
+        if before_id and not _message_id(bot, before_id):
+            return ToolResult(
+                output="无效的消息编号，请填写群记录里的消息 id。"
+            ).as_error()
         lines = await GroupHistory.read(bot, group_id, count, before_id or None)
         if not lines:
             return ToolResult(
@@ -607,7 +656,10 @@ class QQToolkit(BaseToolkit):
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
-        found = await GroupHistory.message(bot, group_id, message_id.lstrip("#"))
+        message_id = _message_id(bot, message_id) or ""
+        if not message_id:
+            return ToolResult(output="无效的消息编号。").as_error()
+        found = await GroupHistory.message(bot, group_id, message_id)
         if found is None:
             return ToolResult(output="当前群里没有找到这条消息。").as_error()
         name, user_id, at, message = found
@@ -617,7 +669,7 @@ class QQToolkit(BaseToolkit):
         header = f"消息 #{message_id}，{name}({user_id}) 发于 {_format_time(at)}："
         return ToolResult(
             output=[
-                TextPart(text=f"{header}\n{wrap_untrusted(text, 'message')}"),
+                TextPart(text=wrap_untrusted(f"{header}\n{text}", "message")),
                 *media,
             ]
         )
@@ -625,7 +677,10 @@ class QQToolkit(BaseToolkit):
     @tool(
         name="get_active_members",
         rules=ToolOptions(metadata={"read_only": True}),
-        description="统计当前群最近 minutes 分钟（最多 1440）里发言的成员和次数。",
+        description=(
+            "从最近 500 条记录和缓冲中统计近 minutes 分钟（最多 1440）的发言，"
+            "最多列前 20 人。"
+        ),
     )
     async def get_active_members(
         self, context: RunContext, minutes: int = 60
@@ -633,7 +688,8 @@ class QQToolkit(BaseToolkit):
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
-        since = time.time() - max(1, min(minutes, 1440)) * 60
+        minutes = max(1, min(minutes, 1440))
+        since = time.time() - minutes * 60
         buffered = list(ChatBuffer._lines.get((bot.self_id, group_id), ()))
         records = await GroupHistory.from_records(bot, group_id, 500)
         stats: dict[str, list] = {}
@@ -642,14 +698,18 @@ class QQToolkit(BaseToolkit):
                 continue
             item = stats.setdefault(line.user_id, [line.name, 0, 0.0])
             item[0], item[1], item[2] = line.name, item[1] + 1, line.at
+        scope = (
+            f"近 {minutes} 分钟抽样：最近 500 条记录和当前缓冲，按消息编号去重，"
+            f"不含机器人；样本中有 {len(stats)} 人发言，最多列前 20 人。"
+        )
         if not stats:
-            return ToolResult(output="这段时间里没有人发言。")
+            return ToolResult(output=scope)
         ranked = sorted(stats.items(), key=lambda x: (-x[1][1], -x[1][2]))[:20]
         body = "\n".join(
             f"{name}({uid})：{count} 条，最后发言 {_format_time(at, '%H:%M')}"
             for uid, (name, count, at) in ranked
         )
-        return ToolResult(output=body)
+        return ToolResult(output=scope + "\n" + wrap_untrusted(body, "active_members"))
 
     @tool(
         name="get_group_member_info",

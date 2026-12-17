@@ -105,19 +105,18 @@ def bind_source(context: RunContext, source: str, *, management_check=None) -> N
 class ReplyCapability(AbstractCapability):
     """无特权来源只提供插话工具；模型输出写入历史前先清理并过滤"""
 
+    @staticmethod
+    def _allowed(context, name: str) -> bool:
+        if context.state.get("_sticker_only"):
+            return name in {"find_stickers", "send_sticker", "finish_reply"}
+        return source_policy(context)["privileged"] or name in INTERJECT_TOOLS
+
     async def prepare_tools(self, context, tool_defs):
-        if not source_policy(context)["privileged"]:
-            return [t for t in tool_defs if t.name in INTERJECT_TOOLS]
-        return tool_defs
+        return [t for t in tool_defs if self._allowed(context, t.name)]
 
     async def wrap_tool_execute(self, context, tool_name, arguments, handler):
-        if (
-            not source_policy(context)["privileged"]
-            and tool_name not in INTERJECT_TOOLS
-        ):
-            return ToolResult(output="自动插话不能执行管理或持久化修改。").as_error(
-                False
-            )
+        if not self._allowed(context, tool_name):
+            return ToolResult(output="本轮自动插话不能使用此工具。").as_error(False)
         return await handler(arguments)
 
     async def wrap_model_request(
@@ -271,8 +270,8 @@ async def record_run(
         logger.warning(f"保存 Agent 运行记录失败: {e}", MODULE)
 
 
-def _shorten(value: Any, limit: int) -> str:
-    """把参数或结果转为不超过 limit 字符的文本
+def _shorten(value: Any, limit: int = 2000) -> str:
+    """生成控制台和审计记录的文本预览，媒体仅保留类型
 
     参数:
         value: 参数或结果
@@ -281,12 +280,24 @@ def _shorten(value: Any, limit: int) -> str:
     返回:
         str: 文本
     """
+    from zhenxun.services.ai.core.messages import BaseContentPart, TextPart
+    from zhenxun.services.ai.tools.engine.executor import ToolExecutor
+
+    def preview(item: Any) -> str:
+        if isinstance(item, TextPart):
+            return item.text
+        if isinstance(item, BaseContentPart):
+            return f"[{getattr(item, 'type', 'attachment')}]"
+        if isinstance(item, bytes | bytearray):
+            return f"[二进制数据，{len(item)} 字节]"
+        return str(item)
+
     text = (
         value
         if isinstance(value, str)
-        else json.dumps(value, ensure_ascii=False, default=str)
+        else json.dumps(value, ensure_ascii=False, default=preview)
     )
-    return text if len(text) <= limit else f"{text[:limit]}…"
+    return ToolExecutor.limit_output(text, limit, strict=True)
 
 
 class _Resolved:
@@ -428,7 +439,9 @@ class SubagentToolkit(BaseToolkit):
 
         if not self.persona_ids or (context and context.state.get(SUBAGENT_DEPTH_KEY)):
             return ResolvedToolPayload()
-        personas = await AIPersona.filter(id__in=self.persona_ids).order_by("id")
+        personas = await AIPersona.filter(
+            id__in=self.persona_ids, enabled=True
+        ).order_by("id")
         tools = []
         for persona in personas:
             brief = " ".join(persona.prompt.split())[:120]

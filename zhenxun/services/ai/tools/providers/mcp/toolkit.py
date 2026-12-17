@@ -2,6 +2,7 @@ import asyncio
 import base64
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+import json
 import re
 from typing import Any, Literal
 
@@ -16,7 +17,6 @@ from mcp.types import PaginatedRequestParams
 from pydantic import ValidationError
 
 from zhenxun.services.ai.core.models import ToolDefinition
-from zhenxun.services.ai.core.stream_events import UserCustomEvent
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.tool import BaseTool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -204,15 +204,14 @@ class MCPRemoteTool(BaseTool):
                 output="MCP 操作结果未确认，未自动重试；请核查外部结果。"
             ).as_error(False, uncertain=True)
 
-        if _protocol_value(result, "is_error", "isError", False):
-            return ToolResult(output=str(result.content)).as_error(False)
-
         from zhenxun.services.ai.core.messages import ImagePart, TextPart
 
         output_content = []
         img_count = 0
+        failed = _protocol_value(result, "is_error", "isError", False)
+        structured = _protocol_value(result, "structured_content", "structuredContent")
 
-        for item in result.content:
+        for item in result.content or ():
             item_type = getattr(item, "type", "text")
 
             if item_type == "image":
@@ -233,6 +232,8 @@ class MCPRemoteTool(BaseTool):
 
             elif item_type == "text":
                 text = getattr(item, "text", str(item))
+                if not text.strip():
+                    continue
                 output_content.append(TextPart(text=text))
 
                 md_images = re.findall(r"!\[.*?\]\((https?://[^\)]+)\)", text)
@@ -243,15 +244,23 @@ class MCPRemoteTool(BaseTool):
                 dumped = model_dump(item) if hasattr(item, "model_dump") else str(item)
                 output_content.append(TextPart(text=str(dumped)))
 
-        tool_result = ToolResult(output=output_content)
+        if structured is not None:
+            data = json.dumps(structured, ensure_ascii=False, default=str)
+            if not any(
+                isinstance(p, TextPart) and p.text == data for p in output_content
+            ):
+                output_content.append(TextPart(text=data))
+        if not output_content:
+            summary = (
+                "MCP 工具执行失败。"
+                if failed
+                else "MCP 工具未返回内容，不能据此确认业务结果。"
+            )
+            output_content.append(TextPart(text=summary))
         logger.info(
             f"获取到 {len(output_content)} 条返回数据，提取了 {img_count} 张图片"
         )
-
-        if img_count > 0 and context and context.run.event_bus:
-            await context.run.event_bus.emit(UserCustomEvent(display=output_content))
-
-        return tool_result
+        return ToolResult(output=output_content, is_error=failed, is_retryable=False)
 
 
 class MCPToolkit(BaseToolkit):

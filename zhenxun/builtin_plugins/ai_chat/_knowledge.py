@@ -24,6 +24,7 @@ from zhenxun.models.ai_knowledge_source import (
     AIKnowledgeSource,
     AIKnowledgeUpload,
 )
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
@@ -935,19 +936,50 @@ class KnowledgeToolkit(BaseToolkit):
         return await session_bases(context.get_group_id() if context else None)
 
     @staticmethod
-    def format_hits(hits: list[Hit]) -> str:
-        """检索结果整理为提示词文本
+    def format_hits(
+        context: RunContext,
+        hits: list[Hit],
+        *,
+        budget: int | None = None,
+        limit: int = 6500,
+    ) -> str:
+        """优先保留完整片段，只授权展示过的图片编号及对应的文档与路径。"""
+        names = context.state.get("_available_tool_names", ())
+        send = (
+            "send_knowledge_image" in names
+            and "send_knowledge_image" not in context.state.get("_disabled_tools", ())
+        )
+        shown = context.state.setdefault("_knowledge_images", {})
 
-        参数:
-            hits: 检索结果
+        def omitted(count):
+            return f"（另有 {count} 条超出长度限制，已省略）" if count else ""
 
-        返回:
-            str: 编号的结果，图片标出可发送的编号
-        """
-        lines = []
+        lines: list[str] = []
         for i, hit in enumerate(hits, 1):
-            mark = f"（可用 send_knowledge_image 发送图片 #{hit.chunk_id}）"
-            lines.append(f"[{i}]{mark if hit.image_path else ''}\n{hit.content}")
+            image = bool(hit.image_path and send)
+            mark = f"（图片 #{hit.chunk_id}）" if image else ""
+            prefix = f"[{i}]{mark} 库 #{hit.kb_id} 文档 #{hit.doc_id}\n"
+            line = prefix + wrap_untrusted(hit.content, "knowledge")
+            note = omitted(len(hits) - i)
+            trial = "\n\n".join([*lines, line, note]).rstrip()
+            if len(trial) > limit or (
+                budget is not None and len(trial.encode()) > budget
+            ):
+                if not lines and budget is None:
+                    suffix = "…（本条已截断）"
+                    space = limit - len(trial) + len(hit.content) - len(suffix)
+                    if space > 0:
+                        part = wrap_untrusted(hit.content[:space] + suffix, "knowledge")
+                        lines.append(prefix + part)
+                break
+            lines.append(line)
+        for hit in hits[: len(lines)]:
+            if hit.image_path and send:
+                shown[hit.chunk_id] = (hit.kb_id, hit.doc_id, hit.image_path)
+        if not lines:
+            return ""
+        if len(lines) < len(hits):
+            lines.append(omitted(len(hits) - len(lines)))
         return "\n\n".join(lines)
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
@@ -957,9 +989,7 @@ class KnowledgeToolkit(BaseToolkit):
         except Exception as error:
             logger.warning(f"本轮知识库注入不可用: {type(error).__name__}", MODULE)
             payload = await super().resolve(context)
-            payload.tools = [
-                t for t in payload.tools if t.name != "read_knowledge_trends"
-            ]
+            payload.tools = [t for t in payload.tools if t.name == "search_knowledge"]
             return payload
 
     async def _resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
@@ -968,6 +998,14 @@ class KnowledgeToolkit(BaseToolkit):
         if not bases:
             return ResolvedToolPayload()
         payload = await super().resolve(context)
+        from ._send import Scene
+
+        if not Config.get_config(MODULE, "SEND_TOOLS", True) or (
+            context and not Scene.of(context)
+        ):
+            payload.tools = [
+                t for t in payload.tools if t.name != "send_knowledge_image"
+            ]
         sources = await AIKnowledgeSource.filter(kb_id__in=ids, enabled=True).values(
             "kind", "name"
         )
@@ -978,12 +1016,15 @@ class KnowledgeToolkit(BaseToolkit):
             ]
         else:
             payload.instruction_builders.append(
-                lambda names: ["可查的榜单/资讯源：" + "、".join(trends)]
+                lambda names: [
+                    "可查的榜单/资讯源：" + wrap_untrusted("、".join(trends), "sources")
+                ]
                 if "read_knowledge_trends" in names
                 else []
             )
-        catalog = "\n".join(
-            f"- {kb.name}：{kb.description or '无说明'}" for kb in bases
+        catalog = wrap_untrusted(
+            "\n".join(f"- {kb.name}：{kb.description or '无说明'}" for kb in bases),
+            "catalog",
         )
         text = context.state.get("_retrieval_query", "") if context else ""
         mode = Config.get_config(MODULE, "KNOWLEDGE_MODE", "inject")
@@ -993,25 +1034,50 @@ class KnowledgeToolkit(BaseToolkit):
             and context
             and context.prepare_chat_reminders
         )
-        if automatic:
-            hits = (
-                await KnowledgeManage.search(
-                    [kb.id for kb in bases], text, automatic=True
+        usage = "涉及其中资料时先用 search_knowledge 检索。"
+        if automatic and context:
+            hits, _ = await KnowledgeManage.search(
+                [kb.id for kb in bases], text, automatic=True
+            )
+            if not hits:
+                usage = "自动检索没有命中，需要时可换关键词用 search_knowledge 再查。"
+            else:
+                usage = (
+                    "优先参考本轮知识库资料；未附带或资料不足时，"
+                    "用 search_knowledge 检索。"
                 )
-            )[0]
-            if hits:
-                payload.reminders.append(
-                    "知识库参考资料（无关时忽略）：\n" + self.format_hits(hits)[:6500]
+
+                async def prepare():
+                    def render(budget):
+                        header = "知识库参考资料（无关时忽略）：\n"
+                        remaining = (
+                            budget - len(header.encode())
+                            if budget is not None
+                            else None
+                        )
+                        body = self.format_hits(context, hits, budget=remaining)
+                        return header + body if body else None
+
+                    return render
+
+                search = next(
+                    (t for t in payload.tools if t.name == "search_knowledge"), None
                 )
-        usage = (
-            "已自动附带相关检索结果，不够时可换关键词用 `search_knowledge` 再查"
-            if automatic
-            else "涉及其中资料时先用 `search_knowledge` 检索"
-        )
-        instructions = f"## 知识库\n可用知识库：\n{catalog}\n{usage}。"
-        payload.instruction_builders.append(
-            lambda names: [instructions] if "search_knowledge" in names else []
-        )
+                if search:
+                    payload.tool_reminders[search.identity] = prepare
+
+        def instructions(names):
+            if "search_knowledge" not in names:
+                return []
+            image = (
+                "需要发图时用 send_knowledge_image(chunk_id=图片编号)，"
+                "只选本轮结果中标出的图片。"
+                if "send_knowledge_image" in names
+                else ""
+            )
+            return [f"## 知识库\n可用知识库：\n{catalog}\n{usage}{image}"]
+
+        payload.instruction_builders.append(instructions)
         return payload
 
     @tool(
@@ -1050,7 +1116,9 @@ class KnowledgeToolkit(BaseToolkit):
             f"{r['rank']}. {r['title']}" + (f" {r['url']}" if r.get("url") else "")
             for r in snapshot["items"][:20]
         ]
-        return ToolResult(output=f"更新时间：{stamp}\n" + "\n".join(rows))
+        return ToolResult(
+            output=f"更新时间：{stamp}\n" + wrap_untrusted("\n".join(rows), "trends")
+        )
 
     @tool(
         name="search_knowledge",
@@ -1059,17 +1127,21 @@ class KnowledgeToolkit(BaseToolkit):
     )
     async def search_knowledge(self, context: RunContext, query: str) -> ToolResult:
         hits, notices = await KnowledgeManage.search(await self._ids(context), query)
-        notice = "\n".join(notices)
+        notice = wrap_untrusted("\n".join(notices), "notices") if notices else ""
         if not hits:
             return ToolResult(output=notice or "没有检索到相关资料。")
-        output = self.format_hits(hits)[:6500]
-        return ToolResult(output=f"{notice}\n{output}" if notice else output)
+        limit = min(6500, context.tool_output_limit or 6500)
+        prefix = f"{notice}\n" if notice else ""
+        output = self.format_hits(context, hits, limit=limit - len(prefix))
+        if not output:
+            return ToolResult(output="知识库资料超出长度限制，未展示。")
+        return ToolResult(output=prefix + output)
 
     @tool(
         name="send_knowledge_image",
         rules=ToolOptions(metadata={"reply_action": "media"}),
         description=(
-            "把检索结果中的一张知识库图片发到当前会话，" "chunk_id 为结果中标出的编号。"
+            "把本轮检索结果中的一张知识库图片发到当前会话，chunk_id 为图片 # 后的数字。"
         ),
     )
     async def send_knowledge_image(
@@ -1078,29 +1150,69 @@ class KnowledgeToolkit(BaseToolkit):
         from nonebot_plugin_alconna import Image as ImageSegment
         from nonebot_plugin_alconna import UniMessage
 
-        from ._send import Scene, SendQuota, deliver_tool_message
+        from ._reply import DeliveryResult
+        from ._send import (
+            Scene,
+            SendQuota,
+            deliver_tool_message,
+            media_issue,
+            reply_completion,
+        )
 
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
+        if reply_completion(context).closed:
+            return ToolResult(output="本轮不能发送知识库图片。").as_error(False)
+        if not Config.get_config(MODULE, "SEND_TOOLS", True):
+            media_issue(context, "知识库图片", "发送工具已关闭")
+            return ToolResult(output="本轮不能发送知识库图片。").as_error(False)
+        expected = context.state.get("_knowledge_images", {}).get(chunk_id)
+        if not expected:
+            media_issue(context, "知识库图片", "编号未在本轮展示")
+            return ToolResult(
+                output="本轮检索结果没有这张图片，请使用已展示的图片编号。"
+            ).as_error()
+        label = f"知识库图片 #{chunk_id}"
         chunk = await AIKnowledgeChunk.get_or_none(
             id=chunk_id,
             kb_id__in=await self._ids(context),
             image_path__not_isnull=True,
         )
-        path = KnowledgeManage.image_file(chunk.image_path) if chunk else None
-        if chunk is None or path is None or not path.exists():
+        path = (
+            KnowledgeManage.image_file(chunk.image_path)
+            if chunk and chunk.image_path
+            else None
+        )
+        if (
+            chunk is None
+            or (chunk.kb_id, chunk.doc_id, chunk.image_path) != expected
+            or path is None
+            or not path.is_file()
+        ):
+            media_issue(context, label, "图片已失效")
             return ToolResult(output="没有这张图片。").as_error()
         if reason := SendQuota.take(scene.key):
+            media_issue(context, label, "已达发送上限")
             return ToolResult(output=reason).as_error(False)
-        result = await deliver_tool_message(
-            context, UniMessage(ImageSegment(path=path)), f"[知识库图片 #{chunk.id}]"
-        )
-        if result.status != "sent":
+        result = DeliveryResult()
+        try:
+            result = await deliver_tool_message(
+                context,
+                UniMessage(ImageSegment(path=path)),
+                f"[{label}]",
+                result=result,
+            )
+        finally:
             if not result.attempted:
                 SendQuota.refund(scene.key, 1)
+        if result.status != "sent":
+            media_issue(context, label, result.error or "未确认送达")
             return ToolResult(
                 output=result.error or "图片未确认发送，本轮不要重发。"
             ).as_error(False, uncertain=result.uncertain)
-        scene.note(f"[发了知识库图片 #{chunk.id}]")
-        return ToolResult(output="已发送。")
+        media_issue(context, label, None)
+        media_issue(context, "知识库图片", None)
+        if not result.reused:
+            scene.note(f"[发了知识库图片 #{chunk.id}]")
+        return ToolResult(output="已发送。", reused=result.reused)

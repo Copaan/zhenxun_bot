@@ -28,6 +28,7 @@ from zhenxun.services.ai.core.messages import (
     TextPart,
     VideoPart,
 )
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.utils.logger import log_core as logger
 
 from .message_builder import MessageBuilder, _process_audio_seg
@@ -333,6 +334,11 @@ async def _file_url(seg: File) -> str | None:
     return str(url) if url else None
 
 
+def _file_label(name: str) -> str:
+    """文件名只占一行，不能闭合文件头或插入标签。"""
+    return " ".join(name.split()).replace("]", "］").replace("<", "＜")
+
+
 async def _read_file(seg: File) -> TextPart | None:
     """file_max_chars 不为 0 时下载并解析文件，截断后按不可信内容交给模型
 
@@ -364,7 +370,7 @@ async def _read_file(seg: File) -> TextPart | None:
             data = await fetch_media(url, allow_private=True)
         text = (await asyncio.to_thread(parse, data, ext)).text.strip()
     except (MediaFetchError, ValueError) as e:
-        return TextPart(text=f"[文件: {name}，未读取：{e}]")
+        return TextPart(text=f"[文件: {_file_label(name)}，未读取：{e}]")
     except Exception as e:
         logger.debug(f"解析文件 {name} 失败: {e}")
         return None
@@ -372,7 +378,9 @@ async def _read_file(seg: File) -> TextPart | None:
         return None
     if len(text) > limit:
         text = f"{text[:limit]}\n……（后面还有 {len(text) - limit} 字未读取）"
-    return TextPart(text=f"[文件内容: {name}]\n{text}\n[文件结束]")
+    return TextPart(
+        text=f"[文件: {_file_label(name)}]\n" + wrap_untrusted(text, "file")
+    )
 
 
 @MessageBuilder.register_segment_handler(File, scope="global")
@@ -380,14 +388,16 @@ async def _handle_file(seg: File) -> LLMContentPart | None:
     if seg.url and (voice := _qq_voices.get(seg.url)):
         wav_url, text = voice
         if text:
-            return TextPart(text=f"[语音] {text}")
+            return TextPart(text=wrap_untrusted(text, "语音转写"))
         return await _process_audio_seg(
             Voice(url=wav_url, mimetype="audio/wav") if wav_url else Voice(url=seg.url)
         )
     if part := await _read_file(seg):
         return part
     link = _direct_url(seg) or ""
-    return TextPart(text=f"[文件: {seg.name}]" + (f" {link}" if link else ""))
+    return TextPart(
+        text=f"[文件: {_file_label(seg.name or '')}]" + (f" {link}" if link else "")
+    )
 
 
 @MessageBuilder.register_segment_handler(Emoji, scope="global")

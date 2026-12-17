@@ -7,6 +7,7 @@ from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.sandbox.docker import (
     LANGUAGES,
     DockerSandbox,
+    ExecResult,
     normalize_language,
 )
 from zhenxun.services.ai.sandbox.manager import SandboxManager
@@ -53,6 +54,14 @@ class SandboxToolkit(BaseToolkit):
         super().__init__(**kwargs)
 
     @staticmethod
+    def _result(result: ExecResult, tip: str = "") -> ToolResult:
+        """进程超时或非零退出时，以失败而不是正常返回结算。"""
+        response = ToolResult(output=result.text() + tip)
+        if result.timeout:
+            return response.as_error(False, uncertain=True)
+        return response.as_error() if result.exit_code else response
+
+    @staticmethod
     async def _sandbox(context: RunContext) -> DockerSandbox:
         """获取当前会话的沙箱"""
         return await SandboxManager.get(context.session_id or "default")
@@ -97,10 +106,10 @@ class SandboxToolkit(BaseToolkit):
                 False, uncertain=True
             )
         logger.info(f"沙箱执行 {lang} 代码 {len(code)} 字符，退出码 {result.exit_code}")
-        text = result.text()
+        tip = ""
         if result.exit_code == 127:
-            text += f"\n镜像中可能没有 {LANGUAGES[lang][1][0]}。"
-        return ToolResult(output=text)
+            tip = f"\n镜像中可能没有 {LANGUAGES[lang][1][0]}。"
+        return self._result(result, tip)
 
     @tool(
         name="execute_terminal_command",
@@ -120,7 +129,7 @@ class SandboxToolkit(BaseToolkit):
             if not is_interactive:
                 timeout = get_llm_config().sandbox.exec_timeout
                 result = await sandbox.exec(["sh", "-c", command], timeout)
-                return ToolResult(output=result.text())
+                return self._result(result)
             terminal = await sandbox.open_terminal(command)
         except Exception as e:
             logger.warning(f"沙箱命令未完成: {type(e).__name__}")
@@ -135,15 +144,13 @@ class SandboxToolkit(BaseToolkit):
 
     @tool(
         name="send_sandbox_input",
+        rules=ToolOptions(metadata={"replay": "call"}),
         description="向沙箱终端中运行的程序发送输入，需要回车时在末尾加 \\n。",
     )
     async def send_sandbox_input(self, text: str, context: RunContext) -> ToolResult:
         terminal = self._terminal(context)
         if not terminal:
-            return ToolResult(
-                output="没有打开的终端，请先调用 execute_terminal_command"
-                "(is_interactive=True)。"
-            ).as_error()
+            return ToolResult(output="没有打开的终端，未发送输入。").as_error()
         await terminal.send(text.replace("\\n", "\n").replace("\\t", "\t"))
         await asyncio.sleep(1.5)
         return ToolResult(output=f"已发送，当前画面:\n{terminal.screen()}")
@@ -161,6 +168,7 @@ class SandboxToolkit(BaseToolkit):
 
     @tool(
         name="interrupt_sandbox",
+        rules=ToolOptions(metadata={"replay": "call"}),
         description="向沙箱终端发送 Ctrl+C，中断卡住或死循环的程序。",
     )
     async def interrupt_sandbox(self, context: RunContext) -> ToolResult:

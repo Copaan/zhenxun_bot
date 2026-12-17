@@ -30,6 +30,12 @@ VOICE_MAX_CHARS = 500
 """默认的语音回复字数上限"""
 _URL_RE = re.compile(r"https?://\S+")
 _SILENT = re.compile(r"[\[【]\s*silent\s*[\]】]", re.IGNORECASE)
+_COLLECTION_ACK = re.compile(
+    r"(?:好图[，,！! ]*|这张(?:图|表情包?)?[，, ]*)?我?"
+    r"(?:已(?:经)?(?:收录|收藏|偷到|存下|保存|存好)|偷到|"
+    r"(?:收录|收藏|偷|存下|保存|存)(?:好|成功|了|啦|咯|喽))"
+    r"(?:[到进]表情库)?[了啦咯喽哟~～！!。]*"
+)
 _THINK = re.compile(r"<(think|thinking)>.*?</\1>\s*", re.S | re.I)
 _OPEN_THINK = re.compile(r"<(?:think|thinking)>", re.I)
 _CLOSE_THINK = re.compile(r"</(?:think|thinking)>", re.I)
@@ -422,7 +428,7 @@ def delivery_target(bot, group_id, user_id) -> tuple:
 def delivery_record(context, target=None) -> dict:
     """取得根运行内某一目标的确认片段与未确认状态。"""
     target = target or delivery_target(
-        context.get_bot(), context.get_group_id(), context.get_user_id()
+        context.get_bot(), context.get_group_id(), context.get_recipient_id()
     )
     return context.run.operations.setdefault("deliveries", {}).setdefault(
         target,
@@ -434,6 +440,19 @@ def delivery_record(context, target=None) -> dict:
             "requests": {},
         },
     )
+
+
+def collection_reply(context, text: str) -> str:
+    """只核对来图后的独立收藏确认短句，不改写问题、否定句或对图片的讨论。"""
+    state = context.state
+    if not (state.get("_has_chat_image") or "_sticker_collected" in state):
+        return text
+    epoch = context.run.reply_control.epoch if context.run.reply_control else 0
+    if state.get("_sticker_collected") == epoch:
+        return text
+    if not _COLLECTION_ACK.fullmatch(clean_markdown(text)):
+        return text
+    return "" if context.run.source == "interject" else "还没确认收藏这张图。"
 
 
 def _receipt_ids(receipt) -> list[str]:
@@ -571,6 +590,8 @@ async def _deliver(
                         ],
                     )
                     record["deduplicated"] += count
+            if origin == "notice":
+                record = None
             start = len(result.parts)
             attempts = result.attempted
             try:
@@ -585,6 +606,7 @@ async def _deliver(
                     chunks=chunks,
                     voice_chunks=voice_chunks,
                     claim=claim,
+                    notice=origin == "notice",
                 )
             finally:
                 if record is not None:
@@ -642,6 +664,7 @@ async def _deliver_unlocked(
     chunks=None,
     voice_chunks=False,
     claim=None,
+    notice=False,
 ) -> DeliveryResult:
     """按相同规则发送语音、长消息或文字，逐段保存平台确认结果。"""
     result = result if result is not None else DeliveryResult()
@@ -663,7 +686,7 @@ async def _deliver_unlocked(
             chunks
             if chunks is not None
             else (
-                [(UniMessage(voice), text)]
+                [(UniMessage(voice), _clean_for_speech(clean_markdown(text)))]
                 if voice
                 else (
                     [(long, text)]
@@ -686,6 +709,7 @@ async def _deliver_unlocked(
                 )
                 if segment is not None:
                     message = UniMessage(segment)
+                    visible = _clean_for_speech(visible)
             if context:
                 from zhenxun.services.ai.utils.runtime import PermissionUtils
 
@@ -714,7 +738,8 @@ async def _deliver_unlocked(
                 result.error = "平台未确认发送结果，不自动重发"
                 from zhenxun.services.ai.run.context import interrupt_run
 
-                interrupt_run("delivery_unknown")
+                if not notice:
+                    interrupt_run("delivery_unknown")
                 return result
             sending = False
             if claim:
@@ -744,7 +769,7 @@ async def _deliver_unlocked(
         result.uncertain = sending
         result.error = f"投递未完成（{type(exc).__name__}）"
         logger.warning(result.error, MODULE)
-        if result.uncertain:
+        if result.uncertain and not notice:
             from zhenxun.services.ai.run.context import interrupt_run
 
             interrupt_run("delivery", exc)
@@ -940,11 +965,13 @@ def parse_silent(text: str) -> str | None:
         if code:
             pieces.append(block)
         else:
-            pieces.extend(
-                part if i % 2 else _SILENT.sub("", part)
-                for i, part in enumerate(_INLINE_CODE.split(block))
+            pieces.append(
+                "".join(
+                    part if i % 2 else _SILENT.sub("", part)
+                    for i, part in enumerate(_INLINE_CODE.split(block))
+                )
             )
-    return "".join(pieces).strip() or None
+    return "\n".join(pieces).strip() or None
 
 
 def voice_max_chars() -> int:

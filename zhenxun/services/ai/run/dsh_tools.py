@@ -11,6 +11,7 @@ from zhenxun.services.ai.capabilities.builtin import default_capabilities
 from zhenxun.services.ai.core.messages import ImagePart, TextPart, ToolCallPart
 from zhenxun.services.ai.run.context import set_run_context
 from zhenxun.services.ai.tools.engine.executor import ToolExecutor
+from zhenxun.services.ai.tools.models import ToolReminder
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 
 AGENT_TOOLS_KEY = "_agent_tools"
@@ -21,6 +22,8 @@ IMAGE_LIMIT = 8 * 1024 * 1024
 """单次工具结果中图片的总大小上限"""
 RESULT_LIMIT = 16 * 1024 * 1024
 """一轮内桥接工具结果的总大小上限"""
+TEXT_LIMIT = 16000
+"""单个桥接文本块的字符上限"""
 EXECUTOR_TOOL_NAMES = {"run_code", "ask_user_question"}
 """执行端保留或自带的工具名，同名工具不桥接"""
 
@@ -41,10 +44,12 @@ def _tool_text(value) -> str:
     if isinstance(value, TextPart):
         value = value.text
     if isinstance(value, str):
-        return media_summary(value)[:16000]
-    if isinstance(value, dict | list | int | float | bool):
-        return json.dumps(clean(value), ensure_ascii=False)[:16000]
-    return "不支持该附件类型。"
+        text = media_summary(value)
+    elif isinstance(value, dict | list | int | float | bool):
+        text = json.dumps(clean(value), ensure_ascii=False)
+    else:
+        return "不支持该附件类型。"
+    return ToolExecutor.limit_output(text, TEXT_LIMIT, strict=True)
 
 
 def schema_digest(parameters: dict) -> str:
@@ -78,13 +83,13 @@ class ChatToolBridge:
         self.lock = asyncio.Lock()
         self.receipts = {}
         self.original_names = {}
-        self.identities = {}
+        self.identities: dict[str, str] = {}
         self.definitions = []
         self.builders = []
         self.confirmed = None
         self.hint_budget = 8192
         self.reminders = []
-        self.tool_data = {}
+        self.tool_data: dict[str, ToolReminder] = {}
         self.reply_actions = {}
         self.result_bytes = 0
         self._toolset = None
@@ -134,10 +139,15 @@ class ChatToolBridge:
         native = self.context.state["_dsh_binding"].get("native")
         aliases = {"send_message": "zx_send_message"} if native else {}
         tools = [t for t in resolved if t.name not in aliases.values()]
-        self.original_names = {aliases.get(t.name, t.name): t.name for t in tools}
-        self.identities = {aliases.get(t.name, t.name): t.identity for t in tools}
+
+        def exposed(name: str) -> str:
+            """返回当前执行端工具清单使用的名称。"""
+            return aliases.get(name, name)
+
+        self.original_names = {exposed(t.name): t.name for t in tools}
+        self.identities = {exposed(t.name): t.identity for t in tools}
         self.reply_actions = {
-            aliases.get(t.name, t.name): t.metadata["reply_action"]
+            exposed(t.name): t.metadata["reply_action"]
             for t in tools
             if (t.metadata or {}).get("reply_action")
         }
@@ -148,7 +158,7 @@ class ChatToolBridge:
             for t in tools
         ]
         for definition in self.definitions:
-            definition["name"] = aliases.get(definition["name"], definition["name"])
+            definition["name"] = exposed(definition["name"])
         if self.context.prepare_chat_reminders:
             for identity, build in payload.tool_reminders.items():
                 if identity in self.identities.values() and (text := await build()):
@@ -192,7 +202,10 @@ class ChatToolBridge:
         receipt = (names, native_search)
         if self.confirmed is not None and self.confirmed != receipt:
             raise PermissionError
-        originals = frozenset(self.original_names[n] for n in names)
+        originals = frozenset(self.original_names[n] for n in names).difference(
+            self.context.state.get("_disabled_tools", ())
+        )
+        self.context.state["_available_tool_names"] = set(originals)
         hints = [hint for build in self.builders for hint in build(originals)]
         if "zx_send_message" in names:
             hints = [re.sub(r"\bsend_message\b", "zx_send_message", h) for h in hints]
@@ -200,7 +213,7 @@ class ChatToolBridge:
             "native"
             if native_search
             else "api"
-            if configured == "api" and "web_search" in names
+            if configured == "api" and "web_search" in originals
             else "off"
         )
         self.confirmed = receipt
@@ -236,8 +249,16 @@ class ChatToolBridge:
         """返回可放入本轮用户输入的已确认工具数据。"""
         remaining = self.hint_budget - len(instructions.encode())
         data = []
-        for name, identity in self.identities.items():
-            if self.permits(name, identity) and (text := self.tool_data.get(identity)):
+        for name, identity in sorted(
+            self.identities.items(), key=lambda item: item[0] != "send_sticker"
+        ):
+            if not self.permits(name, identity) or self.original_names[name] in (
+                self.context.state.get("_disabled_tools", ())
+            ):
+                continue
+            reminder = self.tool_data.get(identity)
+            text = reminder(remaining) if callable(reminder) else reminder
+            if text:
                 cost = len(text.encode())
                 if cost <= remaining:
                     data.append(text)
@@ -278,6 +299,9 @@ class ChatToolBridge:
                         )
                     finally:
                         context.state.pop("_tool_recheck", None)
+                        context.state["_available_tool_names"] = {
+                            self.original_names[n] for n in self.confirmed[0]
+                        }.difference(context.state.get("_disabled_tools", ()))
                 original = self.original_names.get(name, name)
                 tool = tools.get(original)
                 if turn.revoked or not tool or tool.identity != self.identities[name]:
@@ -359,11 +383,16 @@ class ChatToolBridge:
                     }
                 else:
                     self.result_bytes += size
-                if any(
+                if result.reused:
+                    response["reused"] = True
+                if result.uncertain or any(
                     row.get("uncertain")
                     for row in context.run.operations.get("deliveries", {}).values()
                 ):
                     response["uncertain"] = True
+                context.state.setdefault(
+                    "_available_tool_names", set()
+                ).difference_update(context.state.get("_disabled_tools", ()))
                 self.receipts[call_id] = digest, response
                 return response
 

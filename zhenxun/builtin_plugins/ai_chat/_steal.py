@@ -13,7 +13,7 @@ from typing import Any, ClassVar, Literal
 import uuid
 
 from nonebot.adapters import Bot
-from nonebot_plugin_alconna import Image, Other, Segment, UniMessage
+from nonebot_plugin_alconna import Image, Other, Segment, Text, UniMessage
 from tortoise.functions import Count
 from tortoise.timezone import localtime
 
@@ -71,10 +71,17 @@ def is_sticker(segment: Segment) -> bool:
     data = getattr(getattr(segment, "origin", None), "data", None) or {}
     return bool(
         segment.sticker
+        or str(data.get("sub_type")) == "1"
         or data.get("emoji_id")
         or data.get("emoji_package_id")
         or str(data.get("summary") or "").strip() in STICKER_SUMMARIES
     )
+
+
+def only_stickers(message: UniMessage) -> bool:
+    """仅包含协议标识的表情包和空白，不含普通图片、引用、@ 或正文。"""
+    parts = [s for s in message if not isinstance(s, Text) or s.text.strip()]
+    return bool(parts) and all(is_sticker(s) for s in parts)
 
 
 class Steal:
@@ -234,6 +241,8 @@ class Steal:
         day, judged = reservation_day or cls._day, False
         try:
             async with cls._slot:
+                if await Stickers.full_limit():
+                    return False
                 try:
                     raw = await fetch_image(bot, segment, STICKER_MAX_BYTES)
                 except MediaFetchError as e:
@@ -255,7 +264,9 @@ class Steal:
                     cls._judges += 1
                     day = cls._day
                 daily = int(_cfg("STEAL_DAILY_COUNT", 0))
-                if daily and cls._counts.get(group_id, 0) >= daily:
+                if (
+                    daily and cls._counts.get(group_id, 0) >= daily
+                ) or await Stickers.full_limit():
                     return False
 
                 def requested() -> None:

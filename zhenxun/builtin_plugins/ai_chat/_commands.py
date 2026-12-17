@@ -3,6 +3,7 @@
 from datetime import date
 import hashlib
 import json
+import re
 import time
 
 from tortoise.functions import Sum
@@ -859,7 +860,7 @@ async def configure(context, snapshot, command, argument, key) -> str:
 async def memory_command(context, argument: str) -> str:
     from zhenxun.models.ai_memory import AIMemory
 
-    from ._memory import Memory, context_scope, scope_filter
+    from ._memory import Memory, context_scope, format_memories, scope_filter
     from ._memory_tools import MemoryToolkit
 
     action, _, value = argument.partition(" ")
@@ -877,7 +878,10 @@ async def memory_command(context, argument: str) -> str:
         )
     toolkit = MemoryToolkit()
     if action == "search" and value:
-        result = await toolkit.recall_memory(context, value)
+        hits = await Memory.recall(
+            scope, value, reinforce=False, people=re.findall(r"\d{5,}", value)
+        )
+        return format_memories(hits) if hits else "没有相关的记忆。"
     elif action == "add" and value:
         result = await toolkit.memorize(context, value)
     elif action == "del" and value.isdigit():

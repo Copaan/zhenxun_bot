@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
@@ -40,11 +41,16 @@ class AgentState(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     static_system_prompt: list[str] = Field(default_factory=list)
-    """不变的系统提示词（用于前缀缓存）"""
+    """当前系统提示词，仅在可用工具收窄时更新工具说明。"""
     reminders: list[str] = Field(default_factory=list)
     """每次运行变化的提示（时间、群背景、检索结果等），只贴在本轮用户消息末尾"""
     tools: ToolCollection | None = None
     """当前生效的、已完成鉴权和过滤的工具集合"""
+    _base_prompts: list[str] = PrivateAttr(default_factory=list)
+    _instruction_builders: list[Callable[[frozenset[str]], list[str]]] = PrivateAttr(
+        default_factory=list
+    )
+    _tool_reminders: dict[str, str] = PrivateAttr(default_factory=dict)
 
     _origin_msg_len: int = PrivateAttr(default=0)
     """进入循环时的消息历史长度，用于增量保存记忆"""

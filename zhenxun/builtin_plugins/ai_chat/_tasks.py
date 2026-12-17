@@ -22,7 +22,11 @@ from zhenxun.services.ai.core.exceptions import (
 from zhenxun.services.ai.run.context import RunContext, ScheduledDeps
 from zhenxun.services.ai.tools.core.decorators import tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
-from zhenxun.services.ai.tools.models import ToolOptions, ToolResult
+from zhenxun.services.ai.tools.models import (
+    ResolvedToolPayload,
+    ToolOptions,
+    ToolResult,
+)
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 from zhenxun.services.platform_identity import native_id
 from zhenxun.services.scheduler import ScheduleContext, Trigger, scheduler_manager
@@ -43,7 +47,7 @@ from ._data_source import (
     SILENT,
     AIChatManager,
 )
-from ._reply import deliver, delivery_target
+from ._reply import deliver
 
 TASK_PLUGIN = "ai_chat"
 """主动任务在定时任务服务中的插件名"""
@@ -65,6 +69,38 @@ class TaskParams(BaseModel):
     user_id: str | None = None
     source: str | None = None
     management_subject: str | None = None
+
+
+async def _private_target(
+    bot_id: str, platform: str, params: TaskParams
+) -> tuple[str, str] | None:
+    """核验私聊地址与记忆主体的对应关系，不为未知地址创建身份。"""
+    from zhenxun.services.platform_identity import scoped_user_id
+
+    user = native_id((params.user_id or "").strip(), platform)
+    if not user or any(c.isspace() for c in user):
+        return None
+    if platform == "qq_client" and (
+        not user.isascii() or not user.isdigit() or user.startswith("0")
+    ):
+        return None
+    subject = scoped_user_id(user, platform)
+    if platform == "qq_api":
+        from zhenxun.adapters.qq_official.context import digest_identifier
+        from zhenxun.adapters.qq_official.models import QQOfficialIdentity
+
+        principals = await QQOfficialIdentity.filter(
+            app_id=bot_id,
+            scene="c2c",
+            group_scope="",
+            openid_digest=digest_identifier(user),
+        ).values_list("principal_id", flat=True)
+        if len(principals) != 1 or not principals[0]:
+            return None
+        subject = f"principal:{principals[0]}"
+    if not subject or (params.target_subject and subject != params.target_subject):
+        return None
+    return user, subject
 
 
 def build_trigger(kind: str, value: str) -> BaseTrigger:
@@ -442,8 +478,13 @@ class AITasks:
         """
         if not params.prompt.strip():
             raise ValueError("任务说明不能为空。")
-        if not (params.group_id or params.user_id):
-            raise ValueError("需要指定目标群或私聊对象。")
+        if bool(params.group_id) == bool(params.user_id):
+            raise ValueError("需要指定唯一的目标群或私聊对象。")
+        if params.user_id and params.platform:
+            private = await _private_target(bot_id, params.platform, params)
+            if not private:
+                raise ValueError("无法核验目标私聊对象所属的 Bot 或平台。")
+            params.user_id, params.target_subject = private
         if params.group_id and params.platform:
             target_group = native_id(
                 params.group_id, params.platform, group=True, bot_id=bot_id
@@ -569,12 +610,11 @@ class AITasks:
         from ._agent import USER_KEY, bind_source
         from ._runner import run_dsh, select_dsh_session
         from ._sessions import Conversations
-        from ._stickers import send_marked, split_sticker
+        from ._stickers import split_sticker
         from ._turn import ChatTurn
 
         group_id, user_id = params.group_id, params.user_id
         setting = await AIChatGroup.get_setting(group_id) if group_id else None
-        target = SimpleNamespace(group_id=group_id, user_id=user_id)
         platform = PlatformUtils.get_platform_scope(bot)
         if params.platform is not None and params.platform != platform:
             return TaskOutcome(status="SKIPPED", reason="任务所属平台与执行账号不一致")
@@ -592,7 +632,15 @@ class AITasks:
                 )
         quota_scope = "webui" if management_check else platform
         quota_id = scoped_user_id(params.creator, quota_scope)
-        chat_user = scoped_user_id(params.target_subject or user_id, platform)
+        chat_user = None
+        if not group_id:
+            private = await _private_target(str(bot.self_id), platform, params)
+            if not private:
+                return TaskOutcome(status="SKIPPED", reason="无法核验私聊任务目标")
+            user_id, chat_user = private
+        elif user_id:
+            return TaskOutcome(status="SKIPPED", reason="任务目标不唯一")
+        target = SimpleNamespace(group_id=group_id, user_id=user_id)
         scene = (
             f"{MODULE}:{bot.self_id}:{scoped_group_id(group_id, platform)}"
             if group_id
@@ -608,9 +656,7 @@ class AITasks:
             return TaskOutcome(status="SKIPPED")
         snapshot = await Conversations.snapshot(scene)
         resolved = await Conversations.resolve(scene, snapshot)
-        persona = await Conversations.persona(
-            snapshot, group_id, params.target_subject or user_id
-        )
+        persona = await Conversations.persona(snapshot, group_id, chat_user)
         agent = AIChatManager.get_agent(persona)
         prompt = (
             f"定时任务 #{task_id}「{name}」到了执行时间，任务内容：\n"
@@ -623,6 +669,8 @@ class AITasks:
                 bot=bot,
                 group_id=group_id,
                 user_id=params.creator,
+                target_user_id=user_id,
+                target_subject=chat_user,
                 schedule_id=task_id,
                 platform=platform,
             ),
@@ -647,7 +695,6 @@ class AITasks:
         )
         context.run.history_metadata.update(schedule_id=task_id, creator=quota_id)
         delivery = turn.delivery
-        turn.target = delivery_target(bot, group_id, user_id)
 
         async def prepare_run():
             nonlocal setting, persona, agent
@@ -659,9 +706,7 @@ class AITasks:
                 raise asyncio.CancelledError("目标会话已停用")
             if state["effective"]["runner"] != accepted_runner:
                 raise asyncio.CancelledError("目标场景执行器已变化")
-            persona = await Conversations.persona(
-                snapshot, group_id, params.target_subject or user_id
-            )
+            persona = await Conversations.persona(snapshot, group_id, chat_user)
             agent = AIChatManager.get_agent(persona)
             turn.select_agent(agent, persona)
             AIChatManager.configuration(context, setting, persona, accepted_runner)
@@ -709,13 +754,8 @@ class AITasks:
                     )
                 else:
                     delivery.status = "skipped" if error is None else "failed"
-                if sticker_id is not None and delivery.status in {
-                    "sent",
-                    "skipped",
-                }:
-                    if await send_marked(context, sticker_id) is None:
-                        context.state["_chat_sticker_sent"] = True
-                        delivery.status = "sent"
+                if sticker_id is not None:
+                    await turn.reply_sticker(sticker_id)
             except BaseException as exc:
                 await turn.settle(exc)
                 raise
@@ -803,13 +843,36 @@ def register_task_job() -> None:
 class TaskToolkit(BaseToolkit):
     """主动任务工具：创建、查看、取消"""
 
+    @staticmethod
+    def _can_schedule(context: RunContext) -> bool:
+        """只允许有明确会话地址的对话创建主动任务。"""
+        caller = context.run.caller
+        address = context.state.get("_chat_address")
+        return bool(
+            caller
+            and caller.source == "qq"
+            and caller.user_id
+            and context.get_bot() is not None
+            and not context.is_scheduled
+            and not (address and address.scene in {"guild", "guild_dm"})
+        )
+
+    async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
+        if context and context.is_scheduled and not context.get_group_id():
+            return ResolvedToolPayload()
+        payload = await super().resolve(context)
+        if context and not self._can_schedule(context):
+            payload.tools = [t for t in payload.tools if t.name != "schedule_task"]
+        return payload
+
     @tool(
         name="schedule_task",
         description=(
             "创建一个主动任务，按时运行 prompt 并把结果发到当前会话。prompt 要自包含"
             "（写清楚要做什么、发什么），执行时使用目标场景当前对话。"
             "kind：cron（value 为"
-            "“分 时 日 月 周”，如 0 8 * * *）、interval（value 为间隔分钟，至少 10）、"
+            "“分 时 日 月 周”，如 0 8 * * *，执行间隔至少 10 分钟）、"
+            "interval（value 为间隔分钟，至少 10）、"
             "date（value 为 YYYY-MM-DD HH:MM，执行一次）。"
         ),
     )
@@ -818,20 +881,12 @@ class TaskToolkit(BaseToolkit):
     ) -> ToolResult:
         bot, group_id = context.get_bot(), context.get_group_id()
         creator = context.get_user_id()
-        if bot is None or not creator:
+        if bot is None or not creator or not self._can_schedule(context):
             return ToolResult(output="只能在 QQ 对话中创建主动任务。").as_error(False)
         limit = int(Config.get_config(MODULE, "TASK_USER_LIMIT") or 0)
         if await PermissionUtils.check_superuser(context):
             limit = 0
         address = context.state.get("_chat_address")
-        if (
-            address
-            and address.platform == "qq_api"
-            and address.scene in {"guild", "guild_dm"}
-        ):
-            return ToolResult(output="当前频道不支持脱离事件的计划投递。").as_error(
-                False
-            )
         private = (
             address
             if address and address.platform == "qq_api" and not group_id

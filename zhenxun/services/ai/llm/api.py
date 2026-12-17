@@ -48,6 +48,7 @@ from zhenxun.services.ai.core.options import (
     OutputFormatConfig,
     TTSConfig,
 )
+from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.utils.logger import log_llm as logger
 from zhenxun.utils.pydantic_compat import model_copy
 
@@ -259,7 +260,7 @@ async def describe_text_input(part: MediaPart, token, record_usage=None) -> str:
     text = await _media_to_text(part, model, token, record_usage)
     if not text:
         raise LLMException(f"{label}没有取得有效结果。")
-    return f"[{label}] {text}"
+    return wrap_untrusted(text, label)
 
 
 async def _describe_media(
@@ -297,7 +298,7 @@ async def _describe_media(
         *(_media_to_text(part, model, token) for part, model, _ in targets.values())
     )
     texts = {
-        key: f"[{targets[key][2]}] {text}"
+        key: wrap_untrusted(text, targets[key][2])
         for key, text in zip(targets, results)
         if text
     }

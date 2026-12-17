@@ -4,7 +4,7 @@ from typing import Any, ClassVar, Literal
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import Rules, tool
 from zhenxun.services.ai.tools.core.toolkit import BaseToolkit
-from zhenxun.services.ai.tools.models import ToolkitConfig, ToolResult
+from zhenxun.services.ai.tools.models import ToolkitConfig, ToolOptions, ToolResult
 from zhenxun.services.ai.utils.logger import log_tool as logger
 from zhenxun.services.network_proxy import ManagedAsyncClient
 
@@ -23,8 +23,8 @@ class RestApiToolkit(BaseToolkit):
 
     default_instructions = (
         "## REST API\n"
-        "用 `make_request` 调用外部 HTTP 接口。请求失败时根据错误信息调整 params "
-        "或 json_data 再试；回答时只提取用户需要的信息，不要原样转贴返回的 JSON。"
+        "用 `make_request` 调用外部 HTTP 接口。GET 可按需刷新。外部请求失败后"
+        "本轮不要重发；结果未确认时不能宣称成功。回答时只提取用户需要的信息。"
     )
 
     def __init__(
@@ -51,7 +51,7 @@ class RestApiToolkit(BaseToolkit):
         self.default_params = default_params or {}
         self.timeout = timeout
 
-    @tool(name="make_request")
+    @tool(name="make_request", rules=ToolOptions(metadata={"replay": "http"}))
     async def make_request(
         self,
         endpoint: str,
@@ -106,11 +106,13 @@ class RestApiToolkit(BaseToolkit):
             result = ToolResult(output=result_dict)
 
             if is_error:
-                result = result.as_error(False, uncertain=response.status_code >= 500)
+                result = result.as_error(
+                    False, uncertain=method != "GET" and response.status_code >= 500
+                )
             return result
 
         except Exception as e:
             logger.error(f"RestApiToolkit 结果未确认: {type(e).__name__}")
             return ToolResult(
                 output="HTTP 操作结果未确认，请核查目标服务；本轮不自动重试。"
-            ).as_error(False, uncertain=True)
+            ).as_error(False, uncertain=method != "GET")

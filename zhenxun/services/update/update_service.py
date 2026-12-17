@@ -100,10 +100,9 @@ _RESOURCE_ENTRIES = (
 )
 _RESOURCE_REQUIRED_DIRS = ("font", "image", "record", "text", "themes")
 
+_BOT_DEPENDENCY_FILES = ("pyproject.toml", "uv.lock", "requirements.txt")
 _BOT_ROOT_FILES = (
-    "pyproject.toml",
-    "uv.lock",
-    "requirements.txt",
+    *_BOT_DEPENDENCY_FILES,
     "__version__",
     "resources.spec",
 )
@@ -666,6 +665,29 @@ def is_legacy_dependency_failure(job: dict[str, Any]) -> bool:
         and not _PENDING_FILE.exists()
         and not _APPLIED_FILE.exists()
     )
+
+
+def bot_dependency_digest(root: Path) -> str | None:
+    """按本体依赖文件内容判断是否需要同步，忽略 Git 与 ZIP 的换行差异。"""
+    digest = hashlib.sha256()
+    try:
+        for name in _BOT_DEPENDENCY_FILES:
+            path = root / name
+            if name == "requirements.txt" and not path.exists():
+                continue
+            content = path.read_bytes().replace(b"\r\n", b"\n")
+            if not content.strip():
+                return None
+            digest.update(hashlib.sha256(content).digest())
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _same_bot_dependencies(other: Path) -> bool:
+    """只有能完整比对两份依赖声明和锁文件时才允许跳过同步。"""
+    current = bot_dependency_digest(_ROOT)
+    return current is not None and current == bot_dependency_digest(other)
 
 
 def _installed_package_digest(
@@ -2080,7 +2102,11 @@ async def _prepare_job(job_id: str) -> None:
             )
         _update_job(job_id, phase="validating")
         _validate_staging(component, root)
-        if component == "bot" and not job.get("skip_dependency_sync"):
+        if (
+            component == "bot"
+            and not job.get("skip_dependency_sync")
+            and not await _webui_disk(_same_bot_dependencies, root)
+        ):
             await _webui_disk(_check_update_lock, root)
         if job.get("webui_target") and not _same_webui(
             _webui_manifest(root), job["webui_target"]
@@ -2408,7 +2434,8 @@ def _replace_package(source: Path, destination: Path) -> None:
 
 def _apply_bot_update(
     staged: Path, backup: Path, *, skip_dependency_sync: bool = False
-) -> None:
+) -> bool:
+    """备份并替换本体，返回本次是否同步了依赖，供启动验证失败时回滚。"""
     _prune_backups(backup.parent.name)
     if backup.exists():
         _remove_entry(backup)
@@ -2434,9 +2461,12 @@ def _apply_bot_update(
                 shutil.copy2(source, _ROOT / name)
         if skip_dependency_sync:
             logger.info("WebUIUpdate: 已按更新设置跳过依赖同步")
+        elif _same_bot_dependencies(backup):
+            logger.info("WebUIUpdate: 本体依赖未变化，跳过依赖同步")
         else:
             syncing = True
-            _sync_dependencies()
+            _sync_dependencies(backup=backup)
+        return syncing
     except Exception as error:
         _restore_bot_update(backup, skip_dependency_sync=not syncing)
         code = (
@@ -2457,7 +2487,7 @@ def _restore_bot_update(backup: Path, *, skip_dependency_sync: bool = False) -> 
         else:
             destination.unlink(missing_ok=True)
     if not skip_dependency_sync:
-        _sync_dependencies()
+        _sync_dependencies(backup=backup, rollback=True)
 
 
 def _run_update_uv(root: Path, *args: str, timeout: int) -> None:
@@ -2519,16 +2549,23 @@ def _check_update_lock(root: Path) -> None:
     )
 
 
-def _sync_dependencies() -> None:
+def _sync_dependencies(*, backup: Path | None = None, rollback: bool = False) -> None:
     """按 uv.lock 同步核心虚拟环境
 
     本体为可编辑安装，入口程序被运行中的启动器占用，同步时不重装本体，也不安装
     开发依赖组。本体不再依赖、也没有其他来源需要的包随之移除，锁文件之外的其他
-    已安装包保留。
+    已安装包保留。回滚时只清理本次新装且版本仍匹配的包。
+
+    参数:
+        backup: 本次更新的备份目录，手动同步时为空
+        rollback: 是否正在恢复备份
     """
     if not (_ROOT / "uv.lock").is_file():
         return
-    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
+    from zhenxun.services.nonebot_store.dependencies import (
+        DependencyAnalysisError,
+        project_closure,
+    )
     from zhenxun.services.nonebot_store.environment import (
         capture_environment,
         core_packages,
@@ -2536,20 +2573,52 @@ def _sync_dependencies() -> None:
     )
 
     try:
-        previous = core_packages(capture_environment())
+        snapshot = capture_environment()
+        record = backup / "dependency-additions.json" if backup else None
+        if rollback:
+            added = read_json_locked(record, {}) if record else {}
+            previous = {
+                name
+                for name, dist in snapshot.base.items()
+                if isinstance(added, dict) and added.get(name) == dist.version
+            }
+        else:
+            previous = core_packages(snapshot)
+            if record:
+                added = {
+                    name: version
+                    for name, version in project_closure().items()
+                    if name not in snapshot.base
+                }
+                if added:
+                    _write_json(record, added)
     except DependencyAnalysisError:
         previous = set()
-    _run_update_uv(
-        _ROOT,
-        "sync",
-        "--locked",
-        "--inexact",
-        "--no-install-project",
-        "--no-dev",
-        "--python",
-        sys.executable,
-        timeout=900,
-    )
+    try:
+        _run_update_uv(
+            _ROOT,
+            "sync",
+            "--locked",
+            "--inexact",
+            "--no-install-project",
+            "--no-dev",
+            "--python",
+            sys.executable,
+            timeout=900,
+        )
+    except UpdateServiceError as error:
+        if not rollback or str(error) != "dependency_lock_stale":
+            raise
+        restored = capture_environment()
+        locked = project_closure()
+        if not locked or restored.conflicts:
+            raise
+        if any(
+            name not in restored.base or restored.base[name].version != version
+            for name, version in locked.items()
+        ):
+            raise
+        logger.warning("回滚时旧锁文件已过期，已核对当前环境符合旧版依赖和锁定版本")
     try:
         dropped = dropped_core_packages(previous)
     except DependencyAnalysisError:
@@ -2610,13 +2679,17 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
         logger.warning("本体更新复核未通过，未应用更新: %s", blocked)
         return False
     backup = _BACKUP_ROOT / job_id / component
-    skip_dependency_sync = component == "bot" and (
-        bool(pending.get("skip_dependency_sync"))
-        or bool(job.get("skip_dependency_sync"))
-    )
+    dependencies_synced = False
     try:
         if component == "bot":
-            _apply_bot_update(staged, backup, skip_dependency_sync=skip_dependency_sync)
+            dependencies_synced = _apply_bot_update(
+                staged,
+                backup,
+                skip_dependency_sync=bool(
+                    pending.get("skip_dependency_sync")
+                    or job.get("skip_dependency_sync")
+                ),
+            )
             from zhenxun.utils.bytecode import precompile_path
 
             precompile_path(_ROOT / "zhenxun")
@@ -2669,7 +2742,7 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
                 "component": component,
                 "backup": str(backup.resolve().relative_to(_ROOT.resolve())),
                 "package_digest": pending.get("package_digest"),
-                "skip_dependency_sync": skip_dependency_sync,
+                "skip_dependency_sync": not dependencies_synced,
                 "applied_at": _now_iso(),
             },
         )
@@ -2785,6 +2858,7 @@ __all__ = [
     "UpdateServiceError",
     "applied_update_pending",
     "apply_pending_update",
+    "bot_dependency_digest",
     "cancel_pending_update",
     "cancel_update",
     "check_updates",

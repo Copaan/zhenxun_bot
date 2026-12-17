@@ -73,7 +73,11 @@ class ScheduledDeps(BaseModel):
     group_id: str | None = Field(default=None)
     """群组/频道 ID"""
     user_id: str | None = Field(default=None)
-    """用户 ID"""
+    """任务创建者，用于授权与审计"""
+    target_user_id: str | None = None
+    """已核验的私聊投递地址"""
+    target_subject: str | None = None
+    """私聊目标的持久化身份，与投递地址可能不同"""
     schedule_id: int | str | None = Field(default=None)
     """定时任务/调度任务 ID"""
     platform: str | None = Field(default=None)
@@ -247,6 +251,24 @@ class RunContext(Generic[AgentDepsT]):
             return run.caller.user_id
         return ContextUtils.extract_user_id(self.deps)
 
+    @property
+    def is_scheduled(self) -> bool:
+        """是否为主动任务或由其委派的调用。"""
+        return (
+            self.run.source == "task"
+            or getattr(self.deps, "schedule_id", None) is not None
+        )
+
+    def get_recipient_id(self) -> str | None:
+        """取私聊收件地址，后台任务不以创建者作为默认收件人。"""
+        if self.get_group_id():
+            return None
+        if self.is_scheduled:
+            if not getattr(self.deps, "target_subject", None):
+                return None
+            return getattr(self.deps, "target_user_id", None)
+        return self.get_user_id()
+
     def get_group_id(self) -> str | None:
         """安全提取当前触发任务的群组 ID（私聊则为 None）"""
         if (run := getattr(self, "run", None)) and run.caller:
@@ -256,6 +278,20 @@ class RunContext(Generic[AgentDepsT]):
     def get_platform(self) -> str:
         """安全提取当前连接的适配器平台标识"""
         return ContextUtils.extract_platform(self.deps)
+
+    @property
+    def tool_output_limit(self) -> int:
+        """本轮执行端单条工具文本的字符上限，0 表示不限制。"""
+        if "_dsh_binding" in self.state:
+            from .dsh_tools import RESULT_LIMIT, TEXT_LIMIT
+
+            bridge = self.state.get("_dsh_chat_tools")
+            remaining = RESULT_LIMIT - getattr(bridge, "result_bytes", 0)
+            # 按 UTF-8 最多四字节预留空间；0 代表不限，耗尽时不能返回 0。
+            return max(1, min(TEXT_LIMIT, remaining // 4))
+        from zhenxun.services.ai.config import get_llm_config
+
+        return get_llm_config().agent_settings.tool_output_max_chars
 
     @property
     def prepare_chat_reminders(self) -> bool:

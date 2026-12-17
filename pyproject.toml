@@ -1,6 +1,6 @@
 [project]
 name = "zhenxun-bot"
-version = "0.2.60"
+dynamic = ["version"]
 description = "基于 Nonebot2 和 go-cqhttp 开发，以 postgresql 作为数据库，非常可爱的绪山真寻bot"
 authors = [{ name = "HibiKier", email = "775757368@qq.com" }]
 license = { text = "AGPL-3.0" }
@@ -75,10 +75,15 @@ dev = [
     "pre-commit>=4.0.0,<5.0.0",
 ]
 
+[tool.hatch.version]
+path = "__version__"
+pattern = '^__version__:\s*[vV]?(?P<version>\d+\.\d+\.\d+)(?:-[\w.+-]+)?\s*$'
+
 [tool.hatch.build.targets.wheel]
 packages = ["zhenxun"]
 
 [tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "__version__" }]
 
 [[tool.uv.index]]
 name = "tuna"

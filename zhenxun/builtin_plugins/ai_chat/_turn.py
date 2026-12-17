@@ -76,7 +76,7 @@ class ChatTurn:
         self.delivery = DeliveryResult()
         self.reply_kind = "skipped"
         self.target = delivery_target(
-            context.get_bot(), context.get_group_id(), context.get_user_id()
+            context.get_bot(), context.get_group_id(), context.get_recipient_id()
         )
         self._task: asyncio.Task | None = None
         context.run.history_metadata = {
@@ -149,6 +149,14 @@ class ChatTurn:
             self.reply_kind = "tool_reply"
             return None
         if (reply := parse_silent(text)) and issue != "output_blocked":
+            from ._attachments import split_declaration
+
+            body, declaration = split_declaration(reply)
+            if declaration is not None:
+                run.operations.setdefault(
+                    "attachment", {"status": "unsupported", "notice_only": not body}
+                )
+                reply = f"{body}\n\n（当前会话不支持发送附件。）".strip()
             self.reply_kind = "answer"
             return reply
         if self.tool_texts:
@@ -193,9 +201,24 @@ class ChatTurn:
         if attachment := operations.get("attachment"):
             report["attachment"] = dict(attachment)
         record = operations.get("deliveries", {}).get(self.target)
+        if record and record.get("search_hint"):
+            report["search_hint"] = dict(record["search_hint"])
         records = [record] if record else []
         entries = [entry for record in records for entry in record["entries"]]
+        if record and record.get("media_issues"):
+            report["media_issues"] = [
+                {"input_segment": epoch, "media": label, "reason": reason}
+                for (epoch, label), reason in record["media_issues"].items()
+            ]
         if self.source in {"qq", "interject", "task"}:
+            state = self.context.state
+            report["stickers"] = {
+                "candidates": len(state.get("_sticker_candidates", {})),
+                "found": len(state.get("_sticker_found", {})),
+                "sent": (record or {}).get("sticker_ids", []),
+                "issues": (record or {}).get("sticker_issues", []),
+                "only": bool(state.get("_sticker_only")),
+            }
             report["attempted"] = bool(
                 self.delivery.attempted
                 or entries
@@ -210,13 +233,20 @@ class ChatTurn:
         )
         failed = (
             (bool(error) and not final_sent)
-            or any(record["failed"] for record in records)
+            or bool(report.get("media_issues"))
+            or bool(attachment and attachment.get("status") != "sent")
+            or any(
+                record["failed"] or record.get("sticker_partial") for record in records
+            )
             or report["status"] in {"failed", "partial"}
         )
         if report["uncertain"]:
             report["status"] = "partial" if report["text"] else "unknown"
         elif failed:
-            report["status"] = "partial" if report["text"] else report["status"]
+            if report["text"]:
+                report["status"] = "partial"
+            elif report.get("media_issues") or attachment:
+                report["status"] = "failed"
         elif report["text"]:
             report["status"] = "sent"
         if entries:
@@ -261,6 +291,7 @@ class ChatTurn:
             self.tool_texts
             or (
                 self.reply_kind == "answer"
+                and not (attachment and attachment.get("notice_only"))
                 and (
                     self.delivery.parts or self.context.state.get("_chat_sticker_sent")
                 )
@@ -307,8 +338,8 @@ class ChatTurn:
         from zhenxun.services.ai.core.exceptions import LLMException
 
         from ._data_source import AIChatManager
-        from ._reply import send_reply
-        from ._stickers import send_marked, split_sticker
+        from ._reply import collection_reply, send_reply
+        from ._stickers import split_sticker, sticker_issue
 
         self.result = value
         context, delivery = self.context, self.delivery
@@ -319,6 +350,12 @@ class ChatTurn:
                 await check()
         record = context.run.operations.get("deliveries", {}).get(self.target, {})
         if context.run.reply_control and context.run.reply_control.closed:
+            from ._send import REPLY_CLOSED
+
+            if value and (tail := parse_silent(str(value.output or ""))):
+                _, skipped = split_sticker(tail)
+                if skipped is not None and skipped not in record.get("sticker_ids", ()):
+                    sticker_issue(context, skipped, REPLY_CLOSED)
             self.reply_kind = "tool_reply"
             delivery.status = "skipped"
             return
@@ -359,6 +396,8 @@ class ChatTurn:
             delivery.status = "skipped"
             return
         attachment = context.state.pop("_qq_attachment", None)
+        if context.state.get("_sticker_only"):
+            attachment = None
         if context.run.operations.get("attachment", {}).get("name") and not attachment:
             return
         reply = self.resolve_reply(value)
@@ -375,6 +414,13 @@ class ChatTurn:
         sticker_id = None
         if reply:
             reply, sticker_id = split_sticker(reply)
+            reply = (
+                ""
+                if context.state.get("_sticker_only")
+                else collection_reply(context, reply)
+            )
+            if not reply and sticker_id is None and not directed:
+                self.reply_kind = "tool_reply" if self.tool_texts else "silent"
         if attachment and reply == f"[附件：{attachment[0]}]":
             reply = ""
         if reply:
@@ -393,13 +439,35 @@ class ChatTurn:
                 self.reply_kind = "answer"
             elif not reply:
                 self.reply_kind = "failure"
+        if sticker_id is not None:
+            await self.reply_sticker(sticker_id)
+        if not directed and delivery.status == "skipped":
+            record = context.run.operations.get("deliveries", {}).get(self.target, {})
+            if (
+                record.get("attempted")
+                and not record.get("entries")
+                and (issues := record.get("sticker_issues"))
+            ):
+                self.reply_kind = "failure"
+                delivery.status, delivery.error = "failed", issues[-1]["reason"]
+
+    async def reply_sticker(self, sticker_id: int) -> None:
+        """正文确认或去重后独立投递表情，保留文字成功、表情失败的部分回执。"""
+        from ._stickers import send_marked, sticker_issue
+
+        delivery = self.delivery
+        if delivery.status not in {"sent", "skipped"}:
+            sticker_issue(self.context, sticker_id, "正文投递未完成，不再补发表情。")
             return
-        if sticker_id is not None and delivery.status in {"sent", "skipped"}:
-            if check := context.state.get("_chat_delivery_check"):
-                await check()
-            if await send_marked(context, sticker_id) is None:
-                context.state["_chat_sticker_sent"] = True
-                delivery.status = "sent"
+        if check := self.context.state.get("_chat_delivery_check"):
+            await check()
+        reason = await send_marked(self.context, sticker_id)
+        if reason is None:
+            delivery.status = "sent"
+        elif delivery.parts or self.tool_texts:
+            delivery.status, delivery.error = "partial", reason
+        elif self.source != "interject":
+            delivery.status, delivery.error = "failed", reason
 
     async def settle(
         self, error: BaseException | None = None, after: AfterSettle | None = None
