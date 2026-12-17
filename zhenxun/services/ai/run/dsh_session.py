@@ -152,13 +152,14 @@ def view(binding: AIDshBinding) -> dict:
             "boot": extra.get("boot"),
             "run_id": binding.run_id,
             "request_id": binding.input_id,
+            "sdk_run_id": extra.get("sdk_run_id"),
             "submission": SUBMISSIONS.get(binding.phase or "", "unknown"),
             "input_id": extra.get("source_input"),
         }
         if binding.run_id
         else None,
     }
-    for key in ("workspace", "boot", "source_input"):
+    for key in ("workspace", "boot", "source_input", "sdk_run_id"):
         item.pop(key, None)
     return item
 
@@ -181,6 +182,7 @@ def _columns(item: dict, changes: dict) -> tuple[dict, dict]:
             )
             extra["boot"] = flight.get("boot")
             extra["source_input"] = flight.get("input_id")
+            extra["sdk_run_id"] = flight.get("sdk_run_id")
         elif key == "permission":
             columns["permission"] = value
         elif key in {"desktop_home", "sdk_home"}:

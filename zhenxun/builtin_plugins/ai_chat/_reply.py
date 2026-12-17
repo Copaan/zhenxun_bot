@@ -251,16 +251,28 @@ def is_long(text: str) -> bool:
     return bool(limit) and len(text) > limit
 
 
-def quote_reply(group_id: str | None) -> bool:
-    """群聊回复是否引用触发消息（REPLY_QUOTE），私聊不引用
+def quote_reply(group_id: str | None, context=None) -> bool:
+    """定向群聊仅在当前答复段的首条消息引用触发消息
 
     参数:
         group_id: 群号，私聊为空
+        context: 运行上下文，准入提示等单次回复可省略
 
     返回:
         bool: 是否引用
     """
-    return bool(group_id) and bool(Config.get_config(MODULE, "REPLY_QUOTE", False))
+    if not group_id or not Config.get_config(MODULE, "REPLY_QUOTE", False):
+        return False
+    if context is None:
+        return True
+    if context.run.source != "qq" or context.state.get("_interjection"):
+        return False
+    control = context.run.reply_control
+    epoch = control.epoch if control else 0
+    return not any(
+        entry.get("reply_epoch", 0) == epoch
+        for entry in delivery_record(context)["entries"]
+    )
 
 
 def split_delay() -> float:
@@ -842,6 +854,10 @@ async def reply_to_event(bot, event, message, *, quote=False, expected=None):
 async def send_to_turn(bot, user_id, group_id, message, context, *, quote=False):
     """QQ 聊天只消费本轮事件的被动回复资格；后台任务只使用显式目标。"""
     if PlatformUtils.get_platform_scope(bot) != "qq_api":
+        if quote and context and not message.has(Reply):
+            address = context.state.get("_chat_address")
+            if address and address.group == group_id and address.message_id:
+                message = UniMessage(Reply(address.message_id)) + message
         return await PlatformUtils.send_message(bot, user_id, group_id, message)
     from zhenxun.adapters.qq_official.bot import send_official_message
     from zhenxun.adapters.qq_official.context import OfficialReplyUnavailable
@@ -982,6 +998,28 @@ def is_silent_marker(text: str) -> bool:
     return text.upper() == "SILENT" or _SILENT.fullmatch(text) is not None
 
 
+def filter_model_reply(context, raw: str) -> tuple[str, bool]:
+    """在写入历史前清理模型输出，区分主动静默、异常格式和安全拦截。"""
+    text, blocked = Safety.filter_output(clean_output(raw))
+    if context.run.operations.get("silent_correction") and not blocked:
+        from ._stickers import split_sticker
+
+        text, _ = split_sticker(text)
+    context.state.pop("_chat_reply_issue", None)
+    if blocked:
+        context.state["_chat_reply_issue"] = "output_blocked"
+    elif raw and (
+        not text
+        or (
+            context.run.source == "qq"
+            and is_silent_marker(text)
+            and not is_silent_marker(raw)
+        )
+    ):
+        context.state["_chat_reply_issue"] = empty_reply_reason(raw)
+    return text, blocked
+
+
 def parse_silent(text: str) -> str | None:
     """解析正文中的沉默令牌，代码示例中的令牌保持原样。"""
     text = clean_output(text)
@@ -1096,10 +1134,9 @@ async def send_reply(
     context=None,
 ) -> DeliveryResult:
     """向当前事件发送回复并返回逐段投递结果；插话不跟随定向回复的引用开关。"""
-    claim = context.state.get("_interjection") if context else None
 
     async def send(message: UniMessage, first: bool) -> bool:
-        quote = first and quote_reply(group_id) and claim is None
+        quote = first and quote_reply(group_id, context)
         qq_api = bool(bot) and PlatformUtils.get_platform_scope(bot) == "qq_api"
         if context and qq_api:
             return await send_to_turn(

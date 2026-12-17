@@ -142,6 +142,8 @@ class _Turn:
     admitted: bool = False
     retries_used: int = 0
     terminal_received: bool = False
+    text_only: bool = False
+    has_actions: bool = False
     stop_confirmation: str = "not_requested"
     revoked: bool = False
     pending: set = field(default_factory=set)
@@ -354,6 +356,34 @@ class _Turn:
             "submission": "not_submitted",
             "input_id": self.context.state.get("_dsh_input_id"),
         }
+
+    def can_continue(self) -> bool:
+        """只在托管聊天的单条答复已确认结束、未调用工具且无在途交互时允许续答。"""
+        flight = self.binding.get("inflight") or {}
+        bridge = self.context.state.get("_dsh_chat_tools")
+        return (
+            self.binding.get("mode") == "chat"
+            and not self.binding.get("native")
+            and bool(self.binding.get("created"))
+            and not self.binding.get("quarantined")
+            and not self.text_only
+            and self.admitted
+            and self.terminal_received
+            and self.revoked
+            and bool(self.proof)
+            and len(self.responses) == 1
+            and not self.has_actions
+            and not self.calls
+            and not self.pending
+            and not self.event_ids
+            and not self.bridge_tasks
+            and not (bridge and bridge.receipts)
+            and not self.context.run.operations.get("dsh", {}).get("asked")
+            and flight.get("boot") == BOOT_ID
+            and flight.get("run_id") == self.context.run.run_id
+            and flight.get("request_id") == self.request_id
+            and flight.get("submission") == "accepted"
+        )
 
     def finish(self, outcome: str) -> tuple[str, UsageInfo, str]:
         """按远端报告的结束原因给出本轮结果，远端明确报告未完成时按失败处理
@@ -901,6 +931,8 @@ class DshRuntime:
         if check is None or await check() != binding["mode"]:
             raise DshUnavailable("DSH 模式或当前授权已变化")
         name = payload.get("tool")
+        if name and turn.text_only:
+            raise DshUnavailable("本次续答未授权工具。")
         if name == "web_search":
             from zhenxun.services.ai.config import get_llm_config
 
@@ -1260,6 +1292,65 @@ class DshRuntime:
         return wanted
 
     @classmethod
+    async def text_follow_up(cls, previous: _Turn) -> _Turn:
+        """在同一会话和时限内签发无工具的续答请求，独立核对收据并累计用量。"""
+        from .dsh_control import Foreground
+
+        context, binding = previous.context, previous.binding
+        run = context.run
+        client: Any = previous.client
+        if cls._turns.get(run.run_id) is not previous or not previous.can_continue():
+            raise DshUnavailable("无法确认上一请求已安全结束，未提交续答。")
+        PermissionUtils.ensure_current(context)
+        turn = _Turn(
+            context,
+            binding,
+            client,
+            previous.approve,
+            previous.ask,
+            usage=previous.usage,
+            retries_used=previous.retries_used,
+            text_only=True,
+        )
+        flight = turn.inflight()
+        sdk = binding["transport"] == "sdk"
+        if sdk:
+            if client.run_id != run.run_id or not client.message_id:
+                raise DshUnavailable("SDK 上一请求收据不匹配，未提交续答。")
+            receipt = await client.call(
+                "detach", {"run_id": run.run_id, "outcome": "completed"}, timeout=3
+            )
+            if not receipt or receipt.get("detached") is not True:
+                raise DshUnavailable("未确认 SDK 已释放上一请求，未提交续答。")
+            # SDK 用运行号幂等；本地运行不变，续答另用独立的宿主收据。
+            flight["sdk_run_id"] = turn.request_id
+            turn.proof = previous.proof
+        elif (
+            await Foreground.observe(client, "desktop", binding["remote_id"])
+            is not Foreground.IDLE
+        ):
+            raise DshUnavailable("桌面会话已不再空闲，未提交续答。")
+        PermissionUtils.ensure_current(context)
+        await previous.update_binding(inflight=flight)
+        context.state.pop("_dsh_chat_tools", None)
+        context.state["_dsh_search_source"] = "off"
+        if sdk:
+            client.run_id = turn.request_id
+            client.message_id = None
+        else:
+            turn.write_lease(
+                mode="chat",
+                cwd=str(Path(binding["cwd"]).resolve()),
+                modelSelection=binding.get("model")
+                if binding.get("inherited")
+                else None,
+                expires=time.time() + max(0, run.budget["deadline"] - time.monotonic()),
+            )
+        run.operations["dsh"]["submission"] = "not_submitted"
+        cls._turns[run.run_id] = turn
+        return turn
+
+    @classmethod
     async def prompt(cls, turn: _Turn, content: list[dict]):
         if turn.binding.get("transport") == "sdk":
             return await turn.client.prompt(turn, content)
@@ -1474,6 +1565,8 @@ class DshRuntime:
                         if isinstance(t, dict) and isinstance(t.get("name"), str)
                     }
                 )[:512]
+            else:
+                info.pop("model_tools", None)
         elif kind == "request/context":
             info = turn.context.run.operations.setdefault("dsh", {})
             model = turn.binding.get("model") or {}
@@ -1536,6 +1629,7 @@ class DshRuntime:
                     }
                 )
         elif kind == "tool/result":
+            turn.has_actions = True
             message = data.get("message") or {}
             call_id = str(message.get("toolCallId") or "")
             if call_id in tools:
@@ -1569,6 +1663,11 @@ class DshRuntime:
             DshRuntime.record_settlement(turn, event)
         if kind == "assistant/message":
             message = data.get("message") or {}
+            if any(
+                part.get("type") not in {"text", "reasoning", "thinking"}
+                for part in message.get("content") or []
+            ):
+                turn.has_actions = True
             message_id = message.get("id")
             if not message_id:
                 return None

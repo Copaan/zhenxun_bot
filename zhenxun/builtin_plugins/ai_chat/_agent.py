@@ -122,18 +122,12 @@ class ReplyCapability(AbstractCapability):
     async def wrap_model_request(
         self, context, llm_context, handler: WrapModelRequestHandler
     ):
-        from ._reply import clean_output, empty_reply_reason
-        from ._safety import Safety
+        from ._reply import filter_model_reply
 
         response = await handler(llm_context)
         parts = response.content_parts
         text = "".join(p.text for p in parts if isinstance(p, TextPart))
-        safe, blocked = Safety.filter_output(clean_output(text))
-        context.state.pop("_chat_reply_issue", None)
-        if blocked:
-            context.state["_chat_reply_issue"] = "output_blocked"
-        elif text and not safe:
-            context.state["_chat_reply_issue"] = empty_reply_reason(text)
+        safe, _ = filter_model_reply(context, text)
         response.content_parts = ([TextPart(text=safe)] if safe else []) + [
             p for p in parts if not isinstance(p, TextPart)
         ]

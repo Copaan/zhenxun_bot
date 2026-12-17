@@ -198,6 +198,8 @@ class ChatTurn:
         """
         report = self.delivery.as_dict()
         operations = self.context.run.operations
+        if operations.get("silent_correction"):
+            report["silent_correction"] = True
         if attachment := operations.get("attachment"):
             report["attachment"] = dict(attachment)
         record = operations.get("deliveries", {}).get(self.target)

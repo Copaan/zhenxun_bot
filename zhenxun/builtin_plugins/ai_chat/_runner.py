@@ -371,7 +371,7 @@ async def _run_dsh(
     from zhenxun.services.ai.run.hitl import HITLController
 
     from ._attachments import collect_export, export_instruction, export_slot
-    from ._reply import clean_output, empty_reply_reason
+    from ._reply import filter_model_reply, is_silent_marker
     from ._safety import Safety
 
     session_id = context.session_id or ""
@@ -424,6 +424,9 @@ async def _run_dsh(
             DshRuntime.extend(remote, paused)
 
     async def ask(question: str, approval: bool = False) -> str:
+        if remote and remote.text_only:
+            raise LLMException("纯文字续答不接受额外交互。")
+        context.run.operations.setdefault("dsh", {})["asked"] = True
         with pause_deadline(context, resume):
             if callback := context.state.get("_dsh_ask"):
                 return await callback(question, approval)
@@ -608,7 +611,7 @@ async def _run_dsh(
                 blocks.extend(history_blocks)
                 if not binding.get("native"):
                     blocks.append({"type": "text", "text": _time_prompt(context)})
-                    if hint := context.run.dynamic_prompts.get("proactive"):
+                    if hint := context.run.dynamic_prompts.get("chat_mode"):
                         blocks.append({"type": "text", "text": hint})
                 blocks += input_blocks
                 reminders = [
@@ -679,12 +682,30 @@ async def _run_dsh(
                         await backend.add_messages(session_id, [user_message])
                     raw, usage, reason = await DshRuntime.prompt(remote, blocks)
                     remote.revoked = True
+                    text, blocked = filter_model_reply(context, raw)
+                    control = context.run.reply_control
+                    if (
+                        control
+                        and not blocked
+                        and reason == "completed"
+                        and is_silent_marker(raw)
+                        and remote.can_continue()
+                        and (hint := await control.correction_prompt(context, text))
+                    ):
+                        if agent_runner() != "dsh" or dsh_settings() != settings:
+                            raise LLMException("执行器配置已变化，未提交续答。")
+                        correction = [{"type": "text", "text": hint}]
+                        fit_input(correction, [], [], binding)
+                        remote = await DshRuntime.text_follow_up(remote)
+                        PermissionUtils.ensure_current(context)
+                        raw, usage, reason = await DshRuntime.prompt(remote, correction)
+                        remote.revoked = True
+                        text, blocked = filter_model_reply(context, raw)
                     await DshRuntime.save_calls(remote)
                     await session_manager.phase(context, "delivering")
                     diagnostics = context.run.operations.setdefault("dsh", {})
                     diagnostics["bridge_calls"] = len(bridge.receipts)
                     diagnostics["end_reason"] = reason
-                    text, blocked = Safety.filter_output(clean_output(raw))
                     diagnostics["raw_chars"] = len(raw)
                     diagnostics["filtered_chars"] = len(text)
                     if slot and not blocked:
@@ -696,10 +717,6 @@ async def _run_dsh(
                         "chat_final": True,
                     }
                     await backend.add_messages(session_id, [assistant])
-                if blocked:
-                    context.state["_chat_reply_issue"] = "output_blocked"
-                elif not text and raw:
-                    context.state["_chat_reply_issue"] = empty_reply_reason(raw)
                 result = AgentRunResult(output=text, usage=usage)
             except BaseException as error:
                 from zhenxun.services.ai.run.dsh_desktop import DshUnavailable

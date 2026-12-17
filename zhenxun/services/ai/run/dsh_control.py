@@ -447,6 +447,7 @@ class DshControl:
                 value["revision"],
                 flight.get("run_id"),
                 flight.get("request_id"),
+                flight.get("sdk_run_id"),
             )
 
         expected = receipt(item)
@@ -478,7 +479,10 @@ class DshControl:
             if settings.transport == "sdk":
                 result = await client.call(
                     "stop_run",
-                    {"run_id": inflight["run_id"], "session_id": item["remote_id"]},
+                    {
+                        "run_id": inflight.get("sdk_run_id") or inflight["run_id"],
+                        "session_id": item["remote_id"],
+                    },
                     timeout=10,
                 )
             else:

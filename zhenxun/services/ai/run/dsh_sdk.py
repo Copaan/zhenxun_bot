@@ -275,6 +275,10 @@ class SdkClient:
     @classmethod
     def credentials(cls, settings) -> dict:
         """从已配置的提供商取密钥与接口地址，支持官方 DeepSeek 与自定义兼容代理。"""
+        from zhenxun.services.ai.llm.manager import get_profile
+
+        from .dsh_sdk_host import SDK_API_BASE, VISION_ALIAS
+
         eligible = [
             p
             for p in eligible_providers()
@@ -305,10 +309,18 @@ class SdkClient:
                 "未找到 SDK 程序，请在「DSH 设置」中安装 SDK 或填写自定义程序路径"
                 "（不会自动退回桌面端）。"
             )
+        api_base = sdk_api_base(provider.base_url)
         return {
             "bin": str(Path(executable).expanduser().resolve()),
             "api_key": provider.api_keys[0],
-            "api_base": sdk_api_base(provider.base_url),
+            "api_base": api_base,
+            "vision_alias": api_base == SDK_API_BASE
+            and any(
+                m.enabled
+                and m.name == VISION_ALIAS
+                and get_profile(provider, m).accepts_input("image")
+                for m in provider.models
+            ),
             "model": model,
             "thinking": settings.sdk_thinking,
             "permission": settings.permission,
@@ -569,6 +581,8 @@ class SdkClient:
             if closed():
                 raise DshUnavailable("Bot 正在关闭，未接纳新运行。")
             parameters = cls.credentials(settings)
+            if mode != "chat":
+                parameters.pop("vision_alias", None)
             try:
                 client = await cls.open(settings, mode)
             except DshUnavailable:

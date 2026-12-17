@@ -22,7 +22,14 @@ from zhenxun.utils.platform import PlatformUtils
 
 from ._buffer import ChatBuffer, ChatLine
 from ._data_source import MODULE
-from ._reply import DeliveryResult, clean_markdown, collection_reply, parse_silent
+from ._reply import (
+    DeliveryResult,
+    clean_markdown,
+    collection_reply,
+    is_silent_marker,
+    parse_silent,
+    quote_reply,
+)
 from ._safety import Safety, prune
 from ._tools import GroupHistory, _message_id
 
@@ -92,6 +99,10 @@ class Scene:
             and (self.group_id or self.user_id or "").isdigit()
         )
 
+    def can_select_quote(self, context: RunContext) -> bool:
+        """定向对话由投递端决定是否引用触发消息，工具不能另选目标。"""
+        return bool(self.group_id) and context.run.source in {"interject", "task"}
+
     async def quote_id(
         self, value: str, context: RunContext | None = None
     ) -> str | ToolResult:
@@ -101,6 +112,8 @@ class Scene:
         message_id = _message_id(self.bot, value)
         if not self.group_id or not message_id:
             return ToolResult(output="只能引用当前群里的消息。").as_error()
+        if context and not self.can_select_quote(context):
+            return ""
         claim = context.state.get("_interjection") if context else None
         if claim:
             if not claim.candidate(message_id):
@@ -242,6 +255,52 @@ class ReplyCompletion:
         self.epoch += 1
         self.closed = False
 
+    async def correction_prompt(self, context: RunContext, text: str) -> str | None:
+        """仅为未执行工具、未尝试投递的定向根请求提供一次静默纠正。"""
+        if not is_silent_marker(text):
+            return None
+        run = context.run
+        ops = run.operations
+        if (
+            run.source != "qq"
+            or not run.caller
+            or run.caller.source != "qq"
+            or not context.state.get("_chat_address")
+            or context.state.get("_interjection")
+            or self.closed
+            or self.epoch
+            or context.state.get("_chat_reply_issue")
+            or context.state.get("_personal_scene")
+            or context.state.get("_qq_attachment")
+            or any(
+                ops.get(key)
+                for key in (
+                    "silent_correction",
+                    "interruption",
+                    "deliveries",
+                    "tool_calls",
+                    "dsh_tools",
+                    "uncertain_tools",
+                    "children",
+                    "attachment",
+                )
+            )
+            or self.check(context)
+        ):
+            return None
+        from zhenxun.services.ai.utils.runtime import PermissionUtils
+
+        PermissionUtils.ensure_current(context)
+        if check := context.state.get("_chat_delivery_check"):
+            await check()
+        PermissionUtils.ensure_current(context)
+        ops["silent_correction"] = True
+        return (
+            "本轮是用户直接提问，不是旁听。请纠正刚才的静默判断，"
+            "根据用户当前消息和引用资料直接给出文字答复。看不清或信息不足时简短追问。"
+            "不要调用工具、发送表情或输出静默标记。"
+        )
+
     @staticmethod
     def terminal(call) -> bool:
         """由可信工具元数据和已校验参数识别结束动作。"""
@@ -254,7 +313,7 @@ class ReplyCompletion:
         """核对目标、根归属、当前收据及在途子任务。"""
         from zhenxun.services.ai.run.session import session_manager
 
-        from ._reply import delivery_record, delivery_target
+        from ._reply import delivery_target
 
         if context.run.run_id != self.run_id or context.run.parent_run_id:
             return "子代理只能提交中途内容，由父任务确认答复结束。"
@@ -262,8 +321,8 @@ class ReplyCompletion:
             context.get_bot(), context.get_group_id(), context.get_recipient_id()
         ):
             return "答复目标与当前运行不一致。"
-        record = delivery_record(context, self.target)
-        if record["uncertain"] or record["failed"]:
+        record = context.run.operations.get("deliveries", {}).get(self.target, {})
+        if record.get("uncertain") or record.get("failed"):
             return "本轮有未完整确认的发送，不能声明答复已完成。"
         export_path = context.state.get("_attachment_export_path")
         try:
@@ -404,7 +463,12 @@ async def deliver_tool_message(
 
     async def send(payload, first):
         return await send_to_turn(
-            scene.bot, scene.user_id, scene.group_id, payload, context
+            scene.bot,
+            scene.user_id,
+            scene.group_id,
+            payload,
+            context,
+            quote=first and not notice and quote_reply(scene.group_id, context),
         )
 
     return await _deliver(
@@ -490,7 +554,8 @@ class QQSendToolkit(BaseToolkit):
         if send_enabled:
             group = bool(scene and scene.group_id)
             mention = bool(group and scene and scene.numeric_qq)
-            address = "第一条可用 reply_to 引用本群消息。" if group else ""
+            select_quote = bool(scene and context and scene.can_select_quote(context))
+            address = "第一条可用 reply_to 引用本群消息。" if select_quote else ""
             if group and context and context.run.source == "interject":
                 address = (
                     "接最新一句通常不引用。跨消息或多话题时用 send_message 的 reply_to "
@@ -514,7 +579,7 @@ class QQSendToolkit(BaseToolkit):
                 props = dict(definition.parameters.get("properties", {}))
                 if not mention:
                     props.pop("at", None)
-                if not group:
+                if not select_quote:
                     props.pop("reply_to", None)
                 if child:
                     props["purpose"] = {"type": "string", "enum": ["progress"]}
@@ -715,7 +780,12 @@ class QQSendToolkit(BaseToolkit):
 
         async def send(message, first):
             return await send_to_turn(
-                scene.bot, scene.user_id, scene.group_id, message, context
+                scene.bot,
+                scene.user_id,
+                scene.group_id,
+                message,
+                context,
+                quote=first and quote_reply(scene.group_id, context),
             )
 
         result = DeliveryResult()

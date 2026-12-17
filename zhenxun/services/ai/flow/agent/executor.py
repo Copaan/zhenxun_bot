@@ -14,6 +14,7 @@ from zhenxun.services.ai.core.messages import (
     ChatResponse,
     LLMMessage,
     TextPart,
+    ThoughtPart,
     ToolReturnPart,
 )
 from zhenxun.services.ai.core.models import LLMContext
@@ -95,6 +96,8 @@ class AgentExecutor:
                 if control and control.closed and not run.parent_run_id:
                     self._finish(state, resources, "")
             else:
+                if cycle == 0 and remaining > 1 and run.reply_control:
+                    await self._correct_reply(state, resources)
                 self._finish(state, resources, state.current_response.text)
             if state.is_finished:
                 assert state.pending_result is not None
@@ -102,6 +105,42 @@ class AgentExecutor:
             cycle = 0 if state.should_reset_cycle else cycle + 1
             state.should_reset_cycle = False
         return await self._fallback(state, resources)
+
+    async def _correct_reply(self, state: AgentState, resources: AgentRunResources):
+        """按入口的答复策略在原预算内纠正一次纯文本输出，不重跑工具或写入中间答复。"""
+        context = resources.run_context
+        run = context.run
+        response = state.current_response
+        if (
+            run.parent_run_id
+            or not response
+            or response.parsed_obj is not None
+            or response.grounding_metadata
+            or any(
+                not isinstance(part, TextPart | ThoughtPart)
+                for part in response.content_parts
+            )
+            or context.session.shared_state.get("__global_cycle_count__", 0)
+            >= get_llm_config().agent_settings.global_max_cycles
+        ):
+            return
+        hint = await run.reply_control.correction_prompt(context, response.text)
+        if not hint:
+            return
+        run.messages.pop()
+        self._refresh_tools(state, context, summary=True)
+        state.reminders = [
+            text
+            for text in state.reminders
+            if text not in state._tool_reminders.values()
+        ]
+        state.current_response = await self._invoke_and_record(
+            state,
+            resources,
+            [*self._request_messages(state, context), LLMMessage.user(hint)],
+            [],
+            tool_choice="none",
+        )
 
     @staticmethod
     def _refresh_tools(

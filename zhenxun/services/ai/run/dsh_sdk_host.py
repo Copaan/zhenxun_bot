@@ -22,7 +22,8 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 22
+SDK_CONNECTION_REVISION = 23
+VISION_ALIAS = "deepseek-v4-flash-vision-exp"
 
 
 class RpcRejected(ValueError):
@@ -156,6 +157,7 @@ class Worker:
         self.credential_hash = None
         self.defaults = None
         self.api_base = None
+        self.vision_alias = False
         self._http: httpx.AsyncClient | None = None
 
     def outdated(self, params, permission):
@@ -173,6 +175,7 @@ class Worker:
             (self.mode == "agent" and self.permission != permission)
             or self.runtime_identity not in {None, str(Path(params["bin"]).resolve())}
             or self.api_base not in {None, target_api_base}
+            or self.vision_alias != bool(params.get("vision_alias"))
             or self.credential_hash
             not in {None, hashlib.sha256(params["api_key"].encode()).hexdigest()}
         )
@@ -377,6 +380,21 @@ class Worker:
             {"id": "bash-sandbox", "config": SHELL_TIMEOUT},
             {"id": "pwsh-sandbox", "config": SHELL_TIMEOUT},
         ]
+        self.vision_alias = bool(params.get("vision_alias"))
+        if self.vision_alias:
+            # SDK 对目录外名称只发占位文本。显式目录会替换默认项，保留两款内置模型。
+            models = [
+                {
+                    "id": "deepseek-flash",
+                    "contextWindow": 1_048_576,
+                    "inputModalities": ["text", "image"],
+                    "systemPromptUpdate": "in-history",
+                    "toolUpdate": "addition-only",
+                },
+                {"id": "deepseek-v4-pro", "contextWindow": 1_048_576},
+                {"id": VISION_ALIAS, "inputModalities": ["text", "image"]},
+            ]
+            patch.append({"id": "llm-deepseek", "config": {"models": models}})
         patch_path = root / "profile.patch.yml"
         patch_path.write_text(
             yaml.safe_dump(patch, allow_unicode=True), encoding="utf8"
@@ -1066,6 +1084,8 @@ class Host:
                 or worker.transport_closed
                 or not worker.version
                 or worker.runtime_identity != str(Path(params["bin"]).resolve())
+                or worker.vision_alias != bool(params.get("vision_alias"))
+                or worker.api_base != (params.get("api_base") or SDK_API_BASE)
                 or (mode == "agent" and worker.permission != params.get("permission"))
                 or not worker.credential_hash
                 or not hmac.compare_digest(

@@ -165,7 +165,7 @@ class StickerToolkit(BaseToolkit):
         payload.tools = [t for t in payload.tools if t.name not in hidden]
         send_tool = next((t for t in payload.tools if t.name == "send_sticker"), None)
         if context and send_tool:
-            if scene and not scene.group_id:
+            if scene and not scene.can_select_quote(context):
                 definition = await send_tool.get_definition(context)
                 definition.description = (
                     "发送本轮候选或搜索结果中的一张表情，不可在最终答复后调用。"
