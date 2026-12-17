@@ -89,7 +89,7 @@ async def _pages():
         )
         version = _digest(
             f"{plugin.module_name}:{id(plugin.module)}:{id(spec)}:"
-            f"{plugin_host.generation}:{profile.policy_revision}:{enabled}"
+            f"{plugin_host.generation}:{enabled}"
         )
         pages[key] = (
             {"key": key, "name": spec["name"].strip(), "enabled": enabled},
