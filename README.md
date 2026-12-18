@@ -58,7 +58,7 @@
 
 “真寻是<strong>[椛椛](https://github.com/FloatTech/ZeroBot-Plugin)</strong>的好朋友！”
 
-🎉 喜欢真寻，于是真寻就来了！🎉
+🎉  喜欢真寻，于是真寻就来了！🎉
 
 本项目符合 [OneBot](https://github.com/howmanybots/onebot) 标准，可基于以下项目与机器人框架/平台进行交互
 
