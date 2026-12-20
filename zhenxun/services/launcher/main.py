@@ -202,18 +202,7 @@ class Launcher:
         with scope:
             from zhenxun.services.nonebot_store.runtime import recovery_required
 
-            if (
-                pending
-                and pending["state"] == "awaiting_orm"
-                and restore_tasks.cancellation_requested(pending)
-            ):
-                restore_tasks.save(pending, state="failed_import", error="canceled")
-                restore.rollback_after_stop(pending)
-                pending = restore_tasks.load()
-            if (
-                not recovery_required()
-                or (pending and pending["state"] == "awaiting_orm")
-            ) and (
+            if not recovery_required() and (
                 not pending
                 or pending["state"]
                 not in {
@@ -224,18 +213,9 @@ class Launcher:
             ):
                 await self.transactions.apply()
             pending = restore_tasks.load()
-            if pending and pending["state"] in {"importing", "awaiting_orm"}:
+            if pending and pending["state"] == "importing":
                 try:
-                    if not restore.defer_for_manual_orm(pending):
-                        restore.dependency_ready(pending)
-                        if pending["state"] == "awaiting_orm":
-                            restore_tasks.save(
-                                pending,
-                                state="importing",
-                                error=None,
-                                error_code=None,
-                                error_detail=None,
-                            )
+                    restore.dependency_ready(pending)
                 except Exception as error:
                     restore_tasks.save(pending, state="failed_import", error=str(error))
                     restore.rollback_after_stop(pending)

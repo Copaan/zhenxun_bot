@@ -18,7 +18,6 @@ from typing import Any
 from urllib.parse import quote
 
 from dotenv import dotenv_values
-import httpx
 from packaging.markers import InvalidMarker, Marker, default_environment
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
@@ -50,29 +49,11 @@ IMMUTABLE_PACKAGES = frozenset(
         "nonebot2",
         "nonebot-adapter-onebot",
         "nonebot-adapter-qq",
-        "nonebot-plugin-alconna",
-        "arclet-alconna",
-        "arclet-alconna-tools",
-        "nepattern",
-        "tarina",
-        "nonebot-plugin-apscheduler",
-        "nonebot-plugin-session",
-        "nonebot-plugin-uninfo",
-        "nonebot-plugin-waiter",
         "pydantic",
         "pydantic-core",
-        "pydantic-settings",
         "fastapi",
         "starlette",
-        "uvicorn",
         "tortoise-orm",
-        "pypika-tortoise",
-        "aiosqlite",
-        "asyncpg",
-        "aiomysql",
-        "pymysql",
-        "redis",
-        "aiocache",
     }
 )
 # 本体代码在 pyproject 声明的整个版本范围内都兼容的包，依赖层可在范围内改用更低版本
@@ -362,20 +343,18 @@ def shared_dependencies() -> dict[str, str]:
 def dependency_floors() -> dict[str, str]:
     """解析依赖层时本体可变依赖的版本约束
 
-    一般不低于锁定版本；RANGE_PACKAGES 中的包限定在 pyproject 声明的范围内，插件
-    需要时可以改用范围内更低的版本。
+    按 pyproject.toml 声明的兼容范围约束本体可变依赖，避免因锁文件补丁版本
+    抬高下限而拦截兼容插件。
 
     返回:
         dict[str, str]: 包名 -> 版本约束，如 ">=1.2.0"
     """
     requirements = _project_requirement_map()
-    floors = {}
-    for name, version in shared_dependencies().items():
+    floors: dict[str, str] = {}
+    for name in shared_dependencies():
         requirement = requirements.get(name)
-        if name in RANGE_PACKAGES and requirement and requirement.specifier:
+        if requirement and requirement.specifier:
             floors[name] = str(requirement.specifier)
-        else:
-            floors[name] = f">={version}"
     return floors
 
 
@@ -400,17 +379,49 @@ def project_requirements() -> list[str]:
     return result
 
 
+def _version_compatible_with_project(
+    actual: str | None, requirement: Requirement | None
+) -> bool:
+    """判断已安装版本是否满足 pyproject.toml 声明的兼容范围
+
+    参数:
+        actual: 当前已安装版本
+        requirement: pyproject.toml 中对应的依赖声明
+
+    返回:
+        bool: 是否兼容
+    """
+    if not actual:
+        return False
+    if requirement is None or not requirement.specifier:
+        return True
+    try:
+        return requirement.specifier.contains(Version(str(actual)), prereleases=True)
+    except InvalidVersion:
+        return False
+
+
 def environment_drift() -> list[dict[str, str | None]]:
+    """检查核心包是否缺失或超出 pyproject.toml 声明的兼容范围
+
+    返回:
+        list[dict[str, str | None]]: 不兼容的核心包列表
+    """
     expected = protected_core()
+    requirements = _project_requirement_map()
     current = installed_inventory()
     return [
         {
             "name": name,
-            "expected": version,
+            "expected": str(requirements[name].specifier)
+            if name in requirements and requirements[name].specifier
+            else version,
             "actual": current.get(name),
         }
         for name, version in sorted(expected.items())
-        if current.get(name) != version
+        if not _version_compatible_with_project(
+            current.get(name), requirements.get(name)
+        )
     ]
 
 
@@ -482,7 +493,8 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
 
     for name, expected in sorted(immutable.items()):
         actual = effective.get(name)
-        if actual == expected:
+        requirement = requirements.get(name)
+        if actual == expected or _version_compatible_with_project(actual, requirement):
             continue
         immutable_drift.append(
             {
@@ -491,7 +503,9 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
                 "expected": expected,
                 "actual": actual,
                 "layer": "active_generation" if name in layer else "base",
-                "requirement": f"{name}=={expected}",
+                "requirement": (
+                    str(requirement) if requirement else f"{name}=={expected}"
+                ),
                 "kind": _version_relation(actual, expected),
             }
         )
@@ -677,6 +691,8 @@ async def fetch_pypi_metadata(project: str, version: str) -> dict[str, Any]:
     # 延迟导入：nonebot_store 要保证"被 import 时不拉起服务层"。
     # 模块级 import 会经 runtime.py 把 zhenxun.services 带进 sys.modules，
     # 破坏 launcher 的导入隔离（见 tests/test_launcher_import_safety.py）。
+    import httpx
+
     from zhenxun.services.network_proxy import ManagedAsyncClient
 
     safe_project = quote(project, safe="-._")
@@ -1183,9 +1199,25 @@ async def _diagnose_failure(
         allow_build=allow_build,
         floors=dependency_floors(),
     )
+    blockers: list[dict[str, Any]] = []
+    if snapshot is not None:
+        from .environment import identify_conflict_blockers
+
+        requested_names = {canonicalize_name(Requirement(raw).name) for raw in requests}
+        blockers = identify_conflict_blockers(
+            snapshot, detail or "", requested_names=requested_names
+        )
     if core is not None:
-        return DependencyAnalysisError("third_party_dependency_conflict", detail)
-    return DependencyAnalysisError("project_dependency_conflict", core_error or detail)
+        return DependencyAnalysisError(
+            "third_party_dependency_conflict",
+            detail,
+            details={"conflict_blockers": blockers} if blockers else None,
+        )
+    return DependencyAnalysisError(
+        "project_dependency_conflict",
+        core_error or detail,
+        details={"conflict_blockers": blockers} if blockers else None,
+    )
 
 
 async def resolve_layer(
@@ -1195,7 +1227,7 @@ async def resolve_layer(
     manifest: dict[str, Any],
     sources: dict[str, list[str]] | None = None,
     replaced: frozenset[str] = frozenset(),
-    allow_build: bool = False,
+    allow_build: bool = True,
     restore: bool = False,
     preferences: dict[str, str] | None = None,
     invalid_code: str = "dependency_resolution_failed",
@@ -1204,19 +1236,17 @@ async def resolve_layer(
 
     从请求的包出发解析，新解析到的包连同其他来源（本体、NoneBot 插件、真寻商店
     插件、手动依赖、已安装包）对它们的声明一起加入下一轮，直到不再出现新包。
-    核心不可变包与已安装的 ORM 包固定版本，其余本体依赖按 dependency_floors 约束，
-    当前版本优先保留（RANGE_PACKAGES 优先使用本体版本）；请求之外的包在必要时也会
-    变化，作为连带变化列出。
-    解析失败且放开 ORM 固定后会改变已安装的 ORM 包时，提示需在控制台操作。
+    核心不可变包保持当前兼容版本，其余本体依赖按 pyproject.toml 兼容范围约束，
+    当前版本优先保留；请求之外的包在必要时也会变化，作为连带变化列出。
 
     参数:
         requests: 本次请求的依赖声明
         snapshot: 当前环境快照
         manifest: 目标清单，其中的依赖来源与依赖层包参与解析
         sources: 真寻商店插件的依赖声明，键为 store_key
-        replaced: 声明不再参与解析的来源（被更新或替换的插件）
+        replaced: 声明不再参与解析的来源（被更新、替换或待卸载的非核心包）
         allow_build: 是否允许构建源码包读取依赖信息
-        restore: 是否为恢复备份，允许改变 ORM 包
+        restore: 是否为恢复备份
         preferences: 当前环境中没有的包优先选用的版本
         invalid_code: 请求自身无法解析时的错误码
 
@@ -1226,7 +1256,7 @@ async def resolve_layer(
             source_build_required 为变化的包是否需要源码构建，diagnostic 为说明
     """
     from .environment import dependency_roots
-    from .policy import ORM_PACKAGES, external_requirements, guard_orm_changes
+    from .policy import external_requirements
 
     def active(values: list[str]) -> list[str]:
         result = []
@@ -1239,12 +1269,19 @@ async def resolve_layer(
     current = snapshot.versions
     base = {name: dist.version for name, dist in snapshot.base.items()}
     core = protected_core()
+    requirements_map = _project_requirement_map()
+    frozen = {
+        name: (
+            current[name]
+            if _version_compatible_with_project(
+                current.get(name), requirements_map.get(name)
+            )
+            else version
+        )
+        for name, version in core.items()
+    }
     floors = dependency_floors()
     packages = deepcopy(manifest.get("packages", {}))
-    frozen = {
-        **({} if restore else {n: current[n] for n in ORM_PACKAGES if n in current}),
-        **core,
-    }
     preferred = {
         **(preferences or {}),
         **current,
@@ -1281,17 +1318,6 @@ async def resolve_layer(
             floors=floors,
         )
         if result is None:
-            if set(frozen) - set(core):
-                relaxed, _ = await _compile(
-                    requirements,
-                    core,
-                    wheels_only=False,
-                    allow_build=allow_build,
-                    preferences=preferred,
-                    floors=floors,
-                )
-                if relaxed is not None:
-                    guard_orm_changes(current, {**current, **relaxed})
             raise await _diagnose_failure(
                 requests,
                 detail,
@@ -1306,14 +1332,17 @@ async def resolve_layer(
             break
         scope |= set(resolved)
     core_changes = [
-        {"name": name, "tier": "immutable_core", "expected": core[name], "to": version}
+        {
+            "name": name,
+            "tier": "immutable_core",
+            "expected": frozen[name],
+            "to": version,
+        }
         for name, version in resolved.items()
-        if name in core and core[name] != version
+        if name in frozen and frozen[name] != version
     ]
     if core_changes:
         raise DependencyAnalysisError("core_dependency_conflict", details=core_changes)
-    if not restore:
-        guard_orm_changes(current, {**current, **resolved})
     for name, version in resolved.items():
         if name in core or name in FORBIDDEN_LAYER_PACKAGES:
             continue
@@ -1357,7 +1386,7 @@ async def solve_install(
     *,
     manifest: dict[str, Any] | None = None,
     prefer_existing: bool = True,
-    allow_build: bool = False,
+    allow_build: bool = True,
 ) -> dict[str, Any]:
     """解析安装 NoneBot 插件后的依赖层
 
@@ -1372,7 +1401,7 @@ async def solve_install(
         dict[str, Any]: 安装计划
     """
     from .environment import capture_environment
-    from .policy import guard_orm_request, retained_conflicts, trial_evidence
+    from .policy import retained_conflicts, trial_evidence
 
     snapshot = capture_environment()
     report = environment_report(snapshot=snapshot)
@@ -1391,10 +1420,6 @@ async def solve_install(
         ),
         *report["incompatible_shared_drift"],
     ]
-    if report["interpreter_mismatch"]:
-        raise DependencyAnalysisError(
-            "interpreter_mismatch", details={"command": "uv run zx"}
-        )
     if blocking_drift:
         raise DependencyAnalysisError(
             "current_environment_dependency_conflict",
@@ -1408,7 +1433,6 @@ async def solve_install(
     manifest = manifest or load_manifest()
     candidate_name = canonicalize_name(str(plugin["project_link"]))
     current = snapshot.versions
-    guard_orm_request({candidate_name}, current)
     overrides, candidate_dependencies = _compatibility_overrides(
         metadata,
         immutable=protected_core(),

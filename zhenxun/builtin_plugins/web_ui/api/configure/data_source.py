@@ -14,7 +14,6 @@ from typing import Any
 from urllib.parse import quote
 
 import psutil
-from redis.asyncio import Redis
 
 from zhenxun.configs.database import (
     DatabaseConnection,
@@ -233,6 +232,8 @@ async def probe_cache(config: CacheConfig) -> ProbeResult:
         )
     if not config.host.strip():
         return _result("error", "redis_host_empty", "Redis 地址不能为空。", started_at)
+    from redis.asyncio import Redis
+
     client = Redis(
         host=config.host.strip(),
         port=config.port,

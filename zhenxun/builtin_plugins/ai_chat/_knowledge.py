@@ -3,15 +3,19 @@
 向量以 float32 BLOB 存在数据库，检索时按库懒加载为内存索引。
 """
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import io
 from pathlib import Path
 import shutil
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-import numpy as np
 from PIL import Image
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from zhenxun.configs.config import Config
 from zhenxun.configs.path_config import DATA_PATH
@@ -187,6 +191,8 @@ class KnowledgeManage:
         """
         if not kb.embedding_model:
             return [None] * len(texts)
+        import numpy as np
+
         from zhenxun.services.ai.llm.api import embed
 
         out: list[bytes | None] = []
@@ -220,6 +226,8 @@ class KnowledgeManage:
         if not embeds_modality(model, "image"):
             return None
         try:
+            import numpy as np
+
             response = await embed(
                 [ImagePart(raw=data)],
                 model=kb.embedding_model,
@@ -545,7 +553,7 @@ class KnowledgeManage:
             doc_id=doc.id,
             seq=seq,
             content=content,
-            tokens=" ".join(tokenize(content)),
+            tokens=" ".join(await asyncio.to_thread(tokenize, content)),
             vector=(await cls._embed(kb, [_titled(doc, content)]))[0],
             image_vector=await cls._image_vector(kb, data),
             image_path=await cls._save_image(kb.id, data),
@@ -775,7 +783,7 @@ class KnowledgeManage:
         top_k = top_k or max(kb.top_k for kb in bases)
         rerank_model = get_default_model("rerank")
         k = max(top_k, RERANK_CANDIDATES) if rerank_model else top_k
-        words = tokenize(query)
+        words = await asyncio.to_thread(tokenize, query)
         notices: list[str] = []
         vectors: dict[tuple, np.ndarray | None] = {}
         raw_hits: list[tuple[Hit, float, float]] = []
@@ -791,6 +799,8 @@ class KnowledgeManage:
                     vectors[key] = None
                 else:
                     try:
+                        import numpy as np
+
                         blob = (await cls._embed(kb, [query], "query"))[0]
                         vectors[key] = (
                             np.frombuffer(blob, dtype=np.float32) if blob else None

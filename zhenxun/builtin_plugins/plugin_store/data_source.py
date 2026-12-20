@@ -967,13 +967,9 @@ class StoreManager:
                     requirement_files,
                     store_key=store_key,
                     plugin_path=local_path,
-                    allow_build=confirm_source_build,
+                    allow_build=True,
                 )
             except DependencyAnalysisError as error:
-                if error.code == "dependency_source_metadata_unavailable":
-                    raise PluginStoreException(
-                        "source_build_confirmation_required"
-                    ) from error
                 diagnostic = error.details or str(error).partition(": ")[2] or None
                 raise PluginStoreException(
                     cls._dependency_error(error),
@@ -987,17 +983,6 @@ class StoreManager:
             dependency_plan=dependency_plan,
             download_source="ali" if selected_source == RepoType.ALIYUN else "git",
         )
-        if result.dependency_changes and dependency_plan.get("source_build_required"):
-            if not confirm_source_build:
-                raise PluginStoreException("source_build_confirmation_required")
-            from zhenxun.services.nonebot_store.dependencies import prebuild_packages
-
-            if failed := await prebuild_packages(result.dependency_packages):
-                for name, error in failed.items():
-                    logger.warning(f"依赖 {name} 源码构建失败: {error}", LOG_COMMAND)
-                raise PluginStoreException(
-                    f"{'、'.join(failed)}: dependency_source_build_failed"
-                )
         candidate = root / "candidate" / local_path.name
         for staged_path, destination_path in deploy_files:
             cls._copy(staged_path, candidate / destination_path.relative_to(local_path))

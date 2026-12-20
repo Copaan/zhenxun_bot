@@ -61,7 +61,11 @@ class LayerBuildError(RuntimeError):
 
 
 def recovery_required() -> bool:
-    """Keep the management surface available while rollback is unconfirmed."""
+    """仅在破坏性切换中断且无法自动回退时进入维护模式
+
+    未切换 active_generation 的 building 残余会在启动应用阶段自动清理回退，
+    不因此阻断正常群聊与插件加载。
+    """
     from zhenxun.services.migration import state as restore_state
     from zhenxun.services.plugin_store.plugin_store_transaction import (
         pending_transaction as source_pending,
@@ -71,7 +75,6 @@ def recovery_required() -> bool:
     try:
         if (pending_transaction() or {}).get("state") in {
             "recovery_required",
-            "building",
             "rolling_back",
         }:
             return True
@@ -84,16 +87,24 @@ def recovery_required() -> bool:
         return bool(
             restore
             and (
-                restore.get("state")
-                in {"recovery_required", "applying", "awaiting_orm"}
+                restore.get("state") in {"recovery_required", "applying"}
                 or (
                     restore.get("record_version") != 2
                     and restore.get("state") not in restore_state.TERMINAL
                 )
             )
         )
-    except (OSError, RuntimeError):
+    except OSError:
+        return False
+    except RuntimeError:
         return True
+
+
+def _python_abi_tag() -> str:
+    """获取当前解释器的首选 wheel ABI 标签，不扫描 site-packages"""
+    from packaging.tags import sys_tags
+
+    return str(next(iter(sys_tags())))
 
 
 def environment_signature() -> dict[str, str]:
@@ -106,8 +117,6 @@ def environment_signature() -> dict[str, str]:
     from importlib import metadata
     import sysconfig
 
-    from packaging.tags import sys_tags
-
     paths = sorted({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")})
     packages = sorted(
         f"{name}=={dist.version}"
@@ -115,15 +124,15 @@ def environment_signature() -> dict[str, str]:
         if dist.name and (name := canonicalize_name(dist.name)) != PROJECT_NAME
     )
     return {
-        "python": str(next(iter(sys_tags()))),
+        "python": _python_abi_tag(),
         "base": sha256("\n".join(packages).encode()).hexdigest(),
     }
 
 
 def environment_resync_required() -> bool:
-    """依赖层记录的解释器或核心虚拟环境与当前不一致，且没有待处理的事务
+    """仅当 Python 解释器 ABI 变化或当前依赖层目录缺失时才自动触发重同步
 
-    同一环境下自动同步已失败过时不再重复尝试。
+    热路径仅比对解释器 ABI 标签与目录存在性，不扫描 .venv 发行版元数据。
 
     返回:
         bool: 是否需要执行 stage_environment_resync
@@ -131,11 +140,16 @@ def environment_resync_required() -> bool:
     from .storage import settled_transactions
 
     manifest = load_manifest()
-    if not isinstance(manifest.get("active_generation"), int) or pending_transaction():
+    active_gen = manifest.get("active_generation")
+    if not isinstance(active_gen, int) or pending_transaction():
+        return False
+    recorded_python = (manifest.get("environment") or {}).get("python")
+    layer_missing = not generation_path(active_gen).is_dir()
+    if not layer_missing and (
+        not recorded_python or recorded_python == _python_abi_tag()
+    ):
         return False
     current = environment_signature()
-    if manifest.get("environment") == current:
-        return False
     latest = next(iter(settled_transactions()), {})
     return not (
         latest.get("resync_environment") == current and latest.get("state") == "failed"
@@ -478,14 +492,23 @@ def _run_installer(
         alive = kill_tree(list(owned.values()))
         if process.poll() is None:
             process.kill()
-        process.wait(timeout=5)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
         for pipe in (process.stdout, process.stderr):
             if pipe is not None:
                 pipe.close()
-        if alive:
-            raise LayerBuildError("dependency_tool_cleanup_unconfirmed")
-        if unexpected_children:
-            raise LayerBuildError("dependency_tool_child_incomplete")
+        if alive or unexpected_children:
+            if finished and process.returncode == 0:
+                from zhenxun.services.log import logger
+
+                logger.warning(
+                    "依赖工具主进程已完成，但仍有子进程残留，已尽力清理",
+                    "NoneBotStore",
+                )
+            elif alive:
+                raise LayerBuildError("dependency_tool_cleanup_unconfirmed")
+            else:
+                raise LayerBuildError("dependency_tool_child_incomplete")
 
 
 def _build_generation(
@@ -564,9 +587,7 @@ def _build_generation(
             command.extend(
                 uv_binary_options(
                     wheels_only=False,
-                    restricted_packages=()
-                    if transaction.get("source_build_confirmed")
-                    else tuple(wheel_only),
+                    restricted_packages=(),
                 )
             )
             try:
@@ -945,6 +966,14 @@ def apply_pending_transaction() -> bool:
             if transaction.get("preparation_only"):
                 raise LayerBuildError("migration_candidate_not_authorized")
         if transaction and transaction.get("state") == "building":
+            base_gen = (transaction.get("base_manifest") or {}).get("active_generation")
+            if load_manifest().get("active_generation") == base_gen:
+                transaction["state"] = "failed"
+                transaction["rollback_confirmed"] = True
+                transaction["error_code"] = "dependency_build_interrupted"
+                transaction["error"] = "上次依赖构建未完成，已自动回退到原依赖层"
+                write_json(PENDING_FILE, transaction)
+                return False
             raise LayerBuildError("dependency_executor_unconfirmed")
         if transaction and transaction.get("state") in {
             "pending_restart",
@@ -1616,6 +1645,64 @@ def rollback_pending_transaction(failed: list[dict[str, Any]] | None = None) -> 
                         current, "recovery_required", "recovery_required"
                     )
         raise
+
+
+@transaction_lock()
+def uninstall_base_packages(names: list[str]) -> list[str]:
+    """安全卸载基础环境中的非核心依赖包
+
+    严格校验目标包不在本体依赖闭包与受保护工具中，仅移除当前确实存在于
+    基础环境（.venv）内的非核心包。
+
+    参数:
+        names: 待卸载的包名列表
+
+    返回:
+        list[str]: 实际已从基础环境卸载的包名列表
+    """
+    from zhenxun.services.installer_network import (
+        installer_environment,
+        uv_command,
+    )
+
+    from .dependencies import (
+        FORBIDDEN_LAYER_PACKAGES,
+        DependencyAnalysisError,
+        project_closure,
+    )
+    from .environment import capture_environment
+
+    normalized = sorted({canonicalize_name(name) for name in names if name.strip()})
+    if not normalized:
+        return []
+    protected = set(project_closure()) | set(FORBIDDEN_LAYER_PACKAGES)
+    blocked = sorted(set(normalized) & protected)
+    if blocked:
+        raise DependencyAnalysisError("dependency_core_protected", details=blocked)
+    snapshot = capture_environment()
+    targets = [str(name) for name in normalized if name in snapshot.base]
+    if not targets:
+        return []
+    command = uv_command(
+        "pip",
+        "uninstall",
+        "--python",
+        sys.executable,
+        *targets,
+    )
+    completed = _run_installer(command, installer_environment(), None)
+    if completed.returncode:
+        detail = safe_process_error(completed.stderr or completed.stdout)
+        raise LayerBuildError(
+            "dependency_base_uninstall_failed",
+            detail,
+            details={
+                "stage": "base_uninstall",
+                "packages": targets,
+                "diagnostic": detail,
+            },
+        )
+    return targets
 
 
 def _finish_rollback(transaction: dict, rollback: dict | None, failed: list | None):

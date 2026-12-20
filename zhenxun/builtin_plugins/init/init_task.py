@@ -205,9 +205,3 @@ async def reconcile_task_runtime():
         update_list,
     )
     commit_reconcile("tasks", fingerprint)
-    # db_task = await TaskInfo.filter(load_status=True, status=True).values_list(
-    #     "module", flat=True
-    # )
-    # task_list = [t for t in task_list if t.module in db_task]
-    # for task in task_list:
-    #     create_schedule(task)

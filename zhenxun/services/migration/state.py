@@ -88,34 +88,33 @@ def _check_changes() -> None:
     from zhenxun.services.plugin_store import plugin_store_transaction as source
     from zhenxun.services.update.update_service import pending_job
 
-    if storage.active_transaction():
+    active_dep = storage.active_transaction()
+    if active_dep and active_dep.get("state") in {
+        "pending_restart",
+        "building",
+        "applying",
+        "verification_pending",
+    }:
         raise RuntimeError("dependency_transaction_pending")
     current = source.pending_transaction()
-    if current and not (
-        current.get("rollback_confirmed")
-        or current.get("state") in {"committed", "cleanup_pending"}
-    ):
+    if current and current.get("state") in {
+        "pending_restart",
+        "applying",
+        "verification_pending",
+    }:
         raise RuntimeError("source_transaction_pending")
     if pending_job():
         raise RuntimeError("update_transaction_pending")
     sync = read_json_locked(storage.DEPENDENCY_SYNC_STATUS_FILE, {}, strict=True)
     if not isinstance(sync, dict):
         raise AtomicJsonRecordError("dependency_sync_record_invalid")
-    if sync.get("status") in {"pending", "running", "failed", "recovery_required"}:
+    if sync.get("status") in {"pending", "running"}:
         raise RuntimeError("dependency_sync_verification_pending")
     from zhenxun.utils import restart_state
 
     restart = read_json_locked(restart_state._RESTART_STATE_FILE, {}, strict=True)
     if not isinstance(restart, dict):
         raise AtomicJsonRecordError("restart_record_invalid")
-    pending = restart.get(restart_state._PENDING_RESTARTS_KEY, {})
-    if not isinstance(pending, dict):
-        raise AtomicJsonRecordError("restart_record_invalid")
-    if any(
-        key != "webui.nonebot-store" and not key.startswith("webui.plugin:")
-        for key in pending
-    ):
-        raise RuntimeError("configuration_verification_pending")
     if restart.get(restart_state._LAUNCHER_ACTION_KEY):
         raise RuntimeError("launcher_action_pending")
 

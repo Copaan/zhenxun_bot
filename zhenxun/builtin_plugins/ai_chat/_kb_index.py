@@ -4,11 +4,14 @@
 全文检索用 jieba 分词的倒排 BM25，归一化后按权重与余弦相似度相加。
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import re
+from typing import TYPE_CHECKING
 
-import jieba
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 BM25_WEIGHT = 0.25
 """BM25 归一化分数在融合分中的权重"""
@@ -25,6 +28,8 @@ def tokenize(text: str) -> list[str]:
     返回:
         list[str]: 词列表
     """
+    import jieba
+
     return [
         w
         for w in jieba.lcut_for_search(text.lower())
@@ -67,6 +72,8 @@ def split_text(text: str, size: int, overlap: int) -> list[str]:
 
 def to_blob(vector: np.ndarray) -> bytes:
     """归一化后转为 float32 字节"""
+    import numpy as np
+
     vector = np.asarray(vector, dtype=np.float32)
     norm = float(np.linalg.norm(vector))
     return (vector / norm if norm else vector).tobytes()
@@ -74,6 +81,8 @@ def to_blob(vector: np.ndarray) -> bytes:
 
 def _read_vector(blob: bytes | None) -> np.ndarray | None:
     """读取有效的有限浮点向量；损坏的向量不参与相似度计算。"""
+    import numpy as np
+
     if not blob or len(blob) % np.dtype(np.float32).itemsize:
         return None
     vector = np.frombuffer(blob, dtype=np.float32)
@@ -105,6 +114,8 @@ class _Index:
         rows: list[tuple],
         doc_titles: dict[int, str] | None = None,
     ):
+        import numpy as np
+
         self.kb_id = kb_id
         self.ids = [r[0] for r in rows]
         self.doc_ids = [r[1] for r in rows]
@@ -131,6 +142,8 @@ class _Index:
 
     def _build_bm25(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
         """构建 CSR 倒排的 BM25 权重"""
+        import numpy as np
+
         vocab: dict[str, int] = {}
         rows, cols, tfs = [], [], []
         lengths = np.array([len(d) for d in docs] or [0], dtype=np.float32)
@@ -176,6 +189,8 @@ class _Index:
         异常:
             ValueError: 查询向量维度与索引不一致
         """
+        import numpy as np
+
         n = len(self.ids)
         cosine = np.zeros(n, dtype=np.float32)
         if query is not None and self.dim and n:
@@ -221,6 +236,8 @@ class _Index:
         返回:
             list[tuple[int, float, float]]: (行号, 余弦分, 原始 BM25 分)
         """
+        import numpy as np
+
         n = len(self.ids)
         if not n:
             return []
@@ -246,6 +263,8 @@ class _Index:
         返回:
             np.ndarray: 0~1 的覆盖度
         """
+        import numpy as np
+
         n = len(self.ids)
         hit = np.zeros(n, dtype=np.float32)
         terms = set(words)
@@ -281,6 +300,8 @@ class _Index:
         异常:
             ValueError: 查询向量维度与索引不一致
         """
+        import numpy as np
+
         n = len(self.ids)
         if not n:
             return []

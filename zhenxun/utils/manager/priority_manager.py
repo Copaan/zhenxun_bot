@@ -206,59 +206,74 @@ def _keyed(
     return result
 
 
-def _stage_hooks() -> dict[str, tuple[int, Callable, HookSpec]]:
-    return _keyed(_hooks(PriorityLifecycleType.STARTUP))
-
-
 class HookDeclarationError(LifecycleError):
     """组件钩子声明无法唯一配对。"""
 
 
-def _validate_hook_pairs() -> None:
-    """在完整登记集上校验显式组件名及其关闭归属。"""
-    named = {}
-    for kind in (PriorityLifecycleType.STARTUP, PriorityLifecycleType.SHUTDOWN):
-        group = named[kind] = {}
-        for _, func, spec in _hooks(kind):
-            key = spec.component_id
-            if not key:
-                continue
-            location = _hook_name(func)
-            if code := getattr(func, "__code__", None):
-                location += f":{code.co_firstlineno}"
-            if key in group:
-                raise HookDeclarationError(
-                    f"duplicate_{kind}:{key} ({group[key]}, {location})"
-                )
-            group[key] = location
-    for key, location in named[PriorityLifecycleType.SHUTDOWN].items():
-        if key not in named[PriorityLifecycleType.STARTUP]:
-            raise HookDeclarationError(f"shutdown_without_start:{key} ({location})")
+def _collect_hook_pairs() -> (
+    tuple[
+        dict[str, tuple[int, Callable, HookSpec]],
+        dict[str, tuple[int, Callable, HookSpec]],
+        dict[str, tuple[int, Callable, HookSpec]],
+    ]
+):
+    """单次扫描并校验启停钩子配对，返回启动、关闭及仅关闭钩子表"""
+    start_list = _hooks(PriorityLifecycleType.STARTUP)
+    stop_list = _hooks(PriorityLifecycleType.SHUTDOWN)
+    named_start: dict[str, str] = {}
+    for _, func, spec in start_list:
+        if not spec.component_id:
+            continue
+        loc = _hook_name(func)
+        if code := getattr(func, "__code__", None):
+            loc += f":{code.co_firstlineno}"
+        if spec.component_id in named_start:
+            raise HookDeclarationError(
+                f"duplicate_{PriorityLifecycleType.STARTUP}:{spec.component_id} "
+                f"({named_start[spec.component_id]}, {loc})"
+            )
+        named_start[spec.component_id] = loc
+
+    paired_stop: dict[str, tuple[int, Callable, HookSpec]] = {}
+    named_stop: dict[str, str] = {}
+    unnamed_stop: list[tuple[int, Callable, HookSpec]] = []
+    for item in stop_list:
+        _, func, spec = item
+        key = spec.component_id
+        if not key:
+            unnamed_stop.append(item)
+            continue
+        loc = _hook_name(func)
+        if code := getattr(func, "__code__", None):
+            loc += f":{code.co_firstlineno}"
+        if key in named_stop:
+            raise HookDeclarationError(
+                f"duplicate_{PriorityLifecycleType.SHUTDOWN}:{key} "
+                f"({named_stop[key]}, {loc})"
+            )
+        if key not in named_start:
+            raise HookDeclarationError(f"shutdown_without_start:{key} ({loc})")
+        named_stop[key] = loc
+        paired_stop[key] = item
+
+    stage_hooks = _keyed(start_list)
+    alone_stop = _keyed(unnamed_stop, "shutdown")
+    return stage_hooks, {**paired_stop, **alone_stop}, alone_stop
 
 
-def _shutdown_hooks() -> dict[str, tuple[int, Callable, HookSpec]]:
-    """关闭钩子：声明了组件 ID 的与同 ID 的启动钩子配对，其余单独作为组件
-
-    返回:
-        dict[str, tuple[int, Callable, HookSpec]]: 组件 ID 到钩子
-    """
-    hooks = _hooks(PriorityLifecycleType.SHUTDOWN)
-    paired: dict[str, tuple[int, Callable, HookSpec]] = {}
-    for item in hooks:
-        if component_id := item[2].component_id:
-            if component_id in paired:
-                raise LifecycleError(f"component_shutdown_duplicate:{component_id}")
-            paired[component_id] = item
-    alone = _keyed([item for item in hooks if not item[2].component_id], "shutdown")
-    return {**paired, **alone}
+def _stage_hooks() -> dict[str, tuple[int, Callable, HookSpec]]:
+    return _keyed(_hooks(PriorityLifecycleType.STARTUP))
 
 
 def _shutdown_only() -> dict[str, tuple[int, Callable, HookSpec]]:
-    return {
-        component_id: item
-        for component_id, item in _shutdown_hooks().items()
-        if not item[2].component_id
-    }
+    return _keyed(
+        [
+            item
+            for item in _hooks(PriorityLifecycleType.SHUTDOWN)
+            if not item[2].component_id
+        ],
+        "shutdown",
+    )
 
 
 def _build_start_component(
@@ -335,12 +350,11 @@ def _sync_kernel_declarations() -> None:
     关闭钩子与同 ID 的启动钩子配对；单独注册的关闭钩子作为空启动的组件，
     随 runtime 阶段启动、在关闭时执行。
     """
-    _validate_hook_pairs()
-    shutdowns = _shutdown_hooks()
+    stage_hooks, shutdowns, alone_stop = _collect_hook_pairs()
     declarations = [
         (component_id, item, shutdowns.get(component_id))
-        for component_id, item in _stage_hooks().items()
-    ] + [(component_id, None, item) for component_id, item in _shutdown_only().items()]
+        for component_id, item in stage_hooks.items()
+    ] + [(component_id, None, item) for component_id, item in alone_stop.items()]
     for component_id, start, stop in declarations:
         status = lifecycle_kernel.component_status(component_id)
         if status and status["state"] not in {"declared", "stopped", "failed"}:

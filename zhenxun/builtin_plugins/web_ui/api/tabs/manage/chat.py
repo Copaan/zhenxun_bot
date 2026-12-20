@@ -35,7 +35,11 @@ ID_LIST = []
 ws_router = APIRouter()
 
 
-matcher = on_message(block=False, priority=1, rule=lambda: bool(_CHAT_CONNECTIONS))
+async def _has_chat_connections() -> bool:
+    return bool(_CHAT_CONNECTIONS)
+
+
+matcher = on_message(block=False, priority=1, rule=_has_chat_connections)
 
 
 @driver.on_shutdown

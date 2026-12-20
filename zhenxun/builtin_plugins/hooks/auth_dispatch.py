@@ -29,6 +29,11 @@ from .auth.context import (
     get_permission_side_effect_cache,
     set_route_modules,
 )
+from .auth.fast_eval import (
+    fast_apply_event_postprocessors,
+    fast_apply_event_preprocessors,
+    fast_check_and_run_matcher,
+)
 from .auth_activation import (
     ActivationContext,
     HandlerActivationIndex,
@@ -40,7 +45,7 @@ from .auth_activation import (
 _HANDLER_ACTIVATION_INDEX = HandlerActivationIndex()
 _active_matchers = 0
 # 同时处理的普通消息上限，限制积压时每轮事件循环的工作量
-EVENT_ADMISSION_LIMIT = 64
+EVENT_ADMISSION_LIMIT = 24
 # 普通消息占用名额的最长秒数，超时后让出，等待 I/O 的处理不阻塞后续消息
 EVENT_ADMISSION_SECONDS = 1.0
 _event_admission: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
@@ -52,6 +57,9 @@ _ROUTE_PREFIX_MAP: dict[str, set[str]] = {}
 
 _LEADING_PLACEHOLDER_PATTERN = re.compile(r"^(?:\s*(?:\[[^\]]*]|\<[^>]*>))+\s*")
 _original_handle_events: dict[Any, Any] = {}
+_ORIG_CHECK_AND_RUN_MATCHER = nb_message.check_and_run_matcher
+_ORIG_APPLY_EVENT_PREPROCESSORS = nb_message._apply_event_preprocessors
+_ORIG_APPLY_EVENT_POSTPROCESSORS = nb_message._apply_event_postprocessors
 
 
 def _normalize_command(command: str) -> str:
@@ -423,11 +431,20 @@ async def _dispatch_priority(
                     ),
                 }
             ):
-                await nb_message.check_and_run_matcher(
+                runner = (
+                    fast_check_and_run_matcher
+                    if nb_message.check_and_run_matcher is _ORIG_CHECK_AND_RUN_MATCHER
+                    else nb_message.check_and_run_matcher
+                )
+                await runner(
                     matcher, bot, event, matcher_state, stack, dependency_cache
                 )
         finally:
             _active_matchers -= 1
+
+    if len(selected) == 1:
+        await run(selected[0])
+        return
 
     async with anyio.create_task_group() as tg:
         for matcher in selected:
@@ -537,7 +554,12 @@ async def _handle_event(bot: Bot, event: Event) -> None:
     release = await _admit_event(event)
     async with AsyncExitStack() as stack:
         stack.callback(release)
-        if not await nb_message._apply_event_preprocessors(
+        pre_runner = (
+            fast_apply_event_preprocessors
+            if nb_message._apply_event_preprocessors is _ORIG_APPLY_EVENT_PREPROCESSORS
+            else nb_message._apply_event_preprocessors
+        )
+        if not await pre_runner(
             bot=bot,
             event=event,
             state=state,
@@ -569,12 +591,17 @@ async def _handle_event(bot: Bot, event: Event) -> None:
             break_flag = True
             nb_logger.debug("Stop event propagation")
 
-        for priority in sorted(matchers.keys()):
+        priorities = (
+            _HANDLER_ACTIVATION_INDEX.priorities
+            if indexed
+            else tuple(sorted(matchers.keys()))
+        )
+        for priority in priorities:
             if break_flag:
                 break
             if show_log:
                 nb_logger.debug(f"Checking for matchers in priority {priority}...")
-            if not (priority_matchers := matchers[priority]):
+            if not (priority_matchers := matchers.get(priority)):
                 continue
             with catch(
                 {
@@ -600,9 +627,13 @@ async def _handle_event(bot: Bot, event: Event) -> None:
 
         if show_log:
             nb_logger.debug("Checking for matchers completed")
-        await nb_message._apply_event_postprocessors(
-            bot, event, state, stack, dependency_cache
+        post_runner = (
+            fast_apply_event_postprocessors
+            if nb_message._apply_event_postprocessors
+            is _ORIG_APPLY_EVENT_POSTPROCESSORS
+            else nb_message._apply_event_postprocessors
         )
+        await post_runner(bot, event, state, stack, dependency_cache)
 
 
 async def install_dispatch() -> None:

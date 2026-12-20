@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from functools import wraps
 import importlib
+import importlib.abc
+from importlib.machinery import ModuleSpec
+import importlib.util
 import inspect
 import ssl
+import sys
 from threading import RLock
+from types import ModuleType
+from typing import Any
 from urllib.parse import urlsplit
 
 from .network_proxy import ProxyPolicyError, proxy_runtime, request_owner
@@ -18,6 +25,61 @@ _patches = []
 _lock = RLock()
 coverage = {}
 _ytdlp_adapter = None
+_pending_imports: dict[str, Callable[[], None]] = {}
+_import_finder: _LazyPatchFinder | None = None
+
+
+class _PostImportLoader(importlib.abc.Loader):
+    """在目标第三方库首次加载完毕后自动应用代理补丁"""
+
+    def __init__(self, wrapped: Any, name: str, setup: Callable[[], None]) -> None:
+        self._wrapped = wrapped
+        self._name = name
+        self._setup = setup
+
+    def create_module(self, spec: ModuleSpec) -> ModuleType | None:
+        create = getattr(self._wrapped, "create_module", None)
+        return create(spec) if callable(create) else None  # type: ignore[return-value]
+
+    def exec_module(self, module: ModuleType) -> None:
+        self._wrapped.exec_module(module)
+        with _lock:
+            setup = _pending_imports.pop(self._name, None)
+            if setup is not None:
+                setup()
+
+
+class _LazyPatchFinder(importlib.abc.MetaPathFinder):
+    """拦截尚未导入的第三方 HTTP 库并在其首次加载时延迟注入代理补丁"""
+
+    def __init__(self) -> None:
+        self._in_progress: set[str] = set()
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname not in _pending_imports or fullname in self._in_progress:
+            return None
+        self._in_progress.add(fullname)
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if not callable(find_spec):
+                    continue
+                spec: Any = find_spec(fullname, path, target)
+                if isinstance(spec, ModuleSpec) and spec.loader is not None:
+                    setup = _pending_imports.get(fullname)
+                    if setup is not None:
+                        spec.loader = _PostImportLoader(spec.loader, fullname, setup)
+                    return spec
+            return None
+        finally:
+            self._in_progress.discard(fullname)
 
 
 class _PrivateProxy(str):
@@ -322,6 +384,8 @@ def _ytdlp():
 
 
 def install():
+    global _import_finder
+
     if _patches:
         return
     from concurrent.futures import ThreadPoolExecutor
@@ -343,11 +407,17 @@ def install():
             ("aiohttp", _aiohttp),
             ("yt_dlp", _ytdlp),
         ):
-            if importlib.util.find_spec(name) is None:
-                coverage[name] = "not_installed"
-            else:
+            if name in sys.modules:
                 setup()
                 coverage[name] = "enabled"
+            elif importlib.util.find_spec(name) is None:
+                coverage[name] = "not_installed"
+            else:
+                _pending_imports[name] = setup
+                coverage[name] = "enabled"
+        if _pending_imports and _import_finder is None:
+            _import_finder = _LazyPatchFinder()
+            sys.meta_path.insert(0, _import_finder)
         submit = ThreadPoolExecutor.submit
 
         @wraps(submit)
@@ -361,8 +431,13 @@ def install():
 
 
 def restore():
-    global _ytdlp_adapter
+    global _ytdlp_adapter, _import_finder
 
+    if _import_finder is not None:
+        if _import_finder in sys.meta_path:
+            sys.meta_path.remove(_import_finder)
+        _import_finder = None
+    _pending_imports.clear()
     for target, name, original, wrapped in reversed(_patches):
         if getattr(target, name) is wrapped:
             setattr(target, name, original)

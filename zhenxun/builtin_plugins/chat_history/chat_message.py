@@ -63,7 +63,7 @@ __plugin_meta__ = PluginMetadata(
 )
 
 
-def rule(message: UniMsg) -> bool:
+async def rule(message: UniMsg) -> bool:
     return bool(Config.get_config("chat_history", "FLAG") and message)
 
 

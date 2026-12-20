@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import re
 import time
@@ -19,27 +20,62 @@ from zhenxun.utils.atomic_json import read_json_locked, write_json_locked
 from .startup import startup_coordinator
 
 _INDEX_PATH = Path("data/runtime/startup-load-index-v1.json")
-_INDEX_VERSION = 4
+_INDEX_VERSION = 5
 _CORE_BUILTINS = {"hooks", "init", "nonebot_store", "web_ui"}
+_NATIVE_HOOK_CONCURRENCY = 4
+_NATIVE_HOOK_TIMEOUT = 30.0
+_LAZY_STARTUP_HOOKS = {
+    ("nonebot_plugin_htmlrender", "init"),
+}
 _PREBIND_HOOK_PREFIXES = (
     "nonebot_plugin_orm",
     "nonebot.drivers",
     "zhenxun.services.db_context",
 )
 _PRELOAD_MARKERS = {
-    b"db_context": "orm_model",
-    b"tortoise": "orm_model",
+    b"db_model.add_model": "orm_model",
     b"register_adapter": "adapter_registration",
     b"add_middleware": "fastapi_route",
     b".middleware(": "fastapi_route",
     b"add_exception_handler": "fastapi_route",
 }
+_ORM_MODEL_CLASS_PATTERN = re.compile(rb"class[ \t]+\w+\([^)]*\bModel\b")
 # 导入或 require 库插件的语句，仅出现库名（如字符串常量）不算使用
 _LIBRARY_PATTERN = re.compile(
     rb"^[ \t]*(?:from|import)[ \t][^\n]*?\b(nonebot_plugin_orm)\b"
     rb"|require\([ \t]*[\"'](nonebot_plugin_orm)[\"']",
     re.MULTILINE,
 )
+
+
+def _iter_py_files_with_stat(root: Path) -> list[tuple[Path, os.stat_result]]:
+    """通过 os.scandir 递归列出 .py 文件并复用目录项 stat 结果"""
+    if not root.is_dir():
+        try:
+            return [(root, root.stat())]
+        except OSError:
+            return []
+    found: list[tuple[Path, os.stat_result]] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for item in entries:
+                    name = item.name
+                    if name == "__pycache__":
+                        continue
+                    try:
+                        if item.is_dir(follow_symlinks=False):
+                            stack.append(Path(item.path))
+                        elif name.endswith(".py") and item.is_file():
+                            found.append((Path(item.path), item.stat()))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    found.sort(key=lambda pair: pair[0])
+    return found
 
 
 def _load_plugin_with_error(
@@ -107,6 +143,7 @@ class StartupLoadPlanner:
         self.prepared = False
         self._stamps: dict[str, tuple[int, int]] = {}
         self._libraries: set[str] = set()
+        self._entry_libraries: dict[str, set[str]] = {}
 
     def reset(self) -> None:
         self.entries.clear()
@@ -117,12 +154,14 @@ class StartupLoadPlanner:
         self.prepared = False
         self._stamps.clear()
         self._libraries.clear()
+        self._entry_libraries.clear()
 
     def prepare(self, roots: Iterable[tuple[str, Path]]) -> None:
         """登记各来源的插件，并划分 HTTP 绑定前预载与运行期加载
 
-        核心内置插件、使用 ORM / 模型、注册适配器或中间件的插件，
+        核心内置插件、声明 ORM 模型、注册适配器或中间件的插件，
         以及上次启动时被发现需要提前加载的插件在 HTTP 绑定前加载。
+        源码文件 mtime 与大小未变化时复用上次扫描结果，避免重复全量读取。
 
         参数:
             roots: 插件来源与目录
@@ -136,6 +175,7 @@ class StartupLoadPlanner:
             cached = {}
         learned = cached.get("critical", {})
         known_imports = cached.get("imports", {})
+        scan_cache = cached.get("scan_cache", {})
         digest = hashlib.sha256()
         for source, raw_root in roots:
             root = raw_root.resolve()
@@ -154,7 +194,7 @@ class StartupLoadPlanner:
                     root=plugin_root,
                     manager=manager,
                 )
-                self._scan(entry, digest)
+                self._scan(entry, digest, cached_entry=scan_cache.get(plugin_id))
                 known = known_imports.get(plugin_id) or {}
                 if known.get("digest") == entry.source_digest:
                     entry.imports = set(known.get("modules", []))
@@ -181,40 +221,71 @@ class StartupLoadPlanner:
         module = root / f"{leaf}.py"
         return module.resolve() if module.is_file() else None
 
-    def _scan(self, entry: PlannedPlugin, digest: Any) -> None:
+    def _scan(
+        self,
+        entry: PlannedPlugin,
+        digest: Any,
+        *,
+        cached_entry: dict[str, Any] | None = None,
+    ) -> None:
         """按源码标记判断插件是否需要在 HTTP 绑定前加载，并记录文件状态
+
+        文件大小与修改时间摘要命中缓存时直接复用标记结果，跳过字节读取。
 
         参数:
             entry: 插件加载项
             digest: 插件集合指纹
+            cached_entry: 上次持久化的单插件扫描缓存
         """
-        files = (
-            sorted(p for p in entry.root.rglob("*.py") if "__pycache__" not in p.parts)
-            if entry.root.is_dir()
-            else [entry.root]
-        )
         source_digest = hashlib.sha256()
-        for path in files:
-            try:
-                stat = path.stat()
-                data = path.read_bytes()
-            except OSError:
-                continue
+        readable_files: list[Path] = []
+        for path, stat in _iter_py_files_with_stat(entry.root):
             stamp = (stat.st_size, stat.st_mtime_ns)
             self._stamps[str(path)] = stamp
             digest.update(f"{path}:{stamp}".encode())
             source_digest.update(f"{path}:{stamp}".encode())
+            readable_files.append(path)
+        entry.source_digest = source_digest.hexdigest()
+
+        if (
+            isinstance(cached_entry, dict)
+            and cached_entry.get("digest") == entry.source_digest
+        ):
+            cached_reasons = {
+                str(r) for r in cached_entry.get("reasons", []) if isinstance(r, str)
+            }
+            cached_libs = {
+                str(lib)
+                for lib in cached_entry.get("libraries", [])
+                if isinstance(lib, str)
+            }
+            entry.reasons.update(cached_reasons)
+            self._entry_libraries[entry.plugin_id] = cached_libs
+            self._libraries.update(cached_libs)
+            return
+
+        entry_libs: set[str] = set()
+        for path in readable_files:
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
             entry.reasons.update(
                 reason for marker, reason in _PRELOAD_MARKERS.items() if marker in data
             )
+            if (
+                b"tortoise" in data or b"db_context" in data
+            ) and _ORM_MODEL_CLASS_PATTERN.search(data):
+                entry.reasons.add("orm_model")
             libraries = {
                 (match[1] or match[2]).decode()
                 for match in _LIBRARY_PATTERN.finditer(data)
             }
             if "nonebot_plugin_orm" in libraries:
                 entry.reasons.add("nonebot_plugin_orm")
-            self._libraries.update(libraries)
-        entry.source_digest = source_digest.hexdigest()
+            entry_libs.update(libraries)
+        self._entry_libraries[entry.plugin_id] = entry_libs
+        self._libraries.update(entry_libs)
 
     def dependencies_of(self, entry: PlannedPlugin) -> set[str]:
         """解析插件源码导入或 require 的其他插件
@@ -390,6 +461,21 @@ class StartupLoadPlanner:
                 if func in previous:
                     continue
                 module = str(getattr(func, "__module__", ""))
+                func_name = str(getattr(func, "__name__", ""))
+                if (
+                    hook_type == "startup"
+                    and (module, func_name) in _LAZY_STARTUP_HOOKS
+                ):
+                    registry.remove(func)
+                    continue
+                if (
+                    hook_type == "startup"
+                    and func_name == "_run_tests"
+                    and module.startswith("nonebot_plugin_alconna")
+                    and not getattr(getattr(func, "__self__", None), "_tests", None)
+                ):
+                    registry.remove(func)
+                    continue
                 if force_prebind or module.startswith(_PREBIND_HOOK_PREFIXES):
                     continue
                 registry.remove(func)
@@ -398,40 +484,53 @@ class StartupLoadPlanner:
                 )
 
     async def _run_native_hooks(self) -> None:
-        # NoneBot completes the startup phase before invoking ready callbacks.
-        for hook in sorted(
-            self._native_hooks, key=lambda hook: hook.hook_type != "startup"
-        ):
+        """分批并发执行插件原生 startup 与 ready 钩子，带并发上限与单钩子超时保护"""
+        semaphore = asyncio.Semaphore(_NATIVE_HOOK_CONCURRENCY)
+
+        async def _execute_one(hook: NativeHook) -> None:
             if hook.owner in self.failed_plugins:
-                continue
+                return
             name = (
                 f"native_{hook.hook_type}:{hook.owner}:"
                 f"{getattr(hook.func, '__name__', '?')}"
             )
-            startup_coordinator.begin_operation(name, "runtime", plugin_id=hook.owner)
-            started = time.monotonic()
-            state = "completed"
-            error_code = None
-            try:
-                if is_coroutine_callable(hook.func):
-                    await hook.func()
-                else:
-                    await run_sync(hook.func)()
+            async with semaphore:
                 if hook.owner in self.failed_plugins:
+                    return
+                startup_coordinator.begin_operation(
+                    name, "runtime", plugin_id=hook.owner
+                )
+                started = time.monotonic()
+                state = "completed"
+                error_code = None
+                try:
+                    call = (
+                        hook.func()
+                        if is_coroutine_callable(hook.func)
+                        else run_sync(hook.func)()
+                    )
+                    await asyncio.wait_for(call, timeout=_NATIVE_HOOK_TIMEOUT)
+                    if hook.owner in self.failed_plugins:
+                        state = "failed"
+                        error_code = "plugin_lifecycle_failed"
+                except Exception as error:
                     state = "failed"
-                    error_code = "plugin_lifecycle_failed"
-            except Exception as error:
-                state = "failed"
-                error_code = f"plugin_startup_hook_failed:{type(error).__name__}"
-                self.mark_failed(hook.owner, error_code, error=error)
-            startup_coordinator.record_operation(
-                name,
-                "runtime",
-                state,
-                (time.monotonic() - started) * 1000,
-                error_code=error_code,
-                details={"plugin_id": hook.owner, "hook_type": hook.hook_type},
-            )
+                    error_code = f"plugin_startup_hook_failed:{type(error).__name__}"
+                    self.mark_failed(hook.owner, error_code, error=error)
+                startup_coordinator.record_operation(
+                    name,
+                    "runtime",
+                    state,
+                    (time.monotonic() - started) * 1000,
+                    error_code=error_code,
+                    details={"plugin_id": hook.owner, "hook_type": hook.hook_type},
+                )
+
+        # NoneBot completes the startup phase before invoking ready callbacks.
+        for phase_type in ("startup", "ready"):
+            batch = [h for h in self._native_hooks if h.hook_type == phase_type]
+            if batch:
+                await asyncio.gather(*(_execute_one(hook) for hook in batch))
 
     def summary(self) -> dict[str, Any]:
         counts = defaultdict(int)
@@ -548,6 +647,20 @@ class StartupLoadPlanner:
                 }
                 for plugin_id, entry in self.entries.items()
                 if entry.imports is not None
+            },
+            "scan_cache": {
+                plugin_id: {
+                    "digest": entry.source_digest,
+                    "reasons": sorted(
+                        r
+                        for r in entry.reasons
+                        if r != "core_builtin"
+                        and not r.startswith("classification_miss")
+                    ),
+                    "libraries": sorted(self._entry_libraries.get(plugin_id, ())),
+                }
+                for plugin_id, entry in self.entries.items()
+                if entry.source_digest
             },
         }
         if payload != previous:

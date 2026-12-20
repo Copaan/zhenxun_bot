@@ -830,7 +830,8 @@ async def preflight_source_requirements(
     *,
     store_key: str = "",
     plugin_path: Path | None = None,
-    allow_build: bool = False,
+    allow_build: bool = True,
+    ignore_base_packages: set[str] | None = None,
 ) -> dict[str, Any]:
     """按依赖层规则预检商店插件的 requirements 文件
 
@@ -902,6 +903,27 @@ async def preflight_source_requirements(
     ) or dependencies.load_manifest()
     replaced_owners = _matching_plugin_requirement_owners(manifest, replaced_paths)
     snapshot = capture_environment()
+    if ignore_base_packages:
+        from packaging.utils import canonicalize_name
+
+        ignored = {
+            canonicalize_name(name) for name in ignore_base_packages if name.strip()
+        }
+        protected = set(dependencies.project_closure()) | set(
+            dependencies.FORBIDDEN_LAYER_PACKAGES
+        )
+        blocked = sorted(ignored & protected)
+        if blocked:
+            raise DependencyAnalysisError("dependency_core_protected", details=blocked)
+        snapshot = replace(
+            snapshot,
+            base={k: v for k, v in snapshot.base.items() if k not in ignored},
+            conflicts=[
+                c
+                for c in snapshot.conflicts
+                if c.get("name") not in ignored and c.get("owner") not in ignored
+            ],
+        )
     result = await dependencies.resolve_layer(
         requirements,
         snapshot=snapshot,

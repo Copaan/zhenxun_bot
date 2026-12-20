@@ -118,6 +118,182 @@ class ActivationContext:
         return self.texts
 
 
+def _alconna_leading_chars(alconna: AlconnaDescriptor) -> set[str] | None:
+    """提取 Alconna 描述符所有可能命中的小写首字符集合，无法穷举时返回 None"""
+    if not alconna.prefilter or alconna.reply_merge:
+        return None
+    chars: set[str] = set()
+    heads = (alconna.command, *alconna.aliases)
+    prefixes = alconna.prefixes or ("",)
+    for prefix in prefixes:
+        if prefix:
+            stripped = prefix.lstrip()
+            if (
+                not stripped
+                or stripped.startswith("re:")
+                or "{" in stripped
+                or stripped[0] in r".\([*+?{|^$"
+            ):
+                return None
+            chars.add(stripped[0].lower())
+        else:
+            for head in heads:
+                stripped = head.lstrip()
+                if (
+                    not stripped
+                    or stripped.startswith("re:")
+                    or "{" in stripped
+                    or stripped[0] in r".\([*+?{|^$"
+                ):
+                    return None
+                chars.add(stripped[0].lower())
+    for shortcut in alconna.shortcuts:
+        pattern = shortcut.pattern.pattern
+        while pattern.startswith("^"):
+            pattern = pattern[1:]
+        if not pattern or pattern[0] in r".\([*+?{|^$":
+            return None
+        chars.add(pattern[0].lower())
+    return chars if chars else None
+
+
+def _descriptor_static_first_chars(
+    desc: HandlerDescriptor,
+    command_starts: tuple[str, ...],
+) -> set[str] | None:
+    """提取 message matcher 可静态索引的小写首字符集合，无法安全穷举时返回 None"""
+    if desc.temp:
+        return None
+
+    if desc.alconna:
+        all_chars: set[str] = set()
+        for alconna in desc.alconna:
+            alconna_chars = _alconna_leading_chars(alconna)
+            if alconna_chars is None:
+                return None
+            all_chars.update(alconna_chars)
+        return all_chars if all_chars else None
+
+    rule_char_sets: list[set[str]] = []
+    for rule in desc.rules:
+        if rule.kind in ("startswith", "fullmatch") and isinstance(rule.value, tuple):
+            chars: set[str] = set()
+            for item in rule.value:
+                if not isinstance(item, str) or not item:
+                    chars = set()
+                    break
+                chars.add(item[0].lower())
+                stripped = item.lstrip()
+                if stripped:
+                    chars.add(stripped[0].lower())
+            if chars:
+                rule_char_sets.append(chars)
+        elif rule.kind in ("command", "shell_command") and isinstance(
+            rule.value, tuple
+        ):
+            chars = set()
+            for item in rule.value:
+                if not isinstance(item, str) or not item:
+                    chars = set()
+                    break
+                stripped = item.lstrip()
+                if stripped:
+                    chars.add(stripped[0].lower())
+            if chars:
+                for cmd_start in command_starts:
+                    if cmd_start:
+                        chars.add(cmd_start[0].lower())
+                rule_char_sets.append(chars)
+
+    if rule_char_sets:
+        return min(rule_char_sets, key=len)
+    return None
+
+
+def _driver_command_starts() -> tuple[str, ...]:
+    """读取当前驱动配置的命令起始符元组"""
+    with contextlib.suppress(Exception):
+        import nonebot
+
+        raw = getattr(nonebot.get_driver().config, "command_start", ()) or ()
+        return tuple(item for item in raw if isinstance(item, str) and item)
+    return ()
+
+
+class _PriorityBuckets:
+    """单个优先级下的事件类型、to_me 与首字符倒排分桶"""
+
+    __slots__ = (
+        "all_pairs",
+        "msg_always",
+        "msg_first_char",
+        "msg_to_me_always",
+        "msg_to_me_first_char",
+        "non_msg_by_type",
+        "non_msg_wildcard",
+    )
+
+    def __init__(
+        self,
+        pairs: tuple[tuple[type[Matcher], HandlerDescriptor], ...],
+        shortcut_ready: bool,
+        command_starts: tuple[str, ...],
+    ) -> None:
+        self.all_pairs = pairs
+        msg_always: list[tuple[int, type[Matcher], HandlerDescriptor]] = []
+        msg_to_me_always: list[tuple[int, type[Matcher], HandlerDescriptor]] = []
+        msg_first_char: dict[
+            str, list[tuple[int, type[Matcher], HandlerDescriptor]]
+        ] = {}
+        msg_to_me_first_char: dict[
+            str, list[tuple[int, type[Matcher], HandlerDescriptor]]
+        ] = {}
+        non_msg_by_type: dict[
+            str, list[tuple[int, type[Matcher], HandlerDescriptor]]
+        ] = {}
+        non_msg_wildcard: list[tuple[int, type[Matcher], HandlerDescriptor]] = []
+
+        for idx, (matcher, desc) in enumerate(pairs):
+            mtype = desc.matcher_type
+            entry = (idx, matcher, desc)
+            if desc.temp:
+                non_msg_wildcard.append(entry)
+            elif mtype != "message" and not desc.command_like:
+                if mtype:
+                    non_msg_by_type.setdefault(mtype, []).append(entry)
+                else:
+                    non_msg_wildcard.append(entry)
+
+            if not desc.temp and mtype and mtype != "message":
+                continue
+
+            requires_to_me = (not desc.temp) and any(
+                r.kind == "to_me" for r in desc.rules
+            )
+            first_chars = (
+                _descriptor_static_first_chars(desc, command_starts)
+                if (shortcut_ready or not desc.alconna)
+                else None
+            )
+            if first_chars is not None:
+                target_map = msg_to_me_first_char if requires_to_me else msg_first_char
+                for ch in first_chars:
+                    target_map.setdefault(ch, []).append(entry)
+            elif requires_to_me:
+                msg_to_me_always.append(entry)
+            else:
+                msg_always.append(entry)
+
+        self.msg_always = tuple(msg_always)
+        self.msg_to_me_always = tuple(msg_to_me_always)
+        self.msg_first_char = {k: tuple(v) for k, v in msg_first_char.items()}
+        self.msg_to_me_first_char = {
+            k: tuple(v) for k, v in msg_to_me_first_char.items()
+        }
+        self.non_msg_by_type = {k: tuple(v) for k, v in non_msg_by_type.items()}
+        self.non_msg_wildcard = tuple(non_msg_wildcard)
+
+
 class HandlerActivationIndex:
     """In-memory matcher activation index.
 
@@ -129,7 +305,12 @@ class HandlerActivationIndex:
 
     def __init__(self) -> None:
         self._matcher_map: dict[type[Matcher], HandlerDescriptor] = {}
-        self._source_keys: set[tuple[int, tuple[int, ...]]] = set()
+        self._snapshot: dict[int, list[type[Matcher]]] = {}
+        self._priority_order: tuple[int, ...] = ()
+        self._priority_descriptors: dict[
+            int, tuple[tuple[type[Matcher], HandlerDescriptor], ...]
+        ] = {}
+        self._buckets: dict[int, _PriorityBuckets] = {}
         self._shortcut_signature: tuple | None = None
         self._compiled = False
 
@@ -137,33 +318,77 @@ class HandlerActivationIndex:
     def compiled(self) -> bool:
         return self._compiled
 
+    @property
+    def priorities(self) -> tuple[int, ...]:
+        return self._priority_order
+
     def rebuild(self, matchers: Mapping[int, list[type[Matcher]]]) -> None:
         self._matcher_map.clear()
-        source_keys: set[tuple[int, tuple[int, ...]]] = set()
+        self._snapshot = {}
+        self._priority_descriptors = {}
         for priority, priority_matchers in matchers.items():
-            for matcher in priority_matchers:
-                self._matcher_map[matcher] = self._build_descriptor(matcher, priority)
-            source_keys.add(
-                (int(priority), tuple(id(matcher) for matcher in priority_matchers))
-            )
-        self._source_keys = source_keys
+            copied = list(priority_matchers)
+            self._snapshot[priority] = copied
+            pairs: list[tuple[type[Matcher], HandlerDescriptor]] = []
+            for matcher in copied:
+                desc = self._build_descriptor(matcher, priority)
+                self._matcher_map[matcher] = desc
+                pairs.append((matcher, desc))
+            self._priority_descriptors[priority] = tuple(pairs)
+        self._priority_order = tuple(sorted(self._snapshot))
         self._shortcut_signature = _alconna_shortcut_signature()
+        shortcut_ready = self._shortcut_signature is not None
+        command_starts = _driver_command_starts()
+        self._buckets = {
+            priority: _PriorityBuckets(pairs, shortcut_ready, command_starts)
+            for priority, pairs in self._priority_descriptors.items()
+        }
         self._compiled = True
 
     def ensure_fresh(self, matchers: Mapping[int, list[type[Matcher]]]) -> None:
-        source_keys = {
-            (int(priority), tuple(id(matcher) for matcher in items))
-            for priority, items in matchers.items()
-        }
         if (
             not self._compiled
-            or source_keys != self._source_keys
+            or matchers.keys() != self._snapshot.keys()
+            or not all(
+                matchers[priority] == prev for priority, prev in self._snapshot.items()
+            )
             or _alconna_shortcut_signature() != self._shortcut_signature
         ):
             self.rebuild(matchers)
 
     def descriptor_for(self, matcher: type[Matcher]) -> HandlerDescriptor | None:
         return self._matcher_map.get(matcher)
+
+    def _select_linear(
+        self,
+        priority: int,
+        priority_matchers: list[type[Matcher]],
+        context: ActivationContext,
+    ) -> list[type[Matcher]]:
+        """线性遍历本优先级 matcher 进行筛选，用于未建桶或空文本回退"""
+        selected = []
+        cached_pairs = self._priority_descriptors.get(priority)
+        pairs = (
+            cached_pairs
+            if cached_pairs is not None and len(cached_pairs) == len(priority_matchers)
+            else tuple(
+                (
+                    matcher,
+                    self._matcher_map.get(matcher)
+                    or self._build_descriptor(matcher, priority),
+                )
+                for matcher in priority_matchers
+            )
+        )
+        for matcher, descriptor in pairs:
+            if context.adapter is not None and not adapter_contract_matches(
+                descriptor.supported_adapters, context.adapter
+            ):
+                logger.debug("plugin adapter unsupported: {}", descriptor.module)
+                continue
+            if self._select_descriptor(descriptor, context):
+                selected.append(matcher)
+        return selected
 
     def select_priority(
         self,
@@ -181,11 +406,60 @@ class HandlerActivationIndex:
         返回:
             list[type[Matcher]]: 选中的 matcher
         """
+        bucket = self._buckets.get(priority)
+        if bucket is None or len(bucket.all_pairs) != len(priority_matchers):
+            return self._select_linear(priority, priority_matchers, context)
+
+        if context.event_type != "message":
+            non_msg_cands: dict[int, tuple[type[Matcher], HandlerDescriptor]] = {}
+            for idx, matcher, desc in bucket.non_msg_by_type.get(
+                context.event_type, ()
+            ):
+                non_msg_cands[idx] = (matcher, desc)
+            for idx, matcher, desc in bucket.non_msg_wildcard:
+                non_msg_cands[idx] = (matcher, desc)
+            selected: list[type[Matcher]] = []
+            for idx in sorted(non_msg_cands):
+                matcher, descriptor = non_msg_cands[idx]
+                if context.adapter is not None and not adapter_contract_matches(
+                    descriptor.supported_adapters, context.adapter
+                ):
+                    logger.debug("plugin adapter unsupported: {}", descriptor.module)
+                    continue
+                if self._select_descriptor(descriptor, context):
+                    selected.append(matcher)
+            return selected
+
+        texts = context.text_candidates()
+        if not texts:
+            return self._select_linear(priority, priority_matchers, context)
+
+        lead_chars: set[str] = set()
+        for text in texts:
+            if text:
+                lead_chars.add(text[0].lower())
+                stripped = text.lstrip()
+                if stripped:
+                    lead_chars.add(stripped[0].lower())
+
+        cand_map: dict[int, tuple[type[Matcher], HandlerDescriptor]] = {}
+        for idx, matcher, desc in bucket.msg_always:
+            cand_map[idx] = (matcher, desc)
+        for ch in lead_chars:
+            if hits := bucket.msg_first_char.get(ch):
+                for idx, matcher, desc in hits:
+                    cand_map[idx] = (matcher, desc)
+        if context.to_me:
+            for idx, matcher, desc in bucket.msg_to_me_always:
+                cand_map[idx] = (matcher, desc)
+            for ch in lead_chars:
+                if hits := bucket.msg_to_me_first_char.get(ch):
+                    for idx, matcher, desc in hits:
+                        cand_map[idx] = (matcher, desc)
+
         selected = []
-        for matcher in priority_matchers:
-            descriptor = self._matcher_map.get(matcher) or self._build_descriptor(
-                matcher, priority
-            )
+        for idx in sorted(cand_map):
+            matcher, descriptor = cand_map[idx]
             if context.adapter is not None and not adapter_contract_matches(
                 descriptor.supported_adapters, context.adapter
             ):

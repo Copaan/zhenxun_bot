@@ -533,13 +533,6 @@ async def _(operation_id: str | None = None) -> Result:
 
             request_cancellation(operation_id)
             await restore.cancel_preparation(operation_id)
-            if restore.status(operation_id).get("state") == "awaiting_orm":
-                ok, message = await restore._restart()
-                if not ok:
-                    return Result.fail(
-                        "取消请求已保存；需要停止实例后重新启动以安全回退：" + message,
-                        409,
-                    )
         else:
             restore.dismiss()
     except (RuntimeError, OSError) as error:

@@ -292,8 +292,6 @@ async def apply(*, manual_external: bool = False) -> int:
                 if not external:
                     _record_sqlite_applied(revision)
                 return 0
-            if external and not manual_external:
-                return 3
             cmd_opts.cmd = (migrate.upgrade, [], [])
             transaction["orm_write_started"] = True
             write_json(PENDING_FILE, transaction)
@@ -396,12 +394,6 @@ def _main() -> int:
                 raise RuntimeError("orm_manual_transaction_changed")
             if _staged_build(current) is None:
                 raise RuntimeError("dependency_layer_state_mismatch")
-            if parent_id := current.get("parent_operation_id"):
-                from zhenxun.services.migration import state as restore_tasks
-
-                parent = restore_tasks.load(parent_id) or {}
-                if parent.get("state") != "awaiting_orm":
-                    raise RuntimeError("orm_parent_not_waiting")
             keys = ("ZHENXUN_INSTANCE_LEASE_ID", "ZHENXUN_LAUNCHER_PID")
             previous = {key: os.environ.get(key) for key in keys}
             os.environ.update(

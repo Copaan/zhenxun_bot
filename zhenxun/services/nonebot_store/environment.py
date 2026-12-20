@@ -23,8 +23,12 @@ from packaging.version import InvalidVersion, Version
 from .storage import LAYER_ROOT, generation_path, load_manifest
 
 SOURCE_PLUGIN_ROOT = Path("zhenxun") / "plugins"
+BUILTIN_PLUGIN_ROOT = Path("zhenxun") / "builtin_plugins"
 REQUIREMENT_FILES = ("requirement.txt", "requirements.txt")
 """源码插件声明依赖的文件名"""
+
+_AST_IMPORT_CACHE: dict[Path, tuple[int, int, tuple[str, ...]]] = {}
+"""按文件 mtime 与字节大小缓存的静态顶层导入模块表"""
 
 
 def _invalid(owner: str, value: str):
@@ -225,20 +229,60 @@ def distribution_modules(distribution) -> set[str]:
     return {module for module in modules if module.isidentifier()}
 
 
-def imported_modules(
-    paths: Iterable[Path], excluded: Iterable[Path] = ()
-) -> dict[str, str]:
-    """静态扫描源码导入的顶层模块，不执行任何代码
+def _file_imported_modules(file: Path, resolved: Path) -> tuple[str, ...]:
+    """读取单个 Python 文件的静态顶层导入模块，按 mtime 与大小做内存缓存"""
+    try:
+        stat = resolved.stat()
+    except OSError:
+        _AST_IMPORT_CACHE.pop(resolved, None)
+        return ()
+    cached = _AST_IMPORT_CACHE.get(resolved)
+    if (
+        cached is not None
+        and cached[0] == stat.st_mtime_ns
+        and cached[1] == stat.st_size
+    ):
+        return cached[2]
+    try:
+        tree = ast.parse(file.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return ()
+    found: list[str] = []
+    seen: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            names = [node.module or ""]
+        else:
+            continue
+        for name in names:
+            if (module := name.split(".")[0]) and module not in seen:
+                seen.add(module)
+                found.append(module)
+    modules = tuple(found)
+    _AST_IMPORT_CACHE[resolved] = (stat.st_mtime_ns, stat.st_size, modules)
+    return modules
+
+
+def imported_modules_detailed(
+    paths: Iterable[Path],
+    excluded: Iterable[Path] = (),
+    *,
+    max_files_per_module: int = 12,
+) -> dict[str, list[str]]:
+    """静态扫描源码导入的顶层模块及其全部导入文件列表
 
     参数:
         paths: 源码文件或目录
         excluded: 跳过的文件或目录
+        max_files_per_module: 每个模块最多记录的文件数量
 
     返回:
-        dict[str, str]: 顶层模块名到首个导入它的文件
+        dict[str, list[str]]: 顶层模块名到导入文件路径列表的映射
     """
     skipped = [Path(path).resolve() for path in excluded]
-    result: dict[str, str] = {}
+    result: dict[str, list[str]] = {}
     for root in paths:
         root = Path(root)
         if root.is_file():
@@ -253,21 +297,334 @@ def imported_modules(
                 resolved == item or resolved.is_relative_to(item) for item in skipped
             ):
                 continue
-            try:
-                tree = ast.parse(file.read_bytes())
-            except (OSError, SyntaxError, ValueError):
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    names = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom) and not node.level:
-                    names = [node.module or ""]
-                else:
-                    continue
-                for name in names:
-                    if module := name.split(".")[0]:
-                        result.setdefault(module, file.as_posix())
+            posix = file.as_posix()
+            for module in _file_imported_modules(file, resolved):
+                bucket = result.setdefault(module, [])
+                if len(bucket) < max_files_per_module and posix not in bucket:
+                    bucket.append(posix)
     return result
+
+
+def imported_modules(
+    paths: Iterable[Path], excluded: Iterable[Path] = ()
+) -> dict[str, str]:
+    """静态扫描源码导入的顶层模块，不执行任何代码
+
+    参数:
+        paths: 源码文件或目录
+        excluded: 跳过的文件或目录
+
+    返回:
+        dict[str, str]: 顶层模块名到首个导入它的文件
+    """
+    detailed = imported_modules_detailed(paths, excluded, max_files_per_module=1)
+    return {module: files[0] for module, files in detailed.items() if files}
+
+
+def loaded_plugin_source_paths() -> list[Path]:
+    """收集当前进程已加载插件的实际源码路径，覆盖自定义目录与手动安装的插件
+
+    返回:
+        list[Path]: 已加载插件的源码文件或包目录列表
+    """
+    try:
+        import nonebot
+
+        plugins = nonebot.get_loaded_plugins()
+    except Exception:
+        return []
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for plugin in plugins:
+        module_file = getattr(plugin.module, "__file__", None)
+        if not module_file:
+            continue
+        path = Path(module_file).resolve()
+        root = path.parent if path.name == "__init__.py" else path
+        if root not in seen and root.exists():
+            seen.add(root)
+            paths.append(root)
+    return paths
+
+
+def package_inventory(
+    snapshot: EnvironmentSnapshot | None = None,
+    *,
+    extra_scan_paths: Iterable[Path] = (),
+) -> dict[str, Any]:
+    """汇总当前环境所有已安装包的所在层、核心保护状态与使用来源
+
+    通过本体依赖闭包判定核心不可卸载包；通过静态源码导入（覆盖手动插件与已加载
+    插件目录）、运行时 sys.modules 及商店/手动声明，仅从真实活跃根向下传播计算
+    活跃非核心包，避免孤立残留包把子依赖误判为使用中。
+
+    参数:
+        snapshot: 环境快照，为空时自动采集
+        extra_scan_paths: 额外扫描的源码目录
+
+    返回:
+        dict[str, Any]: 包含 total、counts、items 的依赖清单视图
+    """
+    from zhenxun.services.plugin_store.plugin_store_receipts import (
+        receipt_dependency_inputs,
+    )
+
+    from .dependencies import (
+        FORBIDDEN_LAYER_PACKAGES,
+        PROJECT_NAME,
+        dev_packages,
+        project_closure,
+    )
+
+    snapshot = snapshot or capture_environment()
+    core_closure = set(project_closure()) | set(FORBIDDEN_LAYER_PACKAGES)
+    dev_only = dev_packages()
+
+    scan_paths: list[Path] = []
+    for candidate in (
+        SOURCE_PLUGIN_ROOT,
+        BUILTIN_PLUGIN_ROOT,
+        *loaded_plugin_source_paths(),
+        *extra_scan_paths,
+    ):
+        if Path(candidate).exists():
+            scan_paths.append(Path(candidate))
+    imports_detailed = imported_modules_detailed(scan_paths)
+    imports = {mod: files[0] for mod, files in imports_detailed.items() if files}
+    loaded_mods = set(sys.modules)
+
+    mod_map: dict[str, set[str]] = {}
+    for name, dist in snapshot.selected.items():
+        if name == PROJECT_NAME:
+            continue
+        mod_map[name] = distribution_modules(dist)
+
+    dependents_map: dict[str, set[str]] = {}
+    requires_map: dict[str, set[str]] = {}
+    for name, dist in snapshot.selected.items():
+        for raw in dist.requires or ():
+            try:
+                req = Requirement(raw)
+            except InvalidRequirement:
+                continue
+            if req.marker and not req.marker.evaluate():
+                continue
+            dep_name = canonicalize_name(req.name)
+            if dep_name in snapshot.selected:
+                requires_map.setdefault(name, set()).add(dep_name)
+                dependents_map.setdefault(dep_name, set()).add(name)
+
+    declared_by: dict[str, set[str]] = {}
+    for item in snapshot.declarations:
+        declared_by.setdefault(item["name"], set()).add(item["owner"])
+
+    manual_roots = set(snapshot.manifest.get("manual_requirements", {}))
+    managed_plugins = {
+        canonicalize_name(p["project_link"])
+        for p in snapshot.manifest.get("plugins", {}).values()
+        if p.get("state") == "managed"
+    }
+    store_declared: set[str] = set()
+    for vals in receipt_dependency_inputs().values():
+        for raw in vals:
+            try:
+                store_declared.add(canonicalize_name(Requirement(raw).name))
+            except InvalidRequirement:
+                continue
+
+    direct_imported = {
+        name for name, mods in mod_map.items() if any(m in imports for m in mods)
+    }
+    direct_loaded = {
+        name for name, mods in mod_map.items() if any(m in loaded_mods for m in mods)
+    }
+    active_non_core_roots = (
+        (
+            direct_imported
+            | direct_loaded
+            | managed_plugins
+            | manual_roots
+            | store_declared
+        )
+        - core_closure
+        - dev_only
+    )
+    active_non_core_closure = (
+        reachable_packages(sorted(active_non_core_roots), snapshot.selected)
+        - core_closure
+    )
+    dev_closure = (
+        reachable_packages(sorted(dev_only), snapshot.selected)
+        - core_closure
+        - active_non_core_closure
+    )
+
+    conflict_owners = {item["owner"] for item in snapshot.conflicts}
+    conflict_targets = {item["name"] for item in snapshot.conflicts}
+
+    items: list[dict[str, Any]] = []
+    for name in sorted(mod_map):
+        mods = mod_map[name]
+        in_layer = name in snapshot.layer
+        in_base = name in snapshot.base
+        is_core = name in core_closure
+        imp_files = {m: imports[m] for m in sorted(mods) if m in imports}
+        imp_all_files = {
+            m: imports_detailed[m] for m in sorted(mods) if m in imports_detailed
+        }
+        ld_mods = sorted(m for m in mods if m in loaded_mods)
+        owners = sorted(declared_by.get(name, set()))
+        active_dependents = sorted(
+            d
+            for d in dependents_map.get(name, set())
+            if d in active_non_core_closure or d in core_closure
+        )
+        direct_requires = sorted(requires_map.get(name, set()))
+        pkg_conflicts = [
+            item
+            for item in snapshot.conflicts
+            if item.get("owner") == name or item.get("name") == name
+        ]
+        dist_obj = snapshot.selected[name]
+        dist_path = str(getattr(dist_obj, "_path", ""))
+        location_path = str(Path(dist_path).parent) if dist_path else ""
+
+        tags: list[str] = []
+        if is_core:
+            tags.append("core_protected")
+        if name in dev_closure:
+            tags.append("dev_group")
+        if name in managed_plugins:
+            tags.append("managed_plugin")
+        if name in store_declared:
+            tags.append("store_plugin_dep")
+        if name in manual_roots:
+            tags.append("manual")
+        if imp_files:
+            tags.append("source_imported")
+        if ld_mods:
+            tags.append("runtime_loaded")
+        if (
+            not is_core
+            and name in active_non_core_closure
+            and not imp_files
+            and not ld_mods
+            and name not in managed_plugins
+            and name not in store_declared
+            and name not in manual_roots
+        ):
+            tags.append("transitive_of_used")
+        if name in conflict_owners or name in conflict_targets:
+            tags.append("has_conflict")
+
+        if is_core:
+            risk = "protected"
+        elif name in active_non_core_closure:
+            risk = "in_use_warning"
+        elif name in dev_closure:
+            risk = "dev_only"
+        else:
+            risk = "unreferenced"
+
+        items.append(
+            {
+                "name": name,
+                "version": snapshot.selected[name].version,
+                "location": (
+                    "both"
+                    if (in_layer and in_base)
+                    else ("layer" if in_layer else "base")
+                ),
+                "core_protected": is_core,
+                "removable": not is_core,
+                "risk": risk,
+                "tags": tags,
+                "modules": sorted(mods),
+                "imported_by": imp_files,
+                "imported_files": imp_all_files,
+                "loaded_modules": ld_mods,
+                "requires": direct_requires,
+                "dependents": active_dependents,
+                "owners": owners,
+                "conflicts": pkg_conflicts,
+                "location_path": location_path,
+            }
+        )
+
+    return {
+        "total": len(items),
+        "counts": {
+            "core_protected": sum(1 for x in items if x["risk"] == "protected"),
+            "in_use_warning": sum(1 for x in items if x["risk"] == "in_use_warning"),
+            "dev_only": sum(1 for x in items if x["risk"] == "dev_only"),
+            "unreferenced": sum(1 for x in items if x["risk"] == "unreferenced"),
+            "has_conflict": sum(
+                1 for x in items if "has_conflict" in (x.get("tags") or ())
+            ),
+            "layer": sum(1 for x in items if x["location"] != "base"),
+        },
+        "items": items,
+    }
+
+
+def identify_conflict_blockers(
+    snapshot: EnvironmentSnapshot,
+    diagnostic: str,
+    *,
+    requested_names: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """根据解析失败诊断与当前环境识别可卸载的非核心冲突包
+
+    参数:
+        snapshot: 当前环境快照
+        diagnostic: uv 解析失败诊断文本
+        requested_names: 本次请求的包名，排除在冲突阻拦候选之外
+
+    返回:
+        list[dict[str, Any]]: 非核心可卸载的冲突候选包列表（未引用优先）
+    """
+    import re
+
+    requested = {canonicalize_name(name) for name in requested_names}
+    inventory = package_inventory(snapshot)
+    by_name = {item["name"]: item for item in inventory["items"]}
+
+    mentioned: set[str] = set()
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{1,80}", diagnostic or ""):
+        cand = canonicalize_name(token)
+        if cand in by_name and cand not in requested:
+            mentioned.add(cand)
+
+    for issue in snapshot.conflicts:
+        owner = canonicalize_name(str(issue.get("owner") or ""))
+        target = canonicalize_name(str(issue.get("name") or ""))
+        if target in mentioned or target in requested:
+            if owner in by_name and owner not in requested:
+                mentioned.add(owner)
+
+    # 同时找出反向依赖了被提及冲突目标的非核心包
+    extra: set[str] = set()
+    for name, dist in snapshot.selected.items():
+        if name in requested or name not in by_name:
+            continue
+        for raw in dist.requires or ():
+            try:
+                req = Requirement(raw)
+            except InvalidRequirement:
+                continue
+            if canonicalize_name(req.name) in mentioned:
+                extra.add(name)
+                break
+    mentioned |= extra
+
+    order = {"unreferenced": 0, "dev_only": 1, "in_use_warning": 2}
+    blockers = [
+        by_name[name]
+        for name in mentioned
+        if name in by_name and by_name[name]["removable"]
+    ]
+    blockers.sort(key=lambda item: (order.get(item["risk"], 9), item["name"]))
+    return blockers
 
 
 def _restorable_downgrades(snapshot, kept: set[str], roots: list[str]) -> list[str]:
@@ -725,7 +1082,12 @@ def validate_candidate(
     返回:
         dict: state 为 passed / partial，remaining_conflicts 为保留的冲突
     """
-    from .dependencies import DependencyAnalysisError, protected_core
+    from .dependencies import (
+        DependencyAnalysisError,
+        _project_requirement_map,
+        _version_compatible_with_project,
+        protected_core,
+    )
 
     snapshot = snapshot or capture_environment(
         manifest=transaction["target_manifest"], candidate_path=path
@@ -752,8 +1114,12 @@ def validate_candidate(
         "remaining_conflicts", snapshot.manifest.get("dependency_warnings", [])
     )
     remaining_core = []
+    project_reqs = _project_requirement_map()
     for name, version in protected_core().items():
-        if snapshot.versions.get(name) != version:
+        actual_version = snapshot.versions.get(name)
+        if actual_version != version and not _version_compatible_with_project(
+            actual_version, project_reqs.get(name)
+        ):
             unchanged = next(
                 (
                     item
@@ -761,7 +1127,7 @@ def validate_candidate(
                     if item.get("tier") == "immutable_core"
                     and item["name"] == name
                     and item.get("expected") == version
-                    and item.get("actual") == snapshot.versions.get(name)
+                    and item.get("actual") == actual_version
                     and name not in snapshot.layer
                 ),
                 None,
@@ -774,7 +1140,7 @@ def validate_candidate(
                 details=[
                     {
                         "name": name,
-                        "actual": snapshot.versions.get(name),
+                        "actual": actual_version,
                         "expected": version,
                     }
                 ],

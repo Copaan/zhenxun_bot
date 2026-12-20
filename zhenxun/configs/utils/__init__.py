@@ -2,6 +2,7 @@ from collections.abc import Callable
 import copy
 from io import StringIO
 from pathlib import Path
+import re
 import sys
 from typing import Any, TypeVar
 
@@ -10,7 +11,9 @@ from nonebot.log import logger as _nonebot_logger
 from nonebot.plugin import _current_plugin, get_plugin_by_module_name
 from pydantic import BaseModel, Field
 from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedBase
 from ruamel.yaml.scanner import ScannerError
+import yaml
 
 from zhenxun.configs.path_config import DATA_PATH
 from zhenxun.utils.pydantic_compat import (
@@ -40,6 +43,91 @@ from .models import (
 _yaml = YAML(pure=True)
 _yaml.indent = 2
 _yaml.allow_unicode = True
+
+try:
+    from yaml import CSafeDumper as _BaseYAMLDumper
+    from yaml import CSafeLoader as _BaseYAMLLoader
+except ImportError:  # pragma: no cover
+    from yaml import SafeDumper as _BaseYAMLDumper
+    from yaml import SafeLoader as _BaseYAMLLoader
+
+
+class _FastYAMLLoader(_BaseYAMLLoader):  # pyright: ignore[reportGeneralTypeIssues]
+    """兼容 YAML 1.2 布尔/整数/浮点与 !!omap 的快速加载器"""
+
+
+def _construct_omap(loader: _FastYAMLLoader, node: Any) -> dict[Any, Any]:
+    result: dict[Any, Any] = {}
+    for sub in node.value:
+        for key_node, value_node in sub.value:
+            result[loader.construct_object(key_node, deep=True)] = (
+                loader.construct_object(value_node, deep=True)
+            )
+    return result
+
+
+def _construct_yaml12_int(loader: _FastYAMLLoader, node: Any) -> int:
+    value = str(loader.construct_scalar(node)).replace("_", "")
+    if value.startswith(("0o", "0O")):
+        return int(value[2:], 8)
+    if value.startswith(("0x", "0X")):
+        return int(value[2:], 16)
+    return int(value, 10)
+
+
+_FastYAMLLoader.add_constructor("tag:yaml.org,2002:omap", _construct_omap)
+_FastYAMLLoader.add_constructor("tag:yaml.org,2002:int", _construct_yaml12_int)
+_FastYAMLLoader.yaml_implicit_resolvers = {
+    first: [
+        item
+        for item in resolvers
+        if item[0]
+        not in (
+            "tag:yaml.org,2002:bool",
+            "tag:yaml.org,2002:int",
+            "tag:yaml.org,2002:float",
+        )
+    ]
+    for first, resolvers in _FastYAMLLoader.yaml_implicit_resolvers.items()
+}
+_FastYAMLLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
+_FastYAMLLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:int",
+    re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$"),
+    list("-+0123456789"),
+)
+_FastYAMLLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(
+        r"^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+]?[0-9]+)?"
+        r"|[-+]?\.[0-9_]+(?:[eE][-+]?[0-9]+)?"
+        r"|[-+]?[0-9][0-9_]*[eE][-+]?[0-9]+"
+        r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"
+    ),
+    list("-+0123456789."),
+)
+
+
+def fast_load_yaml(text: str) -> Any:
+    """使用 C 加速加载器按 YAML 1.2 规则解析配置文本"""
+    return yaml.load(text, Loader=_FastYAMLLoader)
+
+
+def fast_dump_yaml(data: Any) -> str:
+    """使用 C 加速序列化器输出 YAML 文本"""
+    return yaml.dump(
+        data,
+        Dumper=_BaseYAMLDumper,
+        allow_unicode=True,
+        sort_keys=False,
+        indent=2,
+        width=4096,
+    )
+
 
 T = TypeVar("T")
 _MISSING = object()
@@ -236,10 +324,11 @@ class ConfigsManager:
         if not self._simple_file.exists():
             self._simple_data = {}
             return True
+        raw_text: str | None = None
         try:
-            with self._simple_file.open(encoding="utf8") as f:
-                simple_data = _yaml.load(f) or {}
-        except ScannerError as e:
+            raw_text = self._simple_file.read_text(encoding="utf8")
+            simple_data = fast_load_yaml(raw_text) or {}
+        except (yaml.YAMLError, ScannerError) as e:
             mark = getattr(e, "problem_mark", None)
             line = int(mark.line) + 1 if mark is not None else None
             column = int(mark.column) + 1 if mark is not None else None
@@ -278,6 +367,15 @@ class ConfigsManager:
             self._validate_simple_candidate(simple_data)
         except SimpleConfigValidationError as e:
             if raise_on_error:
+                if e.line is None and raw_text is not None:
+                    try:
+                        located = _yaml.load(raw_text)
+                        if isinstance(located, dict):
+                            self._validate_simple_candidate(located)
+                    except SimpleConfigValidationError as located_err:
+                        raise located_err from e.__cause__
+                    except Exception:
+                        pass
                 raise
             logger.warning(f"读取config.yaml失败，已跳过本次重载: {e}", e=e)
             return False
@@ -602,14 +700,24 @@ class ConfigsManager:
 
     @staticmethod
     def _save_yaml(path: Path, data: dict) -> None:
-        """保存配置，并为迁移验证阶段的受控写入记录回退证据"""
+        """保存配置，内容未变化时跳过落盘，并为迁移验证记录回退证据"""
         from zhenxun.services.migration.state import write_startup_configuration
 
-        stream = StringIO()
-        _yaml.dump(data, stream)
-        content = stream.getvalue()
-        if not write_startup_configuration(Path(path), content):
-            Path(path).write_text(content, encoding="utf8")
+        target = Path(path)
+        if isinstance(data, CommentedBase):
+            stream = StringIO()
+            _yaml.dump(data, stream)
+            content = stream.getvalue()
+        else:
+            content = fast_dump_yaml(data)
+        if target.exists():
+            try:
+                if target.read_text(encoding="utf8") == content:
+                    return
+            except OSError:
+                pass
+        if not write_startup_configuration(target, content):
+            target.write_text(content, encoding="utf8")
 
     def remove_groups(
         self, modules: set[str], keys: dict[str, set[str]] | None = None
@@ -726,8 +834,7 @@ class ConfigsManager:
         """
         if not self.file.exists():
             return
-        with open(self.file, encoding="utf8") as f:
-            temp_data = _yaml.load(f)
+        temp_data = fast_load_yaml(self.file.read_text(encoding="utf8"))
         if not temp_data:
             self.file.unlink()
             raise ValueError(
@@ -784,4 +891,6 @@ __all__ = [
     "PluginSetting",
     "RegisterConfig",
     "Task",
+    "fast_dump_yaml",
+    "fast_load_yaml",
 ]

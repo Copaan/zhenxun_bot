@@ -7,12 +7,9 @@ from datetime import datetime
 from pathlib import Path
 import time
 import traceback
-from typing import Literal
+from typing import Any, Literal
 
 import nonebot
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 from tortoise import Tortoise
 
 from zhenxun.builtin_plugins.web_ui.api.configure.setup_access import setup_access
@@ -55,7 +52,7 @@ _probe_lock = asyncio.Lock()
 
 _probe_generation = 0
 _probe_signature = None
-_redis_client: Redis | None = None
+_redis_client: Any = None
 _probe_failures: dict[str, tuple[str, float, int]] = {}
 _probes_stopped = False
 
@@ -236,6 +233,10 @@ async def _probe_cache() -> RuntimeServiceStatus:
         )
 
     if _redis_client is None:
+        from redis.asyncio import Redis
+        from redis.asyncio.retry import Retry
+        from redis.backoff import NoBackoff
+
         _redis_client = Redis(
             host=cache_config.redis_host,
             port=cache_config.redis_port or 6379,

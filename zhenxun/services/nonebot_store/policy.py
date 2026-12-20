@@ -7,7 +7,7 @@ from pathlib import Path
 import shlex
 import sys
 
-from packaging.requirements import InvalidRequirement, Requirement
+from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
@@ -16,45 +16,23 @@ ORM_PACKAGES = frozenset({"nonebot-plugin-orm", "sqlalchemy", "alembic"})
 
 
 def guard_orm_changes(before: dict, after: dict) -> None:
-    """已安装的 ORM 包只能在控制台改变版本，新增与移除不受限制
+    """保留兼容入口，允许通过常规依赖流程管理 ORM 包版本
 
     参数:
         before: 变更前的包版本
         after: 变更后的包版本
-
-    异常:
-        DependencyAnalysisError: 已安装的 ORM 包版本会变化
     """
-    from .dependencies import DependencyAnalysisError
-
-    changes = [
-        {"name": name, "from": before.get(name), "to": after.get(name)}
-        for name in sorted(ORM_PACKAGES)
-        if before.get(name) and after.get(name) and before[name] != after[name]
-    ]
-    if changes:
-        raise DependencyAnalysisError(
-            "orm_dependency_console_required", details=changes
-        )
+    _ = (before, after)
 
 
 def guard_orm_request(names, installed) -> None:
-    """已安装的 ORM 包只能在控制台安装、升级或卸载
+    """保留兼容入口，允许通过常规依赖流程请求 ORM 包变更
 
     参数:
         names: 本次操作的包名
         installed: 当前已安装的包
-
-    异常:
-        DependencyAnalysisError: 操作涉及已安装的 ORM 包
     """
-    from .dependencies import DependencyAnalysisError
-
-    packages = sorted(set(names) & ORM_PACKAGES & set(installed))
-    if packages:
-        raise DependencyAnalysisError(
-            "orm_dependency_console_required", details=packages
-        )
+    _ = (names, installed)
 
 
 def scoped_roots(requirements, scope) -> list[str]:
@@ -203,75 +181,24 @@ def trial_evidence(
 def unresolved_conflict(
     snapshot, conflict: dict, permitted: list[dict], *, migrations=None
 ) -> dict | None:
-    """兼容例外按批准时的证据核验；其余历史冲突按双方基线核验。"""
-    from .dependencies import SOLVER_POLICY_VERSION
+    """判断依赖冲突是否必须阻断安装
 
-    owner, name = conflict["owner"], conflict["name"]
-    matched = False
-    for plugin in snapshot.manifest.get("plugins", {}).values():
-        if canonicalize_name(plugin["project_link"]) != owner:
-            continue
-        for item in plugin.get("compatibility_overrides", []):
-            if item.get("name") != name:
-                continue
-            matched = True
-            evidence = item.get("evidence")
-            if (
-                not isinstance(evidence, dict)
-                or not evidence
-                or conflict.get("kind")
-                or not conflict.get("actual")
-                or item.get("effective_version") != conflict["actual"]
-            ):
-                continue
-            try:
-                if Requirement(
-                    item.get("requirement") or item.get("declared_requirement") or ""
-                ) != Requirement(conflict["requirement"]):
-                    continue
-            except InvalidRequirement:
-                continue
-            expected = trial_evidence(
-                name,
-                snapshot.versions.get(owner),
-                snapshot.sources.get(owner, {}).get("layer"),
-                snapshot.versions.get(name),
-                snapshot.sources.get(name, {}).get("layer"),
-            )
-            if not expected:
-                continue
-            if evidence == expected:
-                return None
-            # 旧收据仅在其已知策略下转换；声明方的旧来源由托管插件清单佐证。
-            legacy = evidence.get("policy_version")
-            if (
-                "schema" not in evidence
-                and SOLVER_POLICY_VERSION == 13
-                and (legacy == 13 or (legacy == 12 and "blitz-py" not in {owner, name}))
-                and expected["owner_source"] == "active_generation"
-                and snapshot.manifest.get("packages", {}).get(owner, {}).get("version")
-                == plugin.get("version")
-                == expected["owner_version"]
-                and item.get("tier")
-                == ("shared_compatible" if expected["constraint"] else "plugin_private")
-                and _same_state(
-                    evidence,
-                    {
-                        k: expected[k]
-                        for k in (
-                            "owner_version",
-                            "dependency_version",
-                            "dependency_source",
-                        )
-                    },
-                )
-            ):
-                if migrations is not None:
-                    migrations.append((item, expected))
-                return None
-    if matched:
-        return {**conflict, "reason": "compatibility_trial_recheck_required"}
-    return None if unchanged_conflict(snapshot, conflict, permitted) else conflict
+    仅对涉及本体核心保护包或 Python 版本不兼容的冲突进行阻断；历史残留或非核心
+    包的元数据版本上限告警仅作提示，不阻断正常安装。
+    """
+    from .dependencies import protected_core
+
+    _ = migrations
+    if conflict.get("kind") in {"requires_python", "missing"}:
+        return conflict
+    core = protected_core()
+    name = conflict.get("name")
+    owner = conflict.get("owner")
+    if name not in core and owner != "pyproject.toml":
+        return None
+    if unchanged_conflict(snapshot, conflict, permitted):
+        return None
+    return conflict
 
 
 def summary_revision(value: dict) -> str:

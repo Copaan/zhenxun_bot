@@ -54,12 +54,13 @@ def manual_requirements(manifest: dict[str, Any]) -> dict[str, list[str]]:
     return result
 
 
-def request_digest(action: str, values: list[str]) -> str:
-    return sha256(
-        json.dumps(
-            [action, normalize_requirements(values, action)], sort_keys=True
-        ).encode()
-    ).hexdigest()
+def request_digest(
+    action: str, values: list[str], remove_conflicts: list[str] | None = None
+) -> str:
+    payload: list[Any] = [action, normalize_requirements(values, action)]
+    if remove_conflicts:
+        payload.append(sorted(normalize_requirements(remove_conflicts, "uninstall")))
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 async def preview_manual_dependencies(
@@ -69,12 +70,13 @@ async def preview_manual_dependencies(
     manifest: dict[str, Any] | None = None,
     restore: bool = False,
     preferences: dict[str, str] | None = None,
+    remove_conflicts: list[str] | None = None,
 ) -> dict[str, Any]:
     """生成手动依赖的安装或卸载计划，不安装也不修改当前清单
 
-    安装时与其他依赖来源一起解析；卸载时移除不再被其他来源声明的包，以及只为它们
-    安装、未被源码插件导入的子依赖。恢复备份时 restore 为 True：解析允许构建源码包，
-    ORM 包可以随计划安装或变更。
+    安装时与其他依赖来源一起解析，可选同时移除用户确认的非核心冲突包；
+    卸载时允许卸载任意非核心依赖（含依赖层与基础环境中的非本体核心包），
+    并对仍被本地插件导入、加载或依赖的包返回影响提示。
 
     参数:
         values: 依赖声明
@@ -82,6 +84,7 @@ async def preview_manual_dependencies(
         manifest: 作为基线的依赖层清单，为空时使用当前清单
         restore: 是否为恢复备份生成的计划
         preferences: 当前环境中没有的包优先选用的版本
+        remove_conflicts: 安装时一并移除的非核心冲突包名
 
     返回:
         dict[str, Any]: 依赖计划
@@ -91,33 +94,50 @@ async def preview_manual_dependencies(
     )
 
     from .dependencies import (
+        FORBIDDEN_LAYER_PACKAGES,
         SOLVER_POLICY_VERSION,
         DependencyAnalysisError,
         environment_report,
-        protected_core,
+        project_closure,
         resolve_layer,
     )
-    from .environment import capture_environment, released_packages
-    from .policy import guard_orm_request, retained_conflicts, summary_revision
+    from .environment import capture_environment, package_inventory, released_packages
+    from .policy import retained_conflicts, summary_revision
 
     requested = normalize_requirements(values, action)
+    conflict_removals = (
+        normalize_requirements(remove_conflicts, "uninstall")
+        if remove_conflicts
+        else {}
+    )
     snapshot = capture_environment()
     report = environment_report(snapshot=snapshot)
-    if report["interpreter_mismatch"] or report["project_lock_stale"]:
-        raise DependencyAnalysisError("dependency_environment_unconfirmed")
     if report["layer_mismatch"] or report["immutable_drift"]:
         raise DependencyAnalysisError("dependency_environment_repair_required")
-    if not restore:
-        guard_orm_request(requested, snapshot.versions)
+    core_closure = set(project_closure()) | set(FORBIDDEN_LAYER_PACKAGES)
     target = deepcopy(manifest if manifest is not None else snapshot.manifest)
     original = deepcopy(target)
     roots = manual_requirements(target)
     current = snapshot.versions
     base = {name: dist.version for name, dist in snapshot.base.items()}
-    retained = []
+    retained: list[dict[str, Any]] = []
+    base_uninstall: list[str] = []
+    impact_warnings: list[dict[str, Any]] = []
     diagnostic = ""
     source_build_required = False
+    result: dict[str, Any] = {}
     if action == "install":
+        if conflict_removals:
+            protected_hits = sorted(set(conflict_removals) & core_closure)
+            if protected_hits:
+                raise DependencyAnalysisError(
+                    "dependency_core_protected", details=protected_hits
+                )
+            for name in conflict_removals:
+                roots.pop(name, None)
+                target.setdefault("packages", {}).pop(name, None)
+                if name in base:
+                    base_uninstall.append(name)
         roots.update(requested)
         target["manual_requirements"] = roots
         result = await resolve_layer(
@@ -125,7 +145,8 @@ async def preview_manual_dependencies(
             snapshot=snapshot,
             manifest=target,
             sources=receipt_dependency_inputs(),
-            allow_build=restore,
+            replaced=frozenset(conflict_removals),
+            allow_build=True,
             restore=restore,
             preferences=preferences,
         )
@@ -133,35 +154,34 @@ async def preview_manual_dependencies(
         source_build_required = result["source_build_required"]
         diagnostic = result["diagnostic"]
     else:
-        missing = sorted(set(requested) - set(roots))
-        if missing:
-            raise DependencyAnalysisError("dependency_not_managed", details=missing)
-        for name in requested:
-            roots.pop(name)
-        target["manual_requirements"] = roots
-        packages = target.setdefault("packages", {})
-        core = protected_core()
-        for name in requested:
-            owners = sorted(
-                {
-                    item["owner"]
-                    for item in snapshot.declarations
-                    if item["name"] == name
-                    and item["owner"] not in {f"manual:{key}" for key in requested}
-                    and item["owner"] not in requested
-                }
-                | ({"project"} if name in core else set())
+        protected_hits = sorted(set(requested) & core_closure)
+        if protected_hits:
+            raise DependencyAnalysisError(
+                "dependency_core_protected", details=protected_hits
             )
-            if owners:
-                retained.append(
-                    {"name": name, "owners": owners, "version": current.get(name)}
-                )
-                continue
+        inv_by_name = {
+            item["name"]: item for item in package_inventory(snapshot)["items"]
+        }
+        packages = target.setdefault("packages", {})
+        for name in requested:
+            roots.pop(name, None)
             packages.pop(name, None)
             if name in base:
-                retained.append(
-                    {"name": name, "owners": ["base"], "version": base[name]}
+                base_uninstall.append(name)
+            info = inv_by_name.get(name)
+            if info and info.get("risk") == "in_use_warning":
+                impact_warnings.append(
+                    {
+                        "name": name,
+                        "version": info.get("version"),
+                        "tags": info.get("tags", []),
+                        "imported_by": info.get("imported_by", {}),
+                        "loaded_modules": info.get("loaded_modules", []),
+                        "dependents": info.get("dependents", []),
+                        "owners": info.get("owners", []),
+                    }
                 )
+        target["manual_requirements"] = roots
         try:
             sources = receipt_dependency_inputs()
             released, imported = released_packages(
@@ -172,8 +192,9 @@ async def preview_manual_dependencies(
         for name in released:
             packages.pop(name, None)
         retained.extend(imported)
+    base_uninstall = sorted(set(base_uninstall))
     effective = {
-        **base,
+        **{name: ver for name, ver in base.items() if name not in set(base_uninstall)},
         **{name: info["version"] for name, info in target["packages"].items()},
     }
     changes = [
@@ -193,27 +214,31 @@ async def preview_manual_dependencies(
     target["dependency_warnings"] = retained_conflicts(
         snapshot, {item["name"] for item in changes}
     )
+    no_change = target == original and not base_uninstall
+    layer_changed = target.get("packages") != original.get("packages")
     plan = {
         "target_manifest": target,
         "fingerprint": report["fingerprint"],
-        "request_digest": request_digest(action, values),
+        "request_digest": request_digest(
+            action, values, remove_conflicts=list(conflict_removals)
+        ),
         "solver_policy_version": SOLVER_POLICY_VERSION,
         "changes": changes,
         "retained": retained,
+        "base_uninstall": base_uninstall,
+        "remove_conflicts": sorted(conflict_removals),
+        "impact_warnings": impact_warnings,
         "manual_requirements": roots,
         "source_build_required": source_build_required,
         "database_migration_possible": restore
         and action == "install"
         and "nonebot-plugin-orm" in result["resolved"],
         "diagnostic": diagnostic,
-        "no_change": target == original,
+        "no_change": no_change,
         "blocked_reasons": [],
         "remaining_conflicts": target["dependency_warnings"],
-        "restart_required": bool(
-            changes or target.get("packages") != original.get("packages")
-        ),
-        "declaration_only": not changes
-        and target.get("packages") == original.get("packages"),
+        "restart_required": bool(changes or layer_changed or base_uninstall),
+        "declaration_only": not changes and not layer_changed and not base_uninstall,
     }
     plan["summary_revision"] = summary_revision(plan)
     return plan
@@ -283,12 +308,9 @@ def stage_requirement_files(files: list[Path]) -> bool:
                 manifest=target,
                 sources=sources,
                 replaced=frozenset(owners),
+                allow_build=True,
             )
         )
-        if result["source_build_required"]:
-            raise DependencyAnalysisError(
-                "source_build_confirmation_required", result["diagnostic"]
-            )
         target["packages"] = result["packages"]
     released, _ = released_packages(
         original, target, sources_before=sources, sources_after=sources
@@ -371,10 +393,6 @@ def stage_plan(
 
     if plan["no_change"]:
         return False
-    if plan["source_build_required"] and not restore:
-        raise DependencyAnalysisError(
-            "source_build_confirmation_required", plan["diagnostic"]
-        )
     migration = restore and (
         plan.get("database_migration_possible", False)
         or "nonebot-plugin-orm"

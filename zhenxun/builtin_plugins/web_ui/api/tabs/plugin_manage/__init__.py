@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
 
 from zhenxun.models.plugin_info import PluginInfo as DbPluginInfo
@@ -16,6 +16,7 @@ from ....base_model import Result
 from ....utils import authentication
 from .data_source import ApiDataSource
 from .model import (
+    ArchiveInstallPayload,
     BatchUpdatePlugins,
     BatchUpdateResult,
     InstallDependenciesPayload,
@@ -269,6 +270,19 @@ async def _(payload: RenameMenuTypePayload) -> Result[str]:
         return Result.fail(info=f"发生未知错误: {type(e).__name__}")
 
 
+@router.get(
+    "/dependencies/inventory",
+    dependencies=[authentication()],
+    response_model=Result,
+    response_class=JSONResponse,
+    description="获取已安装依赖与使用来源清单",
+)
+async def dependency_inventory() -> Result:
+    from .manual_dependencies import inventory
+
+    return await inventory()
+
+
 @router.post(
     "/dependencies/preview",
     dependencies=[authentication()],
@@ -292,3 +306,74 @@ async def _(payload: InstallDependenciesPayload) -> Result:
     from .manual_dependencies import apply
 
     return await apply(payload)
+
+
+@router.post(
+    "/archive/analyze",
+    dependencies=[authentication()],
+    response_model=Result,
+    response_class=JSONResponse,
+    description="上传并分析本地插件压缩包",
+)
+async def analyze_plugin_archive_endpoint(file: UploadFile = File(...)) -> Result:
+    from zhenxun.services.plugin_store.plugin_archive import (
+        MAX_ARCHIVE_BYTES,
+        PluginArchiveError,
+        analyze_plugin_archive,
+    )
+
+    try:
+        content = await file.read(MAX_ARCHIVE_BYTES + 1)
+        data = await analyze_plugin_archive(file.filename or "plugin.zip", content)
+        return Result.ok(data)
+    except PluginArchiveError as error:
+        return Result.fail(
+            error.code,
+            code=400,
+            details={"message": str(error), "issues": error.details},
+        )
+    except Exception as error:
+        logger.error("分析插件压缩包失败", "WebUi", e=error)
+        return Result.fail(f"分析插件压缩包失败: {error}")
+
+
+@router.post(
+    "/archive/install",
+    dependencies=[authentication()],
+    response_model=Result,
+    response_class=JSONResponse,
+    description="确认安装已分析的本地插件压缩包",
+)
+async def install_plugin_archive_endpoint(payload: ArchiveInstallPayload) -> Result:
+    from zhenxun.services.plugin_store.plugin_archive import (
+        PluginArchiveError,
+        install_plugin_archive,
+    )
+
+    from .store import StoreOperationBusyError, _store_operation
+
+    try:
+        async with _store_operation(
+            operation_id=payload.operation_id or payload.upload_id,
+            owner="webui.archive-install",
+        ):
+            data = await install_plugin_archive(
+                payload.upload_id,
+                module_name=payload.module_name,
+                extra_requirements=payload.extra_requirements,
+                remove_conflicts=payload.remove_conflicts,
+                overwrite=payload.overwrite,
+                operation_id=payload.operation_id,
+            )
+        return Result.ok(data, info="插件导入操作已完成")
+    except StoreOperationBusyError:
+        return Result.fail("plugin_operation_in_progress", code=409)
+    except PluginArchiveError as error:
+        raw = error.details
+        details: dict = {"message": str(error), "issues": raw}
+        if isinstance(raw, dict) and raw.get("conflict_blockers"):
+            details["conflict_blockers"] = raw["conflict_blockers"]
+        return Result.fail(error.code, code=409, details=details)
+    except Exception as error:
+        logger.error("安装插件压缩包失败", "WebUi", e=error)
+        return Result.fail(f"安装插件压缩包失败: {error}")

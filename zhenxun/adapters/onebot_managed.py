@@ -10,6 +10,7 @@ import inspect
 import json
 import time
 from typing import Any, ClassVar, cast
+import weakref
 
 from nonebot.adapters import Bot as BaseBot
 from nonebot.adapters.onebot.store import ResultStore
@@ -62,15 +63,34 @@ class SendTimeout(NetworkError):
     """调用已发给协议端但超时未收到结果，协议端可能已经执行"""
 
 
+def _send_target(data: dict[str, Any]) -> str:
+    """从 OneBot 发送参数中提取会话目标键，用于同目标串行、跨目标并发"""
+    if (group_id := data.get("group_id")) is not None:
+        return f"group:{group_id}"
+    if (user_id := data.get("user_id")) is not None:
+        return f"user:{user_id}"
+    return ""
+
+
 class _BotQueue:
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
+        self.pace_lock = asyncio.Lock()
+        self.target_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self.size = 0
         self.last = 0.0
 
+    def target_lock(self, target: str) -> asyncio.Lock:
+        lock = self.target_locks.get(target)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.target_locks[target] = lock
+        return lock
+
 
 class SendQueue:
-    """OneBot 发送队列：每个 Bot 按到达顺序逐条发送，相邻两条保持最小间隔"""
+    """OneBot 发送队列：同会话保序发送，同 Bot 限速，跨会话并发执行"""
 
     _bots: ClassVar[dict[str, _BotQueue]] = {}
     _pending: ClassVar[int] = 0
@@ -79,12 +99,19 @@ class SendQueue:
     _drained: ClassVar[asyncio.Event | None] = None
 
     @classmethod
-    async def call(cls, self_id: str, send: Callable[[], Awaitable[Any]]) -> Any:
+    async def call(
+        cls,
+        self_id: str,
+        send: Callable[[], Awaitable[Any]],
+        *,
+        target: str | None = None,
+    ) -> Any:
         """排队发送
 
         参数:
             self_id: Bot id
             send: 实际发送的调用
+            target: 目标会话键，同目标保持发送顺序，不同目标可并发等待回包
 
         返回:
             Any: 发送结果
@@ -98,19 +125,23 @@ class SendQueue:
         if queue.size >= _QUEUE_LIMIT:
             log("WARNING", f"Bot {escape_tag(self_id)} 发送队列已满，拒绝发送")
             raise SendRejected("send_queue_full")
+        target_lock = queue.target_lock(target or "")
         queue.size += 1
         cls._pending += 1
         try:
-            async with queue.lock:
+            async with target_lock:
                 if cls._closed:
                     raise SendRejected("send_queue_stopping")
-                wait = queue.last + _SEND_INTERVAL - time.monotonic()
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                try:
-                    return await send()
-                finally:
+                async with queue.pace_lock:
+                    if cls._closed:
+                        raise SendRejected("send_queue_stopping")
+                    wait = queue.last + _SEND_INTERVAL - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    if cls._closed:
+                        raise SendRejected("send_queue_stopping")
                     queue.last = time.monotonic()
+                return await send()
         finally:
             queue.size -= 1
             cls._pending -= 1
@@ -191,7 +222,9 @@ class ManagedOneBotAdapter(Adapter):
     async def _call_api(self, bot: Bot, api: str, **data: Any) -> Any:
         if api in _QUEUED_APIS:
             return await SendQueue.call(
-                bot.self_id, lambda: self._call_api_unqueued(bot, api, **data)
+                bot.self_id,
+                lambda: self._call_api_unqueued(bot, api, **data),
+                target=_send_target(data),
             )
         return await self._call_api_unqueued(bot, api, **data)
 

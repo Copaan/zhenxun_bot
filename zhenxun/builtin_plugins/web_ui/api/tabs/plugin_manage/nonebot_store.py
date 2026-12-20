@@ -523,19 +523,9 @@ async def _analyze(analysis: dict[str, Any]) -> None:
         else:
             plugin, registry_meta = await get_registry_plugin(analysis["project_link"])
             reasons = _basic_block_reasons(plugin)
-        external = (
-            None if managed else _external_version(analysis["project_link"], inventory)
-        )
         action = analysis["action"]
         if action == "install" and managed:
             reasons.append({"code": "plugin_already_managed", "message": "插件已安装"})
-        if action == "install" and external:
-            reasons.append(
-                {
-                    "code": "external_install_not_managed",
-                    "message": "同名分发包由 WebUI 外部安装，不能自动接管",
-                }
-            )
         if action in {"update", "uninstall"} and not managed:
             reasons.append(
                 {"code": "plugin_not_managed", "message": "该插件不由 WebUI 管理"}
@@ -569,7 +559,7 @@ async def _analyze(analysis: dict[str, Any]) -> None:
                 metadata or {},
                 manifest=manifest,
                 prefer_existing=analysis.get("prefer_existing", True),
-                allow_build=analysis.get("allow_source_build", False),
+                allow_build=analysis.get("allow_source_build", True),
             )
         )
         from zhenxun.services.nonebot_store.policy import summary_revision

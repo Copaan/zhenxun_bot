@@ -481,10 +481,6 @@ class LifecycleKernel:
                 raise
         finally:
             self._starting_tasks.discard(task)  # type: ignore[arg-type]
-        if registration.state is ComponentState.READY:
-            from zhenxun.services.startup import startup_coordinator
-
-            startup_coordinator.reconcile_restart_state()
 
     def _task_failed(
         self, component_id: str, task: asyncio.Task[Any], error: BaseException

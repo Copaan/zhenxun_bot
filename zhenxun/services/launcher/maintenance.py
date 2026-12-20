@@ -55,7 +55,6 @@ def execute(action: str) -> None:
             "pending",
             "snapshot_ready",
             "importing",
-            "awaiting_orm",
             "failed_import",
             "committing",
             "rollback_target",

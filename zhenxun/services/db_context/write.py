@@ -431,6 +431,10 @@ async def notify_bulk_write(model) -> None:
             from zhenxun.services.group_settings_service import group_settings_service
 
             await group_settings_service.invalidate_all()
+        elif table == "ai_chat_scene":
+            from zhenxun.models.ai_chat_scene import AIChatScene
+
+            AIChatScene.clear_disabled_cache()
 
     key = ("bulk", table)
     if not defer(key, reconcile):

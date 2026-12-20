@@ -136,8 +136,12 @@ async def _(
         await MessageUtils.build_message(image_bytes).finish()
 
 
+async def _is_qq_welcome_event(event: Event) -> bool:
+    return isinstance(event, FriendAddEvent | GroupAddRobotEvent)
+
+
 _qq_welcome = on_notice(
-    rule=lambda event: isinstance(event, FriendAddEvent | GroupAddRobotEvent),
+    rule=_is_qq_welcome_event,
     priority=10,
     block=False,
 )

@@ -12,9 +12,6 @@ from dotenv import dotenv_values
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 
 from zhenxun.configs.environment import environment_file, environment_target
 from zhenxun.services.cache import cache_config
@@ -195,6 +192,10 @@ async def _database_status() -> dict:
 async def _redis_metrics(config: CacheConfig) -> dict:
     if config.mode != "REDIS":
         return {"status": "not_applicable"}
+    from redis.asyncio import Redis
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
+
     client = Redis(
         host=config.host,
         port=config.port,
@@ -407,6 +408,10 @@ async def clear_database_cache(payload: CacheAction) -> Result:
     cache = _applied_cache()
     if cache.mode != "REDIS":
         raise HTTPException(status_code=409, detail="当前未启用 Redis 缓存。")
+    from redis.asyncio import Redis
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
+
     client = Redis(
         host=cache.host,
         port=cache.port,

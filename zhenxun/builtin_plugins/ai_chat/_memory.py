@@ -4,6 +4,8 @@
 被召回时增强，衰减到很低时归档；归档的记忆不再召回，可在 WebUI 恢复。
 """
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Iterable
 import json
@@ -12,7 +14,6 @@ import re
 import time
 from typing import Any, ClassVar, Literal
 
-import numpy as np
 from tortoise.expressions import F, Q
 from tortoise.timezone import now
 from tortoise.transactions import in_transaction
@@ -362,6 +363,8 @@ class Memory:
             return [None] * len(texts)
         out: list[bytes | None] = []
         try:
+            import numpy as np
+
             for i in range(0, len(texts), EMBED_BATCH):
                 response = await embed(
                     texts[i : i + EMBED_BATCH], model=model, task=task
@@ -412,7 +415,9 @@ class Memory:
             facts=facts or [],
             participants=participants or [],
             importance=min(1.0, max(0.0, float(importance))),
-            tokens=_tokens(content, topics or [], facts or [], participants or []),
+            tokens=await asyncio.to_thread(
+                _tokens, content, topics or [], facts or [], participants or []
+            ),
             vector=vector,
             source=source,
             author_id=author_id,
@@ -437,8 +442,8 @@ class Memory:
         changed = "content" in values and values["content"] != memory.content
         for key, value in values.items():
             setattr(memory, key, value)
-        memory.tokens = _tokens(
-            memory.content, memory.topics, memory.facts, memory.participants
+        memory.tokens = await asyncio.to_thread(
+            _tokens, memory.content, memory.topics, memory.facts, memory.participants
         )
         if changed:
             memory.vector = (await cls._embed([memory.content]))[0]  # pyright: ignore [reportAttributeAccessIssue]
@@ -484,7 +489,9 @@ class Memory:
         index = await cls.index(scope)
         if not query or not index.ids:
             return []
-        words = tokenize(query)
+        import numpy as np
+
+        words = await asyncio.to_thread(tokenize, query)
         vector = None
         if index.dim:
             blob = (await cls._embed([query], "query"))[0]

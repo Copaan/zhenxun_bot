@@ -412,8 +412,8 @@ class PluginHost:
     ) -> None:
         from zhenxun.services.lifecycle import lifecycle_kernel
         from zhenxun.utils.manager.priority_manager import (
+            _collect_hook_pairs,
             _run_hook,
-            _shutdown_hooks,
             lifecycle_component_ids,
         )
 
@@ -428,7 +428,7 @@ class PluginHost:
             except Exception as error:
                 notes.append(f"component_stop_failed:{type(error).__name__}")
         try:
-            hooks = _shutdown_hooks()
+            _, hooks, _ = _collect_hook_pairs()
         except Exception:
             hooks = {}
         covered = {
@@ -562,8 +562,8 @@ class PluginHost:
         from zhenxun.services.plugin_init import PluginInitManager
         from zhenxun.utils.manager.priority_manager import (
             HookDeclarationError,
+            _collect_hook_pairs,
             _sync_kernel_declarations,
-            _validate_hook_pairs,
             lifecycle_component_ids,
         )
 
@@ -598,7 +598,7 @@ class PluginHost:
                 _restore_kept_plugin(name)
             plugins = [plugin, *(p for p in new_plugins() if p is not plugin)]
             own = registry.Ownership.of(*plugins)
-            _validate_hook_pairs()
+            _collect_hook_pairs()
             for key in list(PluginInitManager.plugins):
                 if own.module_owned(key):
                     await PluginInitManager.install(key, raise_on_error=True)

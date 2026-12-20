@@ -24,7 +24,6 @@ RUNNING = frozenset(
         "pending",
         "snapshot_ready",
         "applying",
-        "awaiting_orm",
         "importing",
         "verifying",
         "committing",
@@ -1046,56 +1045,6 @@ def dependency_ready(request: dict) -> int | None:
     ):
         raise RestoreError("migration_dependency_not_applied")
     return child["generation"]
-
-
-def defer_for_manual_orm(request: dict) -> bool:
-    """仅将尚未写库、代际未切换的本任务 ORM 阻断保留为人工处理等待"""
-    import os
-    import shlex
-    import subprocess
-    import sys
-
-    from zhenxun.services.nonebot_store import storage
-
-    child = storage.pending_transaction() or {}
-    revision = (request.get("dependencies") or {}).get("revision")
-    if child.get("state") != "migration_blocked":
-        return False
-    if (
-        not revision
-        or child.get("revision") != revision
-        or child.get("parent_operation_id") != request["operation_id"]
-        or child.get("orm_write_started")
-        or request.get("import_started")
-        or storage.load_manifest().get("active_generation")
-        != (child.get("base_manifest") or {}).get("active_generation")
-    ):
-        raise RestoreError("migration_dependency_wait_unconfirmed")
-    command = [
-        sys.executable,
-        "-m",
-        "zhenxun.services.nonebot_store.orm_migration",
-        "manual-upgrade",
-        "--revision",
-        revision,
-        "--backup-confirmed",
-    ]
-    display = (
-        subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
-    )
-    message = (
-        "插件 ORM 需要人工升级，数据尚未导入。停止当前实例并备份插件数据库后，"
-        f"在项目目录运行：{display}；完成后重新运行 zx run，原任务将自动续查。"
-    )
-    if request["state"] != "awaiting_orm" or request.get("error") != message:
-        _save(
-            request,
-            state="awaiting_orm",
-            error_code="external_database_manual_migration_required",
-            error=message,
-            error_detail={"command": command, "requires_stop": True},
-        )
-    return True
 
 
 def bind_worker(startup_id: str) -> None:

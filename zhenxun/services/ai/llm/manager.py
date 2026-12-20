@@ -447,8 +447,8 @@ async def _cleanup_chat_history() -> None:
 
 
 @PriorityLifecycle.on_startup(
-    priority=80,
-    stage="runtime",
+    priority=10,
+    stage="warmup",
     timeout=30,
     parallel_safe=True,
     failure_policy="degrade",

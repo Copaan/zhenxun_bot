@@ -204,3 +204,15 @@ class InstallDependenciesPayload(BaseModel):
     confirmed: bool = False
     confirm_source_build: bool = False
     summary_revision: str | None = None
+    remove_conflicts: list[str] = Field(default_factory=list)
+
+
+class ArchiveInstallPayload(BaseModel):
+    """本地插件压缩包安装参数"""
+
+    upload_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    module_name: str | None = Field(default=None, min_length=1, max_length=120)
+    extra_requirements: list[str] = Field(default_factory=list)
+    remove_conflicts: list[str] = Field(default_factory=list)
+    overwrite: bool = False
+    operation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")

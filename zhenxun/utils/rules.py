@@ -34,7 +34,7 @@ def admin_check(a: int | str = 1, key: str | None = None) -> Rule:
     return Rule(_rule)
 
 
-def ensure_group(session: Uninfo) -> bool:
+async def ensure_group(session: Uninfo) -> bool:
     """
     是否在群聊中
 

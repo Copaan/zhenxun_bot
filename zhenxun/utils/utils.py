@@ -233,6 +233,31 @@ def win_on_rm_error(
         logger.debug(f"删除失败重试仍失败: {path}")
 
 
+_PLUGIN_MODULE_MAP: dict[str, str] = {}
+_PLUGIN_MODULE_KEYS: set[str] = set()
+
+
+def _lookup_plugin_name_by_module(module_name: str) -> str | None:
+    """按模块路径查找对应插件名，按已加载插件集合变化惰性刷新缓存"""
+    from nonebot.plugin import _plugins
+
+    if _plugins.keys() != _PLUGIN_MODULE_KEYS:
+        _PLUGIN_MODULE_MAP.clear()
+        for plugin in _plugins.values():
+            _PLUGIN_MODULE_MAP[plugin.module_name] = plugin.name
+        _PLUGIN_MODULE_KEYS.clear()
+        _PLUGIN_MODULE_KEYS.update(_plugins.keys())
+
+    current = module_name
+    while current:
+        if (name := _PLUGIN_MODULE_MAP.get(current)) is not None:
+            return name
+        if "." not in current:
+            break
+        current = current.rsplit(".", 1)[0]
+    return None
+
+
 def infer_plugin_namespace(
     default: str = "global",
 ) -> str:
@@ -247,7 +272,6 @@ def infer_plugin_namespace(
     返回:
         str: 插件名
     """
-    from nonebot.plugin import get_plugin_by_module_name
     from nonebot.plugin.manager import _current_plugin
 
     plugin = _current_plugin.get()
@@ -263,9 +287,8 @@ def infer_plugin_namespace(
         ):
             continue
 
-        plugin = get_plugin_by_module_name(m_name)
-        if plugin:
-            return plugin.name
+        if (plugin_name := _lookup_plugin_name_by_module(m_name)) is not None:
+            return plugin_name
 
         parts = m_name.split(".")
         for keyword in ("plugins", "builtin_plugins"):

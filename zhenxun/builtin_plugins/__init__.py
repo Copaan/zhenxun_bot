@@ -20,40 +20,93 @@ from zhenxun.services.log import logger
 from zhenxun.utils.decorator.shop import shop_register
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 from zhenxun.utils.platform import PlatformUtils
+from zhenxun.utils.time_utils import TimeUtils
 
 driver: Driver = nonebot.get_driver()
 
+_RECONNECT_MERGE_SECONDS = 120.0
+_BOT_CONNECT_LOG_LOCKS: dict[str, asyncio.Lock] = {}
 
-@driver.on_bot_connect
-async def _(bot: Bot):
+
+def _get_bot_connect_lock(storage_bot_id: str) -> asyncio.Lock:
+    """获取指定 Bot 连接日志串行锁，防止断线重连并发交错"""
+    lock = _BOT_CONNECT_LOG_LOCKS.get(storage_bot_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BOT_CONNECT_LOG_LOCKS[storage_bot_id] = lock
+    return lock
+
+
+def _elapsed_seconds(now: datetime, prev: datetime) -> float:
+    """计算两个时间点相差秒数，自动对齐时区信息"""
+    if now.tzinfo is not None and prev.tzinfo is None:
+        prev = prev.replace(tzinfo=now.tzinfo)
+    elif now.tzinfo is None and prev.tzinfo is not None:
+        now = now.replace(tzinfo=prev.tzinfo)
+    return (now - prev).total_seconds()
+
+
+async def _record_bot_connect(bot: Bot) -> None:
+    """记录 Bot 连接；120 秒内断线重连时合并并删除上次断开记录"""
     logger.debug(f"Bot: {bot.self_id} 建立连接...")
     if not database_ready():
         logger.warning("bot_connect_database_not_ready: 跳过连接记录，数据库尚未就绪")
         return
     storage_bot_id = PlatformUtils.get_storage_bot_id(bot)
-    await BotConnectLog.create(
-        bot_id=storage_bot_id,
-        platform=bot.adapter,
-        connect_time=datetime.now(),
-        type=1,
-    )
+    now = TimeUtils.now()
+    async with _get_bot_connect_lock(storage_bot_id):
+        last_log = (
+            await BotConnectLog.filter(bot_id=storage_bot_id).order_by("-id").first()
+        )
+        if (
+            last_log is not None
+            and last_log.type == 0
+            and 0
+            <= _elapsed_seconds(now, last_log.connect_time)
+            <= _RECONNECT_MERGE_SECONDS
+        ):
+            await last_log.delete()
+            logger.debug(
+                f"Bot: {bot.self_id} 在 {int(_RECONNECT_MERGE_SECONDS)}s 内重连，"
+                "已合并短时断连记录"
+            )
+            return
+        await BotConnectLog.create(
+            bot_id=storage_bot_id,
+            platform=bot.adapter,
+            connect_time=now,
+            type=1,
+        )
 
 
-@driver.on_bot_disconnect
-async def _(bot: Bot):
+async def _record_bot_disconnect(bot: Bot) -> None:
+    """记录 Bot 断开连接"""
     logger.debug(f"Bot: {bot.self_id} 断开连接...")
     if not database_ready():
         logger.debug("bot_disconnect_database_not_ready: 跳过断连记录")
         return
+    storage_bot_id = PlatformUtils.get_storage_bot_id(bot)
+    now = TimeUtils.now()
     try:
-        await BotConnectLog.create(
-            bot_id=PlatformUtils.get_storage_bot_id(bot),
-            platform=bot.adapter,
-            connect_time=datetime.now(),
-            type=0,
-        )
+        async with _get_bot_connect_lock(storage_bot_id):
+            await BotConnectLog.create(
+                bot_id=storage_bot_id,
+                platform=bot.adapter,
+                connect_time=now,
+                type=0,
+            )
     except Exception as e:
         logger.warning(f"记录bot: {bot.self_id} 断开连接失败", e=e)
+
+
+@driver.on_bot_connect
+async def _(bot: Bot):
+    await _record_bot_connect(bot)
+
+
+@driver.on_bot_disconnect
+async def _(bot: Bot):
+    await _record_bot_disconnect(bot)
 
 
 SIGN_SQL = """

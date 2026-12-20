@@ -11,7 +11,6 @@ import os
 
 from zhenxun.services.nonebot_store.dependencies import (
     DependencyAnalysisError,
-    environment_report_async,
     safe_process_error,
 )
 from zhenxun.services.nonebot_store.manual import (
@@ -21,6 +20,7 @@ from zhenxun.services.nonebot_store.manual import (
 from zhenxun.services.nonebot_store.runtime import (
     prepare_generation,
     stage_generation,
+    uninstall_base_packages,
 )
 from zhenxun.services.nonebot_store.storage import (
     active_transaction as pending_transaction,
@@ -55,15 +55,30 @@ def _revision(transaction: dict | None) -> str:
 
 
 def _failure(error: Exception) -> Result:
+    raw_details = getattr(error, "details", None)
+    details: dict = {
+        "stage": "dependency_transaction",
+        "diagnostic": safe_process_error(str(error)),
+        "issues": raw_details,
+    }
+    if isinstance(raw_details, dict) and raw_details.get("conflict_blockers"):
+        details["conflict_blockers"] = raw_details["conflict_blockers"]
     return Result.fail(
         getattr(error, "code", type(error).__name__),
         code=409,
-        details={
-            "stage": "dependency_transaction",
-            "diagnostic": safe_process_error(str(error)),
-            "issues": getattr(error, "details", None),
-        },
+        details=details,
     )
+
+
+async def inventory() -> Result:
+    """获取当前环境全部已安装包及其所在层、核心保护态与引用来源"""
+    try:
+        from zhenxun.services.nonebot_store.environment import package_inventory
+
+        data = await asyncio.to_thread(package_inventory)
+        return Result.ok(data)
+    except Exception as error:
+        return _failure(error)
 
 
 async def preview(payload: InstallDependenciesPayload) -> Result:
@@ -81,6 +96,7 @@ async def preview(payload: InstallDependenciesPayload) -> Result:
             payload.dependencies,
             payload.handle_type,
             manifest=manifest,
+            remove_conflicts=payload.remove_conflicts or None,
         )
         if pending and plan.get("declaration_only"):
             plan.update(declaration_only=False, restart_required=True)
@@ -88,9 +104,7 @@ async def preview(payload: InstallDependenciesPayload) -> Result:
 
             plan["summary_revision"] = summary_revision(plan)
         if _revision(pending_transaction()) != _revision(pending):
-            return Result.fail("environment_analysis_stale", code=409)
-        if (await environment_report_async())["fingerprint"] != plan["fingerprint"]:
-            return Result.fail("environment_analysis_stale", code=409)
+            return Result.fail("dependency_transaction_pending", code=409)
         identity = _PREVIEWS.put({**plan, "pending_revision": _revision(pending)})
         return Result.ok(
             {
@@ -110,7 +124,11 @@ def _binding(payload: InstallDependenciesPayload) -> str:
     return sha256(
         json.dumps(
             [
-                request_digest(payload.handle_type, payload.dependencies),
+                request_digest(
+                    payload.handle_type,
+                    payload.dependencies,
+                    remove_conflicts=payload.remove_conflicts or None,
+                ),
                 payload.preview_id,
                 payload.expected_fingerprint,
                 payload.confirmed,
@@ -124,8 +142,6 @@ def _binding(payload: InstallDependenciesPayload) -> str:
 
 async def apply(payload: InstallDependenciesPayload) -> Result:
     """Keep accepted work alive across request cancellation, keyed by operation ID."""
-    if not payload.preview_id or not payload.expected_fingerprint:
-        return Result.fail("dependency_preview_required", code=409)
     if not payload.operation_id or not payload.confirmed:
         return Result.fail("dependency_confirmation_required", code=400)
     try:
@@ -156,28 +172,52 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
         ):
             if replayed := replayed_bound_operation(identity, binding):
                 return replayed
-            plan = _PREVIEWS.get(str(payload.preview_id))
             pending = pending_transaction()
-            if not plan:
-                return Result.fail("environment_analysis_stale", code=409)
-            if (
-                plan["request_digest"]
-                != request_digest(payload.handle_type, payload.dependencies)
-                or plan["fingerprint"] != payload.expected_fingerprint
-                or _revision(pending) != plan["pending_revision"]
-                or (await environment_report_async())["fingerprint"]
-                != plan["fingerprint"]
-            ):
-                return Result.fail("environment_analysis_stale", code=409)
-            if (
-                payload.summary_revision is not None
-                and payload.summary_revision != plan.get("summary_revision")
-            ):
-                return Result.fail("environment_analysis_stale", code=409)
             if pending and pending.get("state") != "pending_restart":
                 return Result.fail("dependency_transaction_pending", code=409)
-            if plan["source_build_required"] and not payload.confirm_source_build:
-                return Result.fail("source_build_confirmation_required", code=400)
+            expected_digest = request_digest(
+                payload.handle_type,
+                payload.dependencies,
+                remove_conflicts=payload.remove_conflicts or None,
+            )
+            plan = (
+                _PREVIEWS.get(str(payload.preview_id)) if payload.preview_id else None
+            )
+            recomputed = False
+            if (
+                not plan
+                or plan.get("request_digest") != expected_digest
+                or _revision(pending) != plan.get("pending_revision")
+            ):
+                recomputed = True
+                manifest = (pending or {}).get("target_manifest") or load_manifest()
+                plan = await preview_manual_dependencies(
+                    payload.dependencies,
+                    payload.handle_type,
+                    manifest=manifest,
+                    remove_conflicts=payload.remove_conflicts or None,
+                )
+                if pending and plan.get("declaration_only"):
+                    plan.update(declaration_only=False, restart_required=True)
+                    from zhenxun.services.nonebot_store.policy import (
+                        summary_revision as calc_summary_revision,
+                    )
+
+                    plan["summary_revision"] = calc_summary_revision(plan)
+            if (
+                recomputed
+                and payload.summary_revision
+                and plan.get("summary_revision") != payload.summary_revision
+            ):
+                return Result.fail(
+                    "dependency_preview_changed",
+                    code=409,
+                    details={
+                        key: value
+                        for key, value in plan.items()
+                        if key != "target_manifest"
+                    },
+                )
             if plan["no_change"]:
                 result = await _operation_result(
                     "no_change",
@@ -219,10 +259,9 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                         "code": "operation_receipt_pending",
                         "diagnostic": safe_process_error(str(error)),
                     }
-                _PREVIEWS.pop(str(payload.preview_id))
+                if payload.preview_id:
+                    _PREVIEWS.pop(str(payload.preview_id))
                 return Result.ok(result, info="托管声明已保存，依赖未改变，无需重启")
-            if not os.environ.get("ZHENXUN_LAUNCHER_PID"):
-                return Result.fail("dependency_repair_requires_launcher", code=409)
             record(
                 {
                     "status": "running",
@@ -231,16 +270,42 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 }
             )
             recorded = True
+            base_targets = list(plan.get("base_uninstall") or [])
+            base_removed: list[str] = []
+            current_manifest = (pending or {}).get("target_manifest") or load_manifest()
+            layer_changed = plan["target_manifest"].get(
+                "packages"
+            ) != current_manifest.get("packages")
+            if base_targets and not layer_changed and not pending:
+                base_removed = await asyncio.to_thread(
+                    uninstall_base_packages, base_targets
+                )
+                if plan["target_manifest"] != current_manifest:
+                    save_manifest(deepcopy(plan["target_manifest"]))
+                update_pending_restart(
+                    "webui.nonebot-store",
+                    ["manual_dependencies_changed"],
+                )
+                result = await _operation_result(
+                    "restart_pending",
+                    ["manual_dependencies_changed"],
+                    operation_id=identity,
+                    status="completed",
+                    changes=plan["changes"],
+                    retained=plan["retained"],
+                    base_uninstalled=base_removed,
+                )
+                record(result)
+                if payload.preview_id:
+                    _PREVIEWS.pop(str(payload.preview_id))
+                return Result.ok(result, info="已安全卸载基础环境非核心包，重启后生效")
             transaction = draft_transaction(
                 pending,
                 plan["target_manifest"],
                 action="manual_dependencies",
                 remaining_conflicts=deepcopy(plan.get("remaining_conflicts", [])),
                 state="pending_restart",
-                source_build_confirmed=bool(
-                    payload.confirm_source_build
-                    or (pending or {}).get("source_build_confirmed")
-                ),
+                source_build_confirmed=True,
             )
             operation = {
                 "operation_id": identity,
@@ -252,21 +317,28 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 "target_manifest": deepcopy(plan["target_manifest"]),
                 "request_binding": binding,
                 "database_migration_possible": False,
-                "source_build_confirmed": payload.confirm_source_build,
+                "source_build_confirmed": True,
                 "requested_requirements": list(payload.dependencies),
+                "base_uninstalled": [],
             }
             transaction["operations"].append(operation)
-            if plan["source_build_required"] or (
+            if not os.environ.get("ZHENXUN_LAUNCHER_PID") or (
                 pending and not isinstance(pending.get("generation"), int)
             ):
+                if base_targets:
+                    base_removed = await asyncio.to_thread(
+                        uninstall_base_packages, base_targets
+                    )
+                    operation["base_uninstalled"] = base_removed
                 defer_transaction(transaction)
                 staged = True
             else:
                 built = await prepare_generation(transaction)
-                if (await environment_report_async())["fingerprint"] != plan[
-                    "fingerprint"
-                ]:
-                    raise DependencyAnalysisError("environment_analysis_stale")
+                if base_targets:
+                    base_removed = await asyncio.to_thread(
+                        uninstall_base_packages, base_targets
+                    )
+                    operation["base_uninstalled"] = base_removed
                 stage_generation(transaction, built)
                 staged = True
             update_pending_restart(
@@ -281,9 +353,11 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 transaction_revision=transaction["revision"],
                 changes=plan["changes"],
                 retained=plan["retained"],
+                base_uninstalled=base_removed,
             )
             record(result)
-            _PREVIEWS.pop(str(payload.preview_id))
+            if payload.preview_id:
+                _PREVIEWS.pop(str(payload.preview_id))
             return Result.ok(result, info="依赖事务已准备，重启验证后生效")
     except StoreOperationBusyError:
         return Result.fail("plugin_operation_in_progress", code=409)

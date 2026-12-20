@@ -163,10 +163,9 @@ class Conversations:
         返回:
             bool: 是否停用
         """
-        row = await AIChatScene.get_or_none(scene_id=scene)
-        value = (row.settings or {}).get("disabled") if row else None
+        value = await AIChatScene.get_disabled_override(scene)
         if value is not None:
-            return bool(value)
+            return value
         if setting is None:
             from zhenxun.models.ai_chat_group import AIChatGroup
 

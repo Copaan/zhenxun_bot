@@ -21,7 +21,6 @@ from typing import ClassVar, Literal
 import zipfile
 
 from packaging.utils import canonicalize_name
-import pyzipper
 
 from . import data, deps
 
@@ -254,6 +253,8 @@ def _open(path: Path, mode: Literal["r", "w"], password: str | None):
         return zipfile.ZipFile(
             path, mode, compression=zipfile.ZIP_DEFLATED, allowZip64=True
         )
+    import pyzipper
+
     archive = pyzipper.AESZipFile(
         path, mode, compression=zipfile.ZIP_DEFLATED, allowZip64=True
     )

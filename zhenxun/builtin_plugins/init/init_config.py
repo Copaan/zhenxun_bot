@@ -10,7 +10,7 @@ from ruamel.yaml.comments import CommentedMap
 
 from zhenxun.configs.config import Config
 from zhenxun.configs.path_config import DATA_PATH
-from zhenxun.configs.utils import RegisterConfig
+from zhenxun.configs.utils import RegisterConfig, fast_load_yaml
 from zhenxun.services.log import logger
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 
@@ -85,25 +85,19 @@ def _write_simple_config_if_changed(data: CommentedMap) -> bool:
 
 
 def _generate_simple_config(exists_module: list[str]) -> bool:
-    """
-    生成简易配置
-
-    异常:
-        AttributeError: AttributeError
-    """
-    # 读取用户配置
-    _data = {}
-    _tmp_data = {}
+    """生成简易配置并附加配置项注释，直接在内存中构建 YAML 避免临时文件往返"""
+    _data: dict = {}
+    _tmp_data: dict = {}
     if SIMPLE_CONFIG_FILE.exists():
-        _data = _yaml.load(SIMPLE_CONFIG_FILE.open(encoding="utf8"))
-    # 将简易配置文件的数据填充到配置文件
+        _data = fast_load_yaml(SIMPLE_CONFIG_FILE.read_text(encoding="utf8")) or {}
+    exists_set = set(exists_module)
     for module in Config.keys():
         _tmp_data[module] = {}
         for k in Config[module].configs.keys():
             try:
                 if _data.get(module) and k in _data[module].keys():
                     Config.set_config(module, k, _data[module][k])
-                if f"{module}:{k}".lower() in exists_module:
+                if f"{module}:{k}".lower() in exists_set:
                     _tmp_data[module][k] = Config.get_config(
                         module, k, build_model=False
                     )
@@ -112,28 +106,21 @@ def _generate_simple_config(exists_module: list[str]) -> bool:
         if not _tmp_data[module]:
             _tmp_data.pop(module)
     Config.save()
-    temp_file = DATA_PATH / "temp_config.yaml"
-    # 重新生成简易配置文件以挂载注释
     try:
-        with open(temp_file, "w", encoding="utf8") as wf:
-            _yaml.dump(_tmp_data, wf)
-        with open(temp_file, encoding="utf8") as rf:
-            _data = _yaml.load(rf)
-        # 添加注释
-        for module in _data.keys():
-            help_text = ""
-            plugin_name = Config.get(module).name or module
-            help_text += plugin_name + "\n"
-            for k in _data[module].keys():
-                help_text += f"{k}: {Config[module].configs[k].help}" + "\n"
-            _data.yaml_set_comment_before_after_key(after=help_text[:-1], key=module)
+        commented = CommentedMap()
+        for module, values in _tmp_data.items():
+            commented[module] = CommentedMap(values)
+        for module in commented.keys():
+            help_text = (Config.get(module).name or module) + "\n"
+            for k in commented[module].keys():
+                help_text += f"{k}: {Config[module].configs[k].help}\n"
+            commented.yaml_set_comment_before_after_key(
+                after=help_text[:-1], key=module
+            )
     except Exception as e:
         logger.error("生成简易配置注释错误...", e=e)
         return False
-    finally:
-        if temp_file.exists():
-            temp_file.unlink()
-    return _write_simple_config_if_changed(_data)
+    return _write_simple_config_if_changed(commented)
 
 
 @PriorityLifecycle.on_startup(

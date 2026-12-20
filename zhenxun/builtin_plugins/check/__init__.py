@@ -41,11 +41,17 @@ __plugin_meta__ = PluginMetadata(
 
 
 def commandRule() -> Rule:
-    return Rule(lambda: Config.get_config("check", "type") in {"message", "mix"})
+    async def _check() -> bool:
+        return Config.get_config("check", "type") in {"message", "mix"}
+
+    return Rule(_check)
 
 
 def noticeRule() -> Rule:
-    return Rule(lambda: Config.get_config("check", "type") in {"poke", "mix"})
+    async def _check() -> bool:
+        return Config.get_config("check", "type") in {"poke", "mix"}
+
+    return Rule(_check)
 
 
 _self_check_matcher = _self_check_matcher = on_alconna(

@@ -73,36 +73,36 @@ def _diagnostic_payload(
         module = _sanitize_diagnostic_text(error.name or "unknown", limit=120)
         return error_type, f"缺少 Python 模块：{module}", {"missing_module": module}
     if isinstance(error, SyntaxError):
-        filename = Path(str(error.filename or "")).name or None
         details = {
-            key: value
-            for key, value in {
-                "filename": filename,
-                "line": error.lineno,
-                "column": error.offset,
-            }.items()
-            if value is not None
+            k: v
+            for k, v in (
+                ("filename", Path(str(error.filename or "")).name or None),
+                ("line", error.lineno),
+                ("column", error.offset),
+            )
+            if v is not None
         }
-        summary = _sanitize_diagnostic_text(error.msg or "Python 语法错误")
-        return error_type, summary, details
-    errors = getattr(error, "errors", None)
-    if callable(errors) and error_type == "ValidationError":
-        fields: list[str] = []
-        kinds: list[str] = []
+        return (
+            error_type,
+            _sanitize_diagnostic_text(error.msg or "Python 语法错误"),
+            details,
+        )
+    if error_type == "ValidationError" and callable(
+        errors := getattr(error, "errors", None)
+    ):
         try:
-            for item in errors(include_url=False, include_input=False)[:20]:
-                location = ".".join(str(part) for part in item.get("loc", ()))
-                if location:
-                    fields.append(_sanitize_diagnostic_text(location, limit=120))
-                if item.get("type"):
-                    kinds.append(_sanitize_diagnostic_text(item["type"], limit=80))
-        except (TypeError, ValueError):
-            pass
-        details = {"fields": fields, "validation_types": kinds}
-        summary = "配置校验失败"
-        if fields:
-            summary += f"：{', '.join(fields[:5])}"
-        return error_type, summary, details
+            raw_errors = errors(include_url=False, include_input=False)
+        except TypeError:
+            raw_errors = errors()
+        fields = [
+            _sanitize_diagnostic_text(
+                ".".join(str(p) for p in item.get("loc", ())), limit=120
+            )
+            for item in (raw_errors[:20] if isinstance(raw_errors, list) else ())
+            if isinstance(item, dict) and item.get("loc")
+        ]
+        summary = f"配置校验失败：{', '.join(fields[:5])}" if fields else "配置校验失败"
+        return error_type, summary, {"fields": fields}
     return error_type, f"{error_type} 导致启动能力降级，请使用诊断ID查看本地日志", {}
 
 
