@@ -21,6 +21,7 @@ from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.log import logger
 from zhenxun.services.network_proxy import core_network_operation
 from zhenxun.services.plugin_init import PluginInitManager
+from zhenxun.services.plugin_store.operation_journal import set_operation_progress
 from zhenxun.services.plugin_store.plugin_store_receipts import (
     StoreReceiptStore,
     store_receipt,
@@ -53,6 +54,16 @@ _PLUGIN_STORE_DATA_CACHE = BoundedTTLCache[
 _PLUGIN_STORE_DATA_LOCK = asyncio.Lock()
 _PLUGIN_STORE_GENERATION = 0
 _PLUGIN_STORE_STALE: tuple[list[StorePluginInfo], list[StorePluginInfo]] | None = None
+_INSTALL_PROGRESS_STEPS: list[tuple[str, str]] = [
+    ("download", "下载源码"),
+    ("dependencies", "预检依赖"),
+    ("deploy", "部署文件"),
+    ("runtime", "加载生效"),
+]
+_UNINSTALL_PROGRESS_STEPS: list[tuple[str, str]] = [
+    ("unload", "卸载运行时"),
+    ("cleanup", "清理文件与记录"),
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,6 +671,11 @@ class StoreManager:
                     if operation.get("rollback_runtime") in {None, "hot_reloaded"}
                     else "，文件已回滚，重启后恢复原版本"
                 )
+            if operation.get("load_failed") and code == "plugin_configuration_required":
+                return (
+                    f"插件 {plugin_name} 已{action}，但缺少必填配置 {key}，暂未加载。"
+                    "请补全配置并保存后热重载或重启以启用"
+                )
             return (
                 f"插件 {plugin_name} {action}失败，{issue} {key}{rollback}。"
                 "请在系统设置的运行配置中检查并保存，重启生效后重试"
@@ -726,8 +742,14 @@ class StoreManager:
         update = path.exists()
         with tempfile.TemporaryDirectory(prefix="zhenxun_plugin_store_") as temp_dir:
             root = Path(temp_dir)
+            download_kwargs = {"operation_id": operation_id} if operation_id else {}
             candidate, result = await cls._download_plugin(
-                plugin_info, source, root, store_key, confirm_source_build
+                plugin_info,
+                source,
+                root,
+                store_key,
+                confirm_source_build,
+                **download_kwargs,
             )
             receipt = store_receipt(
                 source="community" if is_external else "official",
@@ -754,6 +776,13 @@ class StoreManager:
                 )
 
             if result.dependency_changes:
+                set_operation_progress(
+                    operation_id,
+                    stage="deploy",
+                    steps=_INSTALL_PROGRESS_STEPS,
+                    percent=82,
+                    detail="检测到依赖变化，正在暂存待重启事务…",
+                )
                 reason = "plugin_dependencies_changed"
                 runtime = await plugin_host.request_restart(
                     {module}, reason, submit_launcher=False
@@ -763,11 +792,31 @@ class StoreManager:
                     f"插件 {plugin_info.name} 及其依赖将在重启时安装", LOG_COMMAND
                 )
                 return {**operation, "actual_download_source": result.download_source}
+            set_operation_progress(
+                operation_id,
+                stage="deploy",
+                steps=_INSTALL_PROGRESS_STEPS,
+                percent=72,
+                detail=(
+                    "正在备份旧版本并部署插件文件…" if update else "正在部署插件文件…"
+                ),
+            )
             backup = root / "backup" / path.name
             if update:
                 cls._copy(path, backup)
             try:
                 cls._deploy(candidate, path)
+                set_operation_progress(
+                    operation_id,
+                    stage="runtime",
+                    steps=_INSTALL_PROGRESS_STEPS,
+                    percent=88,
+                    detail=(
+                        "正在热重载插件并同步配置…"
+                        if update
+                        else "正在热加载插件并同步配置…"
+                    ),
+                )
                 if update:
                     runtime = await plugin_host.recover_plugin(
                         module, submit_restart=False
@@ -785,17 +834,30 @@ class StoreManager:
             if runtime.mode is ApplyMode.HOT_RELOADED:
                 StoreReceiptStore.set(store_key, receipt)
             elif runtime.mode is ApplyMode.FAILED:
-                logger.warning(
-                    f"插件 {plugin_info.name} 加载失败: {runtime.reason}，撤销本次安装",
-                    LOG_COMMAND,
+                config_required = not update and str(runtime.reason or "").startswith(
+                    "plugin_configuration_required:"
                 )
-                cls._restore(path, backup)
-                operation["rolled_back"] = True
-                if update:
-                    recovery = await plugin_host.recover_plugin(
-                        module, submit_restart=False
+                if config_required:
+                    logger.warning(
+                        f"插件 {plugin_info.name} 已安装，但缺少必填配置: "
+                        f"{runtime.reason}，保留文件待补全配置后启用",
+                        LOG_COMMAND,
                     )
-                    operation["rollback_runtime"] = recovery.mode.value
+                    StoreReceiptStore.set(store_key, receipt)
+                    operation["load_failed"] = True
+                else:
+                    logger.warning(
+                        f"插件 {plugin_info.name} 加载失败: {runtime.reason}，"
+                        "撤销本次安装",
+                        LOG_COMMAND,
+                    )
+                    cls._restore(path, backup)
+                    operation["rolled_back"] = True
+                    if update:
+                        recovery = await plugin_host.recover_plugin(
+                            module, submit_restart=False
+                        )
+                        operation["rollback_runtime"] = recovery.mode.value
             else:
                 cls._restore(path, backup)
                 operation.update(stage(runtime.reason or "plugin_restart_required"))
@@ -910,6 +972,8 @@ class StoreManager:
         store_key: str,
         confirm_source_build: bool = False,
         branch: str = "main",
+        *,
+        operation_id: str | None = None,
     ) -> tuple[Path, StoreInstallResult]:
         """下载插件到候选目录并预检依赖
 
@@ -921,6 +985,7 @@ class StoreManager:
             store_key: 商店插件标识
             confirm_source_build: 是否允许从源码构建依赖
             branch: 默认分支
+            operation_id: 操作 ID
 
         返回:
             tuple[Path, StoreInstallResult]: 候选源码路径与依赖预检结果
@@ -930,8 +995,20 @@ class StoreManager:
         source_errors: list[dict[str, Any]] = []
         staged_result: tuple[list[tuple[Path, Path]], list[Path]] | None = None
         selected_source: RepoType | None = None
-        for repo_type in source_order:
+        for idx, repo_type in enumerate(source_order):
             source_name = cls._SOURCE_NAMES[repo_type]
+            detail = (
+                f"正在从{source_name}下载 {plugin_info.name} 源码…"
+                if idx == 0
+                else f"前一个下载源失败，正在切换至{source_name}下载…"
+            )
+            set_operation_progress(
+                operation_id,
+                stage="download",
+                steps=_INSTALL_PROGRESS_STEPS,
+                percent=16 if idx == 0 else 28,
+                detail=detail,
+            )
             try:
                 staged_result = await cls._download_plugin_to_staging(
                     plugin_info, repo_type, branch, root / repo_type.value
@@ -967,6 +1044,13 @@ class StoreManager:
         local_path = cls._resolve_local_plugin_path(plugin_info)
         dependency_plan: dict[str, Any] = {}
         if requirement_files:
+            set_operation_progress(
+                operation_id,
+                stage="dependencies",
+                steps=_INSTALL_PROGRESS_STEPS,
+                percent=46,
+                detail="正在解析并预检插件依赖…",
+            )
             from zhenxun.services.nonebot_store.dependencies import (
                 DependencyAnalysisError,
             )
@@ -991,6 +1075,14 @@ class StoreManager:
                         "diagnostic": diagnostic,
                     },
                 ) from None
+        else:
+            set_operation_progress(
+                operation_id,
+                stage="dependencies",
+                steps=_INSTALL_PROGRESS_STEPS,
+                percent=58,
+                detail="无额外依赖声明，准备部署文件…",
+            )
         result = StoreInstallResult(
             dependency_plan=dependency_plan,
             download_source="ali" if selected_source == RepoType.ALIYUN else "git",
@@ -1286,7 +1378,14 @@ class StoreManager:
             raise PluginStoreException(f"插件 {plugin_info.name} 不存在...")
         module = cls.runtime_module(plugin_info)
         store_key = cls.store_key(plugin_info, is_external)
-        classification = plugin_host.classification_for(module)
+        set_operation_progress(
+            operation_id,
+            stage="unload",
+            steps=_UNINSTALL_PROGRESS_STEPS,
+            percent=30,
+            detail=f"正在卸载插件 {plugin_info.name} 运行时资源…",
+        )
+        classification = plugin_host.classification_for(module, for_unload=True)
         reasons = classification.get("reload_reasons") or []
         loaded = "not_loaded" not in reasons
         if loaded and classification.get("reload_support") != "hot_reloadable":
@@ -1343,6 +1442,13 @@ class StoreManager:
                 operation["rolled_back"] = True
                 return operation
         logger.debug(f"尝试移除插件 {plugin_info.name} 文件: {path}", LOG_COMMAND)
+        set_operation_progress(
+            operation_id,
+            stage="cleanup",
+            steps=_UNINSTALL_PROGRESS_STEPS,
+            percent=72,
+            detail="正在清理插件文件、配置与记录…",
+        )
         with tempfile.TemporaryDirectory(prefix="zhenxun_plugin_remove_") as root:
             backup = Path(root) / path.name
             cls._copy(path, backup)

@@ -17,6 +17,7 @@ from .dependencies import (
     _compile,
     dependency_floors,
     environment_report,
+    project_closure,
     protected_core,
 )
 from .environment import capture_environment
@@ -404,7 +405,12 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
             group.update(code=error.code, diagnostic=str(error), details=error.details)
             group["changes"], group["package_updates"] = [], {}
     await _explain_blocked(
-        groups, snapshot, set(core) | set(ORM_PACKAGES) | set(FORBIDDEN_LAYER_PACKAGES)
+        groups,
+        snapshot,
+        set(core)
+        | set(project_closure())
+        | set(ORM_PACKAGES)
+        | set(FORBIDDEN_LAYER_PACKAGES),
     )
     return {
         "base_manifest": manifest,

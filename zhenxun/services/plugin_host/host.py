@@ -349,7 +349,9 @@ class PluginHost:
         self._sync_again = False
 
     # ------------------------------------------------------------ 查询
-    def classification_for(self, module: str) -> dict[str, Any]:
+    def classification_for(
+        self, module: str, *, for_unload: bool = False
+    ) -> dict[str, Any]:
         """插件的热处理分类
 
         已加载插件见 PluginClassifier.classification_for；热重载失败而停用的插件
@@ -357,11 +359,14 @@ class PluginHost:
 
         参数:
             module: 插件 id 或模块名
+            for_unload: 是否为卸载判定
 
         返回:
             dict[str, Any]: reload_support 与 reload_reasons
         """
         if find_plugin(module) is None and (name := self._stopped_module(module)):
+            if for_unload:
+                return {**_classification(set()), "stopped": True}
             root = self.stopped[name].root
             reasons = (
                 self.classifier.source_reasons(name, root, new=False)
@@ -371,7 +376,9 @@ class PluginHost:
             if self._missing(name):
                 reasons.add("dependency_missing")
             return {**_classification(reasons), "stopped": True}
-        return self.classifier.classification_for(module, self.generation)
+        return self.classifier.classification_for(
+            module, self.generation, for_unload=for_unload
+        )
 
     def classification_for_source(
         self, module: str, root: Path, *, dependencies_verified: bool = False
@@ -852,6 +859,34 @@ class PluginHost:
         importlib.invalidate_caches()
         return missing if find_spec(missing) is None else None
 
+    @staticmethod
+    def _resolve_stopped_root(module_name: str, fallback: Path | None) -> Path | None:
+        """解析停用插件当前有效的源码路径，兼容依赖层切换后旧层目录被清理的场景
+
+        参数:
+            module_name: 插件模块名
+            fallback: 停用时记录的原源码路径
+
+        返回:
+            Path | None: 当前存在的源码路径
+        """
+        if fallback is not None and source_files(fallback):
+            return fallback
+        try:
+            from zhenxun.services.nonebot_store.runtime import module_source_path
+
+            resolved = module_source_path(module_name)
+            if resolved is not None and source_files(resolved):
+                return resolved.resolve()
+        except Exception:
+            pass
+        candidate = Path.cwd() / Path(*module_name.split("."))
+        if not candidate.is_dir() and candidate.with_suffix(".py").is_file():
+            candidate = candidate.with_suffix(".py")
+        if source_files(candidate):
+            return candidate.resolve()
+        return None
+
     async def _restore(
         self, module_name: str, *, submit_restart: bool
     ) -> RuntimeOperation:
@@ -880,15 +915,25 @@ class PluginHost:
             batch = [module_name]
             for name, item in list(self.stopped.items()):
                 if item.cause == module_name and name != module_name:
-                    if item.root is not None and source_files(item.root):
+                    resolved_dep = self._resolve_stopped_root(name, item.root)
+                    if resolved_dep is not None:
+                        if resolved_dep != item.root:
+                            self.stopped[name] = _Stopped(
+                                resolved_dep, item.cause, item.kept, item.missing
+                            )
                         batch.append(name)
                     else:
                         self.stopped.pop(name)
             ids = [_module_name_to_plugin_id(name) for name in batch]
-            root = self.stopped[module_name].root
-            if root is None or not source_files(root):
+            stopped_item = self.stopped[module_name]
+            root = self._resolve_stopped_root(module_name, stopped_item.root)
+            if root is None:
                 self.stopped.pop(module_name)
                 return self._finish(ApplyMode.FAILED, ids, "plugin_source_missing")
+            if root != stopped_item.root:
+                self.stopped[module_name] = _Stopped(
+                    root, stopped_item.cause, stopped_item.kept, stopped_item.missing
+                )
             roots = [self.stopped[name].root for name in batch]
             if error := self._source_error(roots):
                 return self._finish(ApplyMode.FAILED, ids, error, modules=batch)
@@ -987,7 +1032,9 @@ class PluginHost:
                 return self._finish(ApplyMode.FAILED, [ref], "plugin_not_loaded")
             closure = self.classifier.closure([plugin], self.generation)
             ids = [item.id_ for item in closure]
-            if any(self.classifier.reasons(item) for item in closure):
+            if self.classifier.restart_reasons(
+                plugin, self.generation, for_unload=True
+            ):
                 return self._finish(ApplyMode.FAILED, ids, "plugin_not_hot_reloadable")
             configs = _registered_configs(plugin)
             notes: list[str] = []
@@ -1051,7 +1098,15 @@ class PluginHost:
                 plugins = await self._load(module_name, root, [], notes)
             except Exception as error:
                 reason = _load_failure(module_name, error)
-                return self._finish(ApplyMode.FAILED, [module_name], reason, notes)
+                if reason.startswith("plugin_configuration_required:"):
+                    self.stopped[module_name] = _Stopped(root, module_name, [])
+                return self._finish(
+                    ApplyMode.FAILED,
+                    [module_name],
+                    reason,
+                    notes,
+                    [module_name] if module_name in self.stopped else None,
+                )
             await self._commit(plugins, [], notes)
             ids = [plugin.id_ for plugin in plugins]
             logger.info(f"插件已热加载: {', '.join(ids)}", _LOG_COMMAND)

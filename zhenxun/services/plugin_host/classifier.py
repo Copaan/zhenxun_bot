@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 from pathlib import Path
 import sys
@@ -21,7 +22,6 @@ from .models import ReloadClassification
 DEPENDENCY_FILES = ("requirements.txt", "requirement.txt")
 _RESTART_FILE_REASONS = {
     "adapter_registration",
-    "dynamic_import",
     "external_patch",
     "fastapi_route",
     "import_time_thread_or_process",
@@ -29,18 +29,41 @@ _RESTART_FILE_REASONS = {
     "source_unreadable",
     "thread_or_process",
 }
+_UNLOAD_SAFE_REASONS = {
+    "orm_model_changed",
+    "orm_model_new_plugin",
+    "nonebot_plugin_orm",
+}
 _THREAD_MODULES = {"_thread", "multiprocessing", "threading"}
 _THREAD_NAMES = {"Pool", "Process", "Thread", "Timer", "start_new_thread"}
 _BUILTIN_PREFIX = "zhenxun.builtin_plugins."
 _SOURCE_PREFIX = "zhenxun.plugins."
-_ROUTE_CALLS = {
+_STRICT_ROUTE_CALLS = {
     "add_exception_handler",
     "add_middleware",
     "lifespan",
-    "middleware",
-    "mount",
 }
+_AMBIGUOUS_ROUTE_CALLS = {"middleware", "mount"}
+_HTTP_CLIENT_RECEIVERS = {
+    "aiohttp",
+    "client",
+    "http",
+    "httpx",
+    "requests",
+    "session",
+}
+_ASGI_APP_HINTS = (
+    "app",
+    "asgi",
+    "driver",
+    "fastapi",
+    "get_app",
+    "get_asgi",
+    "server",
+    "starlette",
+)
 _PROCESS_CALLS = {"Popen", "Process", "Thread", "create_subprocess_exec"}
+_TEST_DIR_NAMES = {"__pycache__", "test", "tests"}
 _MODEL_MODULES = {
     "nonebot_plugin_orm",
     "tortoise.models",
@@ -154,8 +177,27 @@ class _ImportBoundaryVisitor(ast.NodeVisitor):
         self.visit(node.target)
         if node.value is not None:
             self.visit(node.value)
+            if isinstance(node.target, ast.Name):
+                self._record_assignment(node.target.id, node.value)
         if not self.deferred_annotations:
             self.visit(node.annotation)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.generic_visit(node)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self._record_assignment(target.id, node.value)
+
+    def _record_assignment(self, name: str, value: ast.expr) -> None:
+        """记录模块顶层简单赋值来源，辅助区分 ASGI 应用与 HTTP 客户端"""
+        if isinstance(value, ast.Call):
+            resolved = self._resolve_expression(value.func)
+            if resolved:
+                self.aliases[name] = resolved
+        else:
+            resolved = self._resolve_expression(value)
+            if resolved and resolved != name:
+                self.aliases[name] = resolved
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self.visit_FunctionDef(node)
@@ -184,20 +226,56 @@ class _ImportBoundaryVisitor(ast.NodeVisitor):
             "builtins.__import__",
         }:
             name = resolved_name
-        if name in _ROUTE_CALLS:
+        if name in _STRICT_ROUTE_CALLS or (
+            name in _AMBIGUOUS_ROUTE_CALLS and self._is_asgi_route_call(node, resolved)
+        ):
             self.reasons.add("fastapi_route")
         elif name == "register_adapter":
             self.reasons.add("adapter_registration")
         elif name in _PROCESS_CALLS:
             self.reasons.add("import_time_thread_or_process")
-        elif name in {"import_module", "__import__"}:
-            self.reasons.add("dynamic_import")
         elif name == "require" and node.args:
             if value := _literal_string(node.args[0]):
                 self.requires.add(value)
                 if value == "nonebot_plugin_orm":
                     self.reasons.add("nonebot_plugin_orm")
         self.generic_visit(node)
+
+    def _is_asgi_route_call(self, node: ast.Call, resolved: str) -> bool:
+        """判断顶层 mount/middleware 是否可能注册路由，仅放行明确 HTTP 客户端"""
+        if resolved and any(
+            token in resolved.lower() for token in ("fastapi", "starlette", "nonebot")
+        ):
+            return True
+        if not isinstance(node.func, ast.Attribute):
+            return False
+        receiver = node.func.value
+        if isinstance(receiver, ast.Call):
+            callee_expr = self._resolve_expression(receiver.func).lower()
+            callee = _call_name(receiver).lower()
+            if any(
+                client in callee_expr for client in ("requests.", "httpx.", "aiohttp.")
+            ) or callee in {"session", "clientsession", "client", "asyncclient"}:
+                return False
+            return True
+        owner = self._resolve_expression(receiver).lower()
+        if any(hint in owner for hint in _ASGI_APP_HINTS):
+            return True
+        if any(client in owner for client in ("requests.", "httpx.", "aiohttp.")):
+            return False
+        leaf = owner.rsplit(".", 1)[-1]
+        if leaf in _HTTP_CLIENT_RECEIVERS:
+            return False
+        # requests.Session.mount("https://", HTTPAdapter()) 等前缀为 http(s) 协议的调用
+        if node.func.attr == "mount" and node.args:
+            prefix = _literal_string(node.args[0])
+            if prefix and prefix.lower().startswith(("http://", "https://")):
+                return False
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Call):
+                adapter_name = _call_name(node.args[1]).lower()
+                if "httpadapter" in adapter_name:
+                    return False
+        return True
 
 
 def _module_for_file(root_module: str, root: Path, path: Path) -> str:
@@ -227,11 +305,21 @@ def find_plugin(ref: str) -> Plugin | None:
     return plugin
 
 
+def _is_test_source(root: Path, path: Path) -> bool:
+    rel = path.relative_to(root)
+    if any(part.lower() in _TEST_DIR_NAMES for part in rel.parts[:-1]):
+        return True
+    name = path.name.lower()
+    return (
+        name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py")
+    )
+
+
 def source_files(root: Path) -> list[Path]:
-    """插件包目录下的全部源码文件，单文件插件为其自身"""
+    """插件包目录下的全部生产源码文件（跳过测试文件），单文件插件为其自身"""
     if root.is_dir():
         return sorted(
-            path for path in root.rglob("*.py") if "__pycache__" not in path.parts
+            path for path in root.rglob("*.py") if not _is_test_source(root, path)
         )
     return [root] if root.is_file() else []
 
@@ -284,9 +372,18 @@ def _source_hazards(tree: ast.Module, root_module: str) -> set[str]:
             and imported.get(node.value.id) in _THREAD_MODULES
         )
 
+    annotations: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and node.annotation is not None:
+            annotations.update(id(sub) for sub in ast.walk(node.annotation))
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.returns:
+            annotations.update(id(sub) for sub in ast.walk(node.returns))
+        elif isinstance(node, ast.AnnAssign):
+            annotations.update(id(sub) for sub in ast.walk(node.annotation))
+
     reasons = set()
     for node in ast.walk(tree):
-        if threaded(node):
+        if id(node) not in annotations and threaded(node):
             reasons.add("thread_or_process")
         if isinstance(node, ast.Assign):
             targets = node.targets
@@ -351,24 +448,30 @@ class PluginClassifier:
         if (cached := self._file_cache.get(key)) and cached[0] == stamp:
             return cached[1]
         try:
-            tree = ast.parse(path.read_bytes().decode("utf-8"), filename=str(path))
+            raw_bytes = path.read_bytes()
+            tree = ast.parse(raw_bytes.decode("utf-8"), filename=str(path))
         except (OSError, UnicodeError, SyntaxError):
             info = {
                 "reasons": {"source_unreadable"},
                 "imports": set(),
                 "defines_model": False,
                 "stamp": stamp,
+                "content_hash": None,
             }
         else:
             visitor = _ImportBoundaryVisitor(
                 module_name, is_package=path.name == "__init__.py"
             )
             visitor.visit(tree)
+            defines_model = "orm_model" in visitor.reasons
             info = {
                 "reasons": visitor.reasons | _source_hazards(tree, root_module),
                 "imports": visitor.imports | visitor.requires,
-                "defines_model": "orm_model" in visitor.reasons,
+                "defines_model": defines_model,
                 "stamp": stamp,
+                "content_hash": (
+                    hashlib.sha256(raw_bytes).hexdigest() if defines_model else None
+                ),
             }
         self._file_cache[key] = (stamp, info)
         return info
@@ -430,8 +533,14 @@ class PluginClassifier:
                 reasons.add("orm_model_new_plugin")
             elif path.name == "__init__.py" and path.parent == root:
                 reasons.add("orm_model_in_package_init")
-            elif startup_load_planner.startup_stamp(path) != info["stamp"]:
-                reasons.add("orm_model_changed")
+            else:
+                file_module = _module_for_file(module_name, root, path)
+                recorded_hash = startup_load_planner.startup_model_hash(file_module)
+                if recorded_hash is not None:
+                    if recorded_hash != info["content_hash"]:
+                        reasons.add("orm_model_changed")
+                elif startup_load_planner.startup_stamp(path) != info["stamp"]:
+                    reasons.add("orm_model_changed")
         if (
             new
             and not dependencies_verified
@@ -570,27 +679,38 @@ class PluginClassifier:
         """
         return {p.id_ for p in self.closure([plugin], generation)} - {plugin.id_}
 
-    def restart_reasons(self, plugin: Plugin, generation: int) -> set[str]:
+    def restart_reasons(
+        self, plugin: Plugin, generation: int, *, for_unload: bool = False
+    ) -> set[str]:
         """插件及其依赖方中阻止热处理的原因
 
         参数:
             plugin: 顶层插件
             generation: 当前插件代际
+            for_unload: 是否为卸载判定（卸载无需注册新模型，放行纯 ORM 原因）
 
         返回:
             set[str]: 原因
         """
-        reasons = self.reasons(plugin)
-        if any(self.reasons(other) for other in self.closure([plugin], generation)[1:]):
+        filter_fn = (
+            (lambda item: self.reasons(item) - _UNLOAD_SAFE_REASONS)
+            if for_unload
+            else self.reasons
+        )
+        reasons = filter_fn(plugin)
+        if any(filter_fn(other) for other in self.closure([plugin], generation)[1:]):
             reasons.add("dependent_requires_restart")
         return reasons
 
-    def classification_for(self, module: str, generation: int) -> dict[str, Any]:
+    def classification_for(
+        self, module: str, generation: int, *, for_unload: bool = False
+    ) -> dict[str, Any]:
         """已加载插件的热处理分类
 
         参数:
             module: 插件 id 或模块名
             generation: 当前插件代际
+            for_unload: 是否为卸载判定
 
         返回:
             dict[str, Any]: reload_support 与 reload_reasons
@@ -601,7 +721,9 @@ class PluginClassifier:
                 "reload_support": ReloadClassification.RESTART_REQUIRED.value,
                 "reload_reasons": ["not_loaded"],
             }
-        return _classification(self.restart_reasons(plugin, generation))
+        return _classification(
+            self.restart_reasons(plugin, generation, for_unload=for_unload)
+        )
 
     def classification_for_source(
         self, module: str, root: Path, *, dependencies_verified: bool = False

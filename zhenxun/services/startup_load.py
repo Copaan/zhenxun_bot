@@ -9,6 +9,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any
 
@@ -142,6 +143,7 @@ class StartupLoadPlanner:
         self.fingerprint = ""
         self.prepared = False
         self._stamps: dict[str, tuple[int, int]] = {}
+        self._model_hashes: dict[str, str] = {}
         self._libraries: set[str] = set()
         self._entry_libraries: dict[str, set[str]] = {}
 
@@ -153,6 +155,7 @@ class StartupLoadPlanner:
         self.fingerprint = ""
         self.prepared = False
         self._stamps.clear()
+        self._model_hashes.clear()
         self._libraries.clear()
         self._entry_libraries.clear()
 
@@ -334,6 +337,42 @@ class StartupLoadPlanner:
         """
         return self._stamps.get(str(path))
 
+    def startup_model_hash(self, module_name: str) -> str | None:
+        """启动时记录的 ORM 模型模块内容哈希
+
+        参数:
+            module_name: 模型模块名
+
+        返回:
+            str | None: SHA-256 十六进制摘要，未记录时为 None
+        """
+        return self._model_hashes.get(module_name)
+
+    def _record_entry_model_hashes(self, module_name: str) -> None:
+        """记录插件已加载 Tortoise 模型模块的源码内容哈希"""
+        from tortoise.models import Model
+
+        prefix = f"{module_name}."
+        for name, mod in list(sys.modules.items()):
+            if name != module_name and not name.startswith(prefix):
+                continue
+            if mod is None or name in self._model_hashes:
+                continue
+            file = getattr(mod, "__file__", None)
+            if not file or not any(
+                isinstance(value, type)
+                and issubclass(value, Model)
+                and value.__module__ == name
+                for value in list(vars(mod).values())
+            ):
+                continue
+            try:
+                self._model_hashes[name] = hashlib.sha256(
+                    Path(file).read_bytes()
+                ).hexdigest()
+            except OSError:
+                continue
+
     def load_critical(self, *, management_only: bool = False) -> None:
         for plugin_id in self.order:
             entry = self.entries[plugin_id]
@@ -412,6 +451,8 @@ class StartupLoadPlanner:
             if classification_miss:
                 self._handle_classification_miss(entry, classification_miss)
                 result = None
+        if result is not None and "orm_model" in entry.reasons:
+            self._record_entry_model_hashes(entry.module_name)
         self._capture_native_hooks(
             entry,
             driver,

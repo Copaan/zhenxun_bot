@@ -164,6 +164,7 @@ class PluginIr(BaseModel):
     """稳定商店键 source:module"""
     operation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     confirm_source_build: bool = False
+    force: bool = False
 
 
 class PluginReloadPayload(BaseModel):
@@ -211,6 +212,7 @@ class InstallDependenciesPayload(BaseModel):
     confirm_source_build: bool = False
     summary_revision: str | None = None
     remove_conflicts: list[str] = Field(default_factory=list)
+    only_unreferenced: bool = False
 
 
 class ArchiveInstallPayload(BaseModel):

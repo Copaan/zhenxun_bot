@@ -66,7 +66,27 @@ from zhenxun.services.nonebot_store.storage import (
     active_transaction as pending_transaction,
 )
 from zhenxun.services.plugin_host import RuntimeOperation, plugin_host
-from zhenxun.services.plugin_store.operation_journal import record_operation
+from zhenxun.services.plugin_store.operation_journal import (
+    clear_operation_progress,
+    record_operation,
+    set_operation_progress,
+)
+
+_NB_APPLY_STEPS: list[tuple[str, str]] = [
+    ("prepare", "准备事务"),
+    ("build", "构建依赖层"),
+    ("verify", "检查与验证"),
+    ("runtime", "应用并生效"),
+]
+_NB_UNINSTALL_STEPS: list[tuple[str, str]] = [
+    ("prepare", "准备事务"),
+    ("build", "重建依赖层"),
+    ("runtime", "卸载并生效"),
+]
+_NB_REPAIR_STEPS: list[tuple[str, str]] = [
+    ("prepare", "分析依赖状态"),
+    ("build", "重建依赖层"),
+]
 
 from ....apply_result import update_pending_restart
 from ....base_model import Result
@@ -774,9 +794,9 @@ def _hot_candidate(
         and plan.get("pure_python_candidate")
         and (
             action == "install"
-            or plugin_host.classification_for(str(plugin["module_name"]))[
-                "reload_support"
-            ]
+            or plugin_host.classification_for(
+                str(plugin["module_name"]), for_unload=action == "uninstall"
+            )["reload_support"]
             == "hot_reloadable"
         )
     )
@@ -837,16 +857,21 @@ async def _apply_hot(
             )
         raise
     activate_current_generation()
+    config_missing_reason: str | None = None
     try:
         if action == "install":
             root = module_source_path(module_name)
             if root is None:
                 raise RuntimeError("plugin_module_missing_after_install")
-            _require_hot(
-                await plugin_host.load_new_plugin(
-                    module_name, root, submit_restart=False, dependencies_verified=True
-                )
+            op = await plugin_host.load_new_plugin(
+                module_name, root, submit_restart=False, dependencies_verified=True
             )
+            if op.mode.value == "failed" and str(op.reason or "").startswith(
+                "plugin_configuration_required:"
+            ):
+                config_missing_reason = str(op.reason)
+            else:
+                _require_hot(op)
         elif action == "update":
             _require_hot(await plugin_host.reload_plugin(module_name))
     except Exception as error:
@@ -886,9 +911,10 @@ async def _apply_hot(
     try:
         return await _operation_result(
             "hot_reloaded",
-            [],
+            [config_missing_reason] if config_missing_reason else [],
             generation=build["generation"],
             previous_generation=old_generation,
+            load_failed=bool(config_missing_reason),
         )
     except OSError as error:
         return {
@@ -1007,6 +1033,13 @@ async def _repair_dependency_environment(
                 return replayed
             record({"status": "running", "apply_mode": "preparing"})
             recorded = True
+            set_operation_progress(
+                identity,
+                stage="build",
+                steps=_NB_REPAIR_STEPS,
+                percent=40,
+                detail="正在校验并重建候选依赖层…",
+            )
             response = await _perform_environment_repair(payload, binding)
             result = (
                 (response.data or {})
@@ -1509,7 +1542,9 @@ def _restart_reasons(
         reasons.extend(
             source_runtime.get("reload_reasons") or ["plugin_not_hot_reloadable"]
         )
-    runtime = plugin_host.classification_for(str(plugin["module_name"]))
+    runtime = plugin_host.classification_for(
+        str(plugin["module_name"]), for_unload=analysis["action"] == "uninstall"
+    )
     if (
         runtime["reload_support"] != "hot_reloadable"
         and analysis["action"] != "install"
@@ -1562,6 +1597,15 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                     "request_binding": binding,
                 },
             )
+            nb_steps = _NB_UNINSTALL_STEPS if action == "uninstall" else _NB_APPLY_STEPS
+            plugin_label = str(plugin.get("name") or plugin["project_link"])
+            set_operation_progress(
+                operation_id,
+                stage="prepare",
+                steps=nb_steps,
+                percent=15,
+                detail=f"正在准备 {plugin_label} 的依赖清单与事务…",
+            )
             target = _target_manifest(analysis)
             migration = bool(plan.get("database_migration_possible"))
             operations = _merge_operation(
@@ -1613,6 +1657,13 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 pending.get("source_build_confirmed")
                 and not isinstance(pending.get("generation"), int)
             ):
+                set_operation_progress(
+                    operation_id,
+                    stage="build",
+                    steps=nb_steps,
+                    percent=45,
+                    detail="正在预构建源码依赖包…",
+                )
                 await _prebuild_plan(plan)
                 defer_transaction(transaction)
                 staged = True
@@ -1627,6 +1678,17 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 )
             hot_candidate = _hot_candidate(action, plugin, plan, latest_pending)
             previous_native = generation_native_extensions()
+            set_operation_progress(
+                operation_id,
+                stage="build",
+                steps=nb_steps,
+                percent=36,
+                detail=(
+                    "正在重建卸载后的隔离依赖层…"
+                    if action == "uninstall"
+                    else "正在下载并构建隔离依赖层…"
+                ),
+            )
             build = await prepare_generation(transaction)
             new_generation = int(build["generation"])
             native_changed = previous_native != generation_native_extensions(
@@ -1635,6 +1697,13 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
             module_name = str(plugin["module_name"])
             source_runtime = {"reload_support": "hot_reloadable", "reload_reasons": []}
             if action != "uninstall":
+                set_operation_progress(
+                    operation_id,
+                    stage="verify",
+                    steps=nb_steps,
+                    percent=72,
+                    detail="正在检查原生扩展与热加载兼容性…",
+                )
                 source_root = module_source_path(module_name, build["path"])
                 if source_root is None:
                     raise LayerBuildError("plugin_module_missing_after_install")
@@ -1650,12 +1719,34 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 and not native_changed
                 and source_runtime["reload_support"] == "hot_reloadable"
             ):
-                result = await _apply_hot(analysis, transaction, build)
-                return _completed(
-                    analysis, operation_id, binding, result, _hot_apply_info(action)
+                set_operation_progress(
+                    operation_id,
+                    stage="runtime",
+                    steps=nb_steps,
+                    percent=88,
+                    detail=(
+                        "正在卸载插件并切换依赖层…"
+                        if action == "uninstall"
+                        else "正在切换依赖层并热加载插件…"
+                    ),
                 )
+                result = await _apply_hot(analysis, transaction, build)
+                info = (
+                    "插件已安装，但缺少必填配置，补全配置并保存后重启或热重载即可启用"
+                    if result.get("load_failed")
+                    else _hot_apply_info(action)
+                )
+                return _completed(analysis, operation_id, binding, result, info)
             # 需要重启才能生效时先试导入：更新配置无效时不进入待重启，
             # 新装插件的问题随结果提示，重启后加载失败也会保留安装
+            if action != "uninstall":
+                set_operation_progress(
+                    operation_id,
+                    stage="verify",
+                    steps=nb_steps,
+                    percent=80,
+                    detail="正在对新依赖层执行试导入校验…",
+                )
             failure = (
                 await asyncio.to_thread(probe_plugin_import, module_name, build["path"])
                 if action != "uninstall"
@@ -1667,6 +1758,13 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 and (reason := plugin_config_reason(failure))
             ):
                 raise RuntimeError(reason)
+            set_operation_progress(
+                operation_id,
+                stage="runtime",
+                steps=nb_steps,
+                percent=92,
+                detail="正在保存待重启事务与依赖层…",
+            )
             stage_generation(transaction, build)
             staged = True
             result = await _operation_result(
@@ -1727,6 +1825,7 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
         elif reason == "plugin_import_failed" and detail:
             code, stage, diagnostic = reason, "plugin_load", detail
         logger.error(f"NoneBot 插件应用失败: {code}", "WebUi", e=error)
+        clear_operation_progress(operation_id)
         _record_failure(analysis, operation_id, binding, code, diagnostic)
         return Result.fail(
             code,

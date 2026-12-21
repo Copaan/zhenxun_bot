@@ -11,6 +11,77 @@ import uuid
 from zhenxun.utils.atomic_json import mutate_json_locked, read_json_locked
 
 _JOURNAL_FILE = Path("data/runtime/plugin-store-operations-v1.json")
+_LIVE_PROGRESS: dict[str, dict[str, Any]] = {}
+_MAX_LIVE_PROGRESS = 64
+
+
+def set_operation_progress(
+    operation_id: str | None,
+    *,
+    stage: str,
+    steps: list[tuple[str, str] | dict[str, str]],
+    percent: int,
+    detail: str = "",
+) -> None:
+    """更新运行中插件操作的内存阶段进度，供前端轮询实时展示
+
+    参数:
+        operation_id: 操作 ID，为空时忽略
+        stage: 当前所处阶段键名
+        steps: 阶段序列，支持 (key, label) 或包含 key/label/status 的字典
+        percent: 当前进度百分比（0-100）
+        detail: 当前阶段说明文本
+    """
+    if not operation_id:
+        return
+    normalized: list[dict[str, str]] = []
+    keys: list[str] = []
+    for item in steps:
+        if isinstance(item, tuple):
+            key, label = item
+            explicit_status = ""
+        else:
+            key = str(item.get("key") or "")
+            label = str(item.get("label") or key)
+            explicit_status = str(item.get("status") or "")
+        keys.append(key)
+        normalized.append({"key": key, "label": label, "status": explicit_status})
+    active_index = keys.index(stage) if stage in keys else -1
+    active_label = ""
+    for index, step in enumerate(normalized):
+        if not step["status"]:
+            if active_index >= 0:
+                if index < active_index:
+                    step["status"] = "done"
+                elif index == active_index:
+                    step["status"] = "active"
+                else:
+                    step["status"] = "pending"
+            else:
+                step["status"] = "pending"
+        if step["key"] == stage:
+            active_label = step["label"]
+    _LIVE_PROGRESS[operation_id] = {
+        "stage": stage,
+        "label": active_label,
+        "percent": max(0, min(100, int(percent))),
+        "detail": detail,
+        "steps": normalized,
+        "updated_at": _now(),
+    }
+    while len(_LIVE_PROGRESS) > _MAX_LIVE_PROGRESS:
+        oldest = next(iter(_LIVE_PROGRESS))
+        _LIVE_PROGRESS.pop(oldest, None)
+
+
+def clear_operation_progress(operation_id: str | None) -> None:
+    """清除指定操作的内存实时进度
+
+    参数:
+        operation_id: 操作 ID
+    """
+    if operation_id:
+        _LIVE_PROGRESS.pop(operation_id, None)
 
 
 def _now() -> str:
@@ -105,6 +176,8 @@ def record_operation(store_key: str, result: dict[str, Any]) -> str:
             operations.pop(stale, None)
 
     mutate_json_locked(_JOURNAL_FILE, {}, update)
+    if (result.get("status") or "completed") != "running":
+        clear_operation_progress(operation_id)
     return operation_id
 
 
@@ -142,17 +215,54 @@ def settle_operations(
                 result["diagnostic"] = diagnostic
 
     mutate_json_locked(_JOURNAL_FILE, {}, update)
+    for operation_id in operation_ids:
+        clear_operation_progress(operation_id)
 
 
-def operation_status(operation_id: str) -> dict[str, Any] | None:
+def operation_status(
+    operation_id: str, *, include_live_only: bool = False
+) -> dict[str, Any] | None:
+    """查询操作状态；默认仅返回持久化记录，避免内存临时进度干扰幂等校验
+
+    参数:
+        operation_id: 操作 ID
+        include_live_only: 尚无持久化记录时是否返回纯内存实时进度
+
+    返回:
+        dict[str, Any] | None: 操作状态
+    """
     state = read_json_locked(_JOURNAL_FILE, {})
     value = state.get("operations", {}).get(operation_id)
-    return _reconciled(deepcopy(value)) if isinstance(value, dict) else None
+    live = _LIVE_PROGRESS.get(operation_id)
+    if isinstance(value, dict):
+        entry = _reconciled(deepcopy(value))
+        if entry.get("status") == "running" and live is not None:
+            progress = deepcopy(live)
+            entry["progress"] = progress
+            if isinstance(entry.get("result"), dict):
+                entry["result"]["progress"] = deepcopy(progress)
+        return entry
+    if include_live_only and live is not None:
+        progress = deepcopy(live)
+        return {
+            "operation_id": operation_id,
+            "status": "running",
+            "apply_mode": "preparing",
+            "progress": progress,
+            "result": {
+                "status": "running",
+                "apply_mode": "preparing",
+                "progress": deepcopy(progress),
+            },
+        }
+    return None
 
 
 __all__ = [
     "begin_operation",
+    "clear_operation_progress",
     "operation_status",
     "record_operation",
+    "set_operation_progress",
     "settle_operations",
 ]

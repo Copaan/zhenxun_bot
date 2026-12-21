@@ -16,8 +16,10 @@ from zhenxun.services.log import logger
 from zhenxun.services.plugin_host import plugin_host
 from zhenxun.services.plugin_store.operation_journal import (
     begin_operation,
+    clear_operation_progress,
     operation_status,
     record_operation,
+    set_operation_progress,
 )
 from zhenxun.services.plugin_store.plugin_store_receipts import (
     StoreReceiptStore,
@@ -536,6 +538,18 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                 )
             ):
                 return replayed
+            set_operation_progress(
+                param.operation_id,
+                stage="download",
+                steps=[
+                    ("download", "下载源码"),
+                    ("dependencies", "预检依赖"),
+                    ("deploy", "部署文件"),
+                    ("runtime", "加载生效"),
+                ],
+                percent=8,
+                detail="正在核对商店目录与插件信息…",
+            )
             require("plugin_store")
             from zhenxun.builtin_plugins.plugin_store import StoreManager
 
@@ -565,7 +579,18 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                 param.operation_id,
                 download_source=param.download_source,
             )
-            if action == "update" and await StoreManager.is_latest(plugin_info):
+            already_latest = False
+            if action == "update" and not param.force:
+                local_path = StoreManager._resolve_local_plugin_path(plugin_info)
+                local_ver = (
+                    artifact_version(local_path) if local_path.exists() else None
+                )
+                db_versions = await StoreManager.get_installed_plugins()
+                installed_ver = local_ver or db_versions.get(plugin_info.module)
+                already_latest = (
+                    _version_compare(installed_ver, str(plugin_info.version)) == 0
+                )
+            if already_latest:
                 operation = {
                     "apply_mode": "hot_reloaded",
                     "status": "completed",
@@ -594,6 +619,7 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
     except Exception as e:
         reason = _safe_store_error(e)
         _record_operation_issue(journal_operation_id, journal_store_key, action, reason)
+        clear_operation_progress(param.operation_id)
         if reason == _BUILD_CONFIRMATION:
             return Result.fail(reason, code=409)
         if error_code := getattr(e, "code", None):
@@ -780,7 +806,7 @@ async def _(param: PluginReloadPayload) -> Result:
     response_class=JSONResponse,
 )
 async def get_store_operation(operation_id: str) -> Result[dict]:
-    operation = operation_status(operation_id)
+    operation = operation_status(operation_id, include_live_only=True)
     active = _ACTIVE_OPERATIONS.get(operation_id)
     if operation is None and active and not active[1].done():
         operation = {

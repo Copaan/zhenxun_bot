@@ -24,6 +24,10 @@ from zhenxun.services.nonebot_store import environment as env_mod
 from zhenxun.services.nonebot_store.runtime import uninstall_base_packages
 from zhenxun.services.plugin_host import plugin_host
 from zhenxun.services.plugin_host.models import ApplyMode
+from zhenxun.services.plugin_store.operation_journal import (
+    clear_operation_progress,
+    set_operation_progress,
+)
 from zhenxun.services.plugin_store.plugin_store_receipts import StoreReceiptStore
 from zhenxun.services.plugin_store.plugin_store_transaction import (
     preflight_source_requirements,
@@ -43,6 +47,11 @@ MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 120 * 1024 * 1024
 MAX_FILES = 2000
 STAGING_TTL_SECONDS = 2 * 3600
+_ARCHIVE_PROGRESS_STEPS: list[tuple[str, str]] = [
+    ("dependencies", "处理依赖"),
+    ("deploy", "写入插件文件"),
+    ("runtime", "加载生效"),
+]
 
 _IGNORED_PARTS = frozenset({"__MACOSX", ".git", "__pycache__", ".DS_Store", ".venv"})
 _UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -614,174 +623,232 @@ async def install_plugin_archive(
 
     store_key = f"local_archive:{target_module}"
     runtime_module = f"zhenxun.plugins.{target_module}"
+    progress_id = operation_id or upload_id
     dep_plan: dict[str, Any] = {}
     ignore_base = {str(n).strip() for n in (remove_conflicts or []) if str(n).strip()}
-    if declared:
-        req_file = stage_dir / "install-requirements.txt"
-        req_file.write_text("\n".join(declared) + "\n", encoding="utf-8")
-        try:
-            dep_plan = await preflight_source_requirements(
-                [req_file],
-                store_key=store_key,
-                plugin_path=(
-                    live_path
-                    if live_path.exists()
-                    else (alt_path if alt_path.exists() else None)
-                ),
-                allow_build=True,
-                ignore_base_packages=ignore_base or None,
-            )
-        except dep_mod.DependencyAnalysisError as exc:
-            raise PluginArchiveError(
-                exc.code,
-                dep_mod.safe_process_error(str(exc)),
-                details=exc.details,
-            ) from exc
-
-    base_removed: list[str] = []
-    if ignore_base:
-        import asyncio
-
-        base_removed = await asyncio.to_thread(
-            uninstall_base_packages, sorted(ignore_base)
-        )
-
-    pkg_changes = dep_plan.get("package_changes") or {}
-    has_dep_changes = bool(
-        pkg_changes.get("added")
-        or pkg_changes.get("changed")
-        or pkg_changes.get("removed")
-    )
-    dep_packages = {
-        str(item["name"]): str(item.get("version") or item.get("to") or "")
-        for item in [
-            *(pkg_changes.get("added") or []),
-            *(pkg_changes.get("changed") or []),
-        ]
-        if item.get("name") and (item.get("version") or item.get("to"))
-    }
-    receipt = {
-        "store_key": store_key,
-        "source": "local_archive",
-        "module": target_module,
-        "runtime_module": runtime_module,
-        "dependency_inputs": list(declared),
-        "filename": record.get("filename", ""),
-    }
-
     try:
-        if has_dep_changes:
-            runtime_op = await plugin_host.request_restart(
-                {runtime_module}, "plugin_dependencies_changed", submit_launcher=False
+        if declared:
+            set_operation_progress(
+                progress_id,
+                stage="dependencies",
+                steps=_ARCHIVE_PROGRESS_STEPS,
+                percent=25,
+                detail="正在预检插件依赖声明…",
             )
-            staged = stage_operation(
-                action="update" if update else "install",
-                store_key=store_key,
-                module=target_module,
-                runtime_module=runtime_module,
-                live_path=live_path,
-                candidate_path=source_path,
-                receipt=receipt,
-                reason="plugin_dependencies_changed",
-                dependency_inputs=declared,
-                dependency_packages=dep_packages,
-                source_build_confirmed=True,
-                operation_id=operation_id,
+            req_file = stage_dir / "install-requirements.txt"
+            req_file.write_text("\n".join(declared) + "\n", encoding="utf-8")
+            try:
+                dep_plan = await preflight_source_requirements(
+                    [req_file],
+                    store_key=store_key,
+                    plugin_path=(
+                        live_path
+                        if live_path.exists()
+                        else (alt_path if alt_path.exists() else None)
+                    ),
+                    allow_build=True,
+                    ignore_base_packages=ignore_base or None,
+                )
+            except dep_mod.DependencyAnalysisError as exc:
+                raise PluginArchiveError(
+                    exc.code,
+                    dep_mod.safe_process_error(str(exc)),
+                    details=exc.details,
+                ) from exc
+        else:
+            set_operation_progress(
+                progress_id,
+                stage="dependencies",
+                steps=_ARCHIVE_PROGRESS_STEPS,
+                percent=35,
+                detail="无额外依赖声明，准备写入插件…",
             )
+
+        base_removed: list[str] = []
+        if ignore_base:
+            import asyncio
+
+            set_operation_progress(
+                progress_id,
+                stage="dependencies",
+                steps=_ARCHIVE_PROGRESS_STEPS,
+                percent=48,
+                detail=f"正在卸载所选冲突包（{len(ignore_base)} 项）…",
+            )
+            base_removed = await asyncio.to_thread(
+                uninstall_base_packages, sorted(ignore_base)
+            )
+
+        pkg_changes = dep_plan.get("package_changes") or {}
+        has_dep_changes = bool(
+            pkg_changes.get("added")
+            or pkg_changes.get("changed")
+            or pkg_changes.get("removed")
+        )
+        dep_packages = {
+            str(item["name"]): str(item.get("version") or item.get("to") or "")
+            for item in [
+                *(pkg_changes.get("added") or []),
+                *(pkg_changes.get("changed") or []),
+            ]
+            if item.get("name") and (item.get("version") or item.get("to"))
+        }
+        receipt = {
+            "store_key": store_key,
+            "source": "local_archive",
+            "module": target_module,
+            "runtime_module": runtime_module,
+            "dependency_inputs": list(declared),
+            "filename": record.get("filename", ""),
+        }
+
+        try:
+            if has_dep_changes:
+                set_operation_progress(
+                    progress_id,
+                    stage="deploy",
+                    steps=_ARCHIVE_PROGRESS_STEPS,
+                    percent=78,
+                    detail="检测到依赖变化，正在暂存待重启事务…",
+                )
+                runtime_op = await plugin_host.request_restart(
+                    {runtime_module},
+                    "plugin_dependencies_changed",
+                    submit_launcher=False,
+                )
+                staged = stage_operation(
+                    action="update" if update else "install",
+                    store_key=store_key,
+                    module=target_module,
+                    runtime_module=runtime_module,
+                    live_path=live_path,
+                    candidate_path=source_path,
+                    receipt=receipt,
+                    reason="plugin_dependencies_changed",
+                    dependency_inputs=declared,
+                    dependency_packages=dep_packages,
+                    source_build_confirmed=True,
+                    operation_id=operation_id,
+                )
+                return {
+                    **runtime_op.public_dict(),
+                    **staged,
+                    "module_name": target_module,
+                    "runtime_module": runtime_module,
+                    "dependency_changes": pkg_changes,
+                    "base_uninstalled": base_removed,
+                }
+
+            set_operation_progress(
+                progress_id,
+                stage="deploy",
+                steps=_ARCHIVE_PROGRESS_STEPS,
+                percent=66,
+                detail=f"正在写入插件 {target_module} 到插件目录…",
+            )
+            backup = stage_dir / "backup" / live_path.name
+            alt_backup = stage_dir / "backup" / alt_path.name
+            had_live = live_path.exists()
+            had_alt = alt_path.exists()
+            if had_live:
+                _copy_entry(live_path, backup)
+            if had_alt:
+                _copy_entry(alt_path, alt_backup)
+                if alt_path.is_dir():
+                    shutil.rmtree(alt_path)
+                else:
+                    alt_path.unlink(missing_ok=True)
+            try:
+                _copy_entry(source_path, live_path)
+                set_operation_progress(
+                    progress_id,
+                    stage="runtime",
+                    steps=_ARCHIVE_PROGRESS_STEPS,
+                    percent=86,
+                    detail=(
+                        f"正在热重载插件 {target_module}…"
+                        if update
+                        else f"正在热加载插件 {target_module}…"
+                    ),
+                )
+                if update:
+                    runtime_op = await plugin_host.recover_plugin(
+                        runtime_module, submit_restart=False
+                    )
+                else:
+                    runtime_op = await plugin_host.load_new_plugin(
+                        runtime_module,
+                        live_path,
+                        submit_restart=False,
+                        dependencies_verified=True,
+                    )
+            except Exception:
+                if had_live and backup.exists():
+                    _copy_entry(backup, live_path)
+                elif live_path.exists():
+                    if live_path.is_dir():
+                        shutil.rmtree(live_path, ignore_errors=True)
+                    else:
+                        live_path.unlink(missing_ok=True)
+                if had_alt and alt_backup.exists():
+                    _copy_entry(alt_backup, alt_path)
+                if update:
+                    await plugin_host.recover_plugin(
+                        runtime_module, submit_restart=False
+                    )
+                raise
+
+            op_dict = runtime_op.public_dict()
+            if runtime_op.mode is ApplyMode.HOT_RELOADED:
+                StoreReceiptStore.set(store_key, receipt)
+            elif runtime_op.mode is ApplyMode.FAILED:
+                logger.warning(
+                    f"压缩包插件 {target_module} 加载失败: {runtime_op.reason}，"
+                    "撤销安装",
+                    "PluginArchive",
+                )
+                if update and backup.exists():
+                    _copy_entry(backup, live_path)
+                    await plugin_host.recover_plugin(
+                        runtime_module, submit_restart=False
+                    )
+                elif live_path.exists():
+                    if live_path.is_dir():
+                        shutil.rmtree(live_path, ignore_errors=True)
+                    else:
+                        live_path.unlink(missing_ok=True)
+                op_dict["rolled_back"] = True
+            else:
+                if update and backup.exists():
+                    _copy_entry(backup, live_path)
+                elif live_path.exists():
+                    if live_path.is_dir():
+                        shutil.rmtree(live_path, ignore_errors=True)
+                    else:
+                        live_path.unlink(missing_ok=True)
+                staged = stage_operation(
+                    action="update" if update else "install",
+                    store_key=store_key,
+                    module=target_module,
+                    runtime_module=runtime_module,
+                    live_path=live_path,
+                    candidate_path=source_path,
+                    receipt=receipt,
+                    reason=runtime_op.reason or "plugin_restart_required",
+                    dependency_inputs=declared,
+                    dependency_packages=dep_packages,
+                    source_build_confirmed=True,
+                    operation_id=operation_id,
+                )
+                op_dict.update(staged)
             return {
-                **runtime_op.public_dict(),
-                **staged,
+                **op_dict,
                 "module_name": target_module,
                 "runtime_module": runtime_module,
                 "dependency_changes": pkg_changes,
                 "base_uninstalled": base_removed,
             }
-
-        backup = stage_dir / "backup" / live_path.name
-        alt_backup = stage_dir / "backup" / alt_path.name
-        had_live = live_path.exists()
-        had_alt = alt_path.exists()
-        if had_live:
-            _copy_entry(live_path, backup)
-        if had_alt:
-            _copy_entry(alt_path, alt_backup)
-            if alt_path.is_dir():
-                shutil.rmtree(alt_path)
-            else:
-                alt_path.unlink(missing_ok=True)
-        try:
-            _copy_entry(source_path, live_path)
-            if update:
-                runtime_op = await plugin_host.recover_plugin(
-                    runtime_module, submit_restart=False
-                )
-            else:
-                runtime_op = await plugin_host.load_new_plugin(
-                    runtime_module,
-                    live_path,
-                    submit_restart=False,
-                    dependencies_verified=True,
-                )
-        except Exception:
-            if had_live and backup.exists():
-                _copy_entry(backup, live_path)
-            elif live_path.exists():
-                if live_path.is_dir():
-                    shutil.rmtree(live_path, ignore_errors=True)
-                else:
-                    live_path.unlink(missing_ok=True)
-            if had_alt and alt_backup.exists():
-                _copy_entry(alt_backup, alt_path)
-            if update:
-                await plugin_host.recover_plugin(runtime_module, submit_restart=False)
-            raise
-
-        op_dict = runtime_op.public_dict()
-        if runtime_op.mode is ApplyMode.HOT_RELOADED:
-            StoreReceiptStore.set(store_key, receipt)
-        elif runtime_op.mode is ApplyMode.FAILED:
-            logger.warning(
-                f"压缩包插件 {target_module} 加载失败: {runtime_op.reason}，撤销安装",
-                "PluginArchive",
-            )
-            if update and backup.exists():
-                _copy_entry(backup, live_path)
-                await plugin_host.recover_plugin(runtime_module, submit_restart=False)
-            elif live_path.exists():
-                if live_path.is_dir():
-                    shutil.rmtree(live_path, ignore_errors=True)
-                else:
-                    live_path.unlink(missing_ok=True)
-            op_dict["rolled_back"] = True
-        else:
-            if update and backup.exists():
-                _copy_entry(backup, live_path)
-            elif live_path.exists():
-                if live_path.is_dir():
-                    shutil.rmtree(live_path, ignore_errors=True)
-                else:
-                    live_path.unlink(missing_ok=True)
-            staged = stage_operation(
-                action="update" if update else "install",
-                store_key=store_key,
-                module=target_module,
-                runtime_module=runtime_module,
-                live_path=live_path,
-                candidate_path=source_path,
-                receipt=receipt,
-                reason=runtime_op.reason or "plugin_restart_required",
-                dependency_inputs=declared,
-                dependency_packages=dep_packages,
-                source_build_confirmed=True,
-                operation_id=operation_id,
-            )
-            op_dict.update(staged)
-        return {
-            **op_dict,
-            "module_name": target_module,
-            "runtime_module": runtime_module,
-            "dependency_changes": pkg_changes,
-            "base_uninstalled": base_removed,
-        }
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        clear_operation_progress(progress_id)

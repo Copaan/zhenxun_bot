@@ -181,7 +181,9 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 remove_conflicts=payload.remove_conflicts or None,
             )
             plan = (
-                _PREVIEWS.get(str(payload.preview_id)) if payload.preview_id else None
+                _PREVIEWS.get(str(payload.preview_id))
+                if payload.preview_id and not payload.only_unreferenced
+                else None
             )
             recomputed = False
             if (
@@ -204,6 +206,16 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                     )
 
                     plan["summary_revision"] = calc_summary_revision(plan)
+            if (
+                payload.handle_type == "uninstall"
+                and payload.only_unreferenced
+                and (in_use := plan.get("impact_warnings") or [])
+            ):
+                return Result.fail(
+                    "dependency_in_use_blocked",
+                    code=409,
+                    details={"impact_warnings": in_use},
+                )
             if (
                 recomputed
                 and payload.summary_revision
