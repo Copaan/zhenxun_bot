@@ -165,6 +165,12 @@ def dependency_roots(
             )
     for key, values in sorted((sources or {}).items()):
         roots.extend((f"source:{key}", str(raw)) for raw in values)
+    if paused := manifest.get("paused_plugins"):
+        from .resolution import plugin_name
+
+        roots = [
+            (owner, raw) for owner, raw in roots if plugin_name(owner) not in paused
+        ]
     return roots
 
 
@@ -377,7 +383,9 @@ def package_inventory(
     )
 
     snapshot = snapshot or capture_environment()
-    core_closure = set(project_closure()) | set(FORBIDDEN_LAYER_PACKAGES)
+    from .policy import ORM_PACKAGES
+
+    core_closure = set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
     dev_only = dev_packages()
 
     scan_paths: list[Path] = []
@@ -552,6 +560,7 @@ def package_inventory(
         )
 
     return {
+        "paused_plugins": snapshot.manifest.get("paused_plugins", []),
         "total": len(items),
         "counts": {
             "core_protected": sum(1 for x in items if x["risk"] == "protected"),
@@ -578,12 +587,14 @@ def identify_conflict_blockers(
     参数:
         snapshot: 当前环境快照
         diagnostic: uv 解析失败诊断文本
-        requested_names: 本次请求的包名，排除在冲突阻拦候选之外
+        requested_names: 本次请求的包名，存在手动约束时允许调整版本
 
     返回:
         list[dict[str, Any]]: 非核心可卸载的冲突候选包列表（未引用优先）
     """
     import re
+
+    from .policy import ORM_PACKAGES
 
     requested = {canonicalize_name(name) for name in requested_names}
     inventory = package_inventory(snapshot)
@@ -592,7 +603,9 @@ def identify_conflict_blockers(
     mentioned: set[str] = set()
     for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{1,80}", diagnostic or ""):
         cand = canonicalize_name(token)
-        if cand in by_name and cand not in requested:
+        if cand in by_name and (
+            cand not in requested or "manual" in by_name[cand]["tags"]
+        ):
             mentioned.add(cand)
 
     for issue in snapshot.conflicts:
@@ -602,6 +615,14 @@ def identify_conflict_blockers(
             if owner in by_name and owner not in requested:
                 mentioned.add(owner)
 
+    # uv 可能只报告目标包的两条互斥约束，不含消费方的名称。
+    mentioned.update(
+        item["owner"]
+        for item in snapshot.declarations
+        if item["name"] in requested
+        and item["owner"] not in requested
+        and item["name"] in diagnostic.lower()
+    )
     # 同时找出反向依赖了被提及冲突目标的非核心包
     extra: set[str] = set()
     for name, dist in snapshot.selected.items():
@@ -621,7 +642,7 @@ def identify_conflict_blockers(
     blockers = [
         by_name[name]
         for name in mentioned
-        if name in by_name and by_name[name]["removable"]
+        if name in by_name and by_name[name]["removable"] and name not in ORM_PACKAGES
     ]
     blockers.sort(key=lambda item: (order.get(item["risk"], 9), item["name"]))
     return blockers
@@ -676,6 +697,7 @@ def released_packages(
     sources_after: dict[str, list[str]] | None = None,
     removed_paths: Iterable[Path] = (),
     added_paths: Iterable[Path] = (),
+    exclusive_only: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """计算依赖来源变化后可以从依赖层释放的包
 
@@ -690,6 +712,7 @@ def released_packages(
         sources_after: 变化后的商店插件依赖
         removed_paths: 将被移除的插件源码，不参与导入扫描
         added_paths: 将被加入的插件源码
+        exclusive_only: 仅释放不再被引用的独占包
 
     返回:
         tuple[list[str], list[dict[str, Any]]]: 可释放的包，因仍被导入而保留的包
@@ -711,11 +734,16 @@ def released_packages(
         return values
 
     needed = reachable_packages(roots(before, sources_before), selected)
-    kept = reachable_packages(
-        [*roots(after, sources_after), *sorted(layer - needed)], selected
-    )
+    keep_roots = [*roots(after, sources_after), *sorted(layer - needed)]
+    if exclusive_only:
+        keep_roots.extend(snapshot.base.keys() - after.get("base_removals", {}).keys())
+    kept = reachable_packages(keep_roots, selected)
     candidates = (needed - kept) & layer - set(protected_core()) - ORM_PACKAGES
-    released = _restorable_downgrades(snapshot, kept, roots(after, sources_after))
+    released = (
+        []
+        if exclusive_only
+        else _restorable_downgrades(snapshot, kept, roots(after, sources_after))
+    )
     if not candidates:
         return released, []
     imports = imported_modules(
@@ -736,6 +764,9 @@ def released_packages(
                 "files": sorted({imports[module] for module in modules}),
             }
         )
+    if exclusive_only and retained:
+        used = reachable_packages([item["name"] for item in retained], selected)
+        released = [name for name in released if name not in used]
     return sorted(released), retained
 
 
@@ -1098,6 +1129,12 @@ def validate_candidate(
     }
     if {name: dist.version for name, dist in snapshot.layer.items()} != expected:
         raise DependencyAnalysisError("dependency_layer_state_mismatch")
+    if removals := transaction["target_manifest"].get("base_removals"):
+        consumers = {
+            d["name"] for d in snapshot.declarations if d["owner"] not in removals
+        }
+        if set(removals) & (consumers | expected.keys()):
+            raise DependencyAnalysisError("dependency_in_use_blocked")
     _, duplicate_layer = distributions([str(path)])
     if duplicate_layer:
         raise DependencyAnalysisError(

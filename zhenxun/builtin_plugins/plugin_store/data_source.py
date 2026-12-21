@@ -74,7 +74,7 @@ class StoreInstallResult:
     @property
     def dependency_changes(self) -> bool:
         changes = self.dependency_plan.get("package_changes", {})
-        return bool(changes.get("added") or changes.get("changed"))
+        return bool(any(changes.values()) or self.dependency_plan.get("adjustments"))
 
     @property
     def dependency_inputs(self) -> list[str]:
@@ -85,6 +85,8 @@ class StoreInstallResult:
     @property
     def dependency_packages(self) -> dict[str, str]:
         """需要新增或变更的依赖包版本"""
+        if "resolved_packages" in self.dependency_plan:
+            return self.dependency_plan["resolved_packages"]
         changes = self.dependency_plan.get("package_changes") or {}
         result = {
             str(item["name"]): str(item["version"])
@@ -713,6 +715,8 @@ class StoreManager:
         *,
         confirm_source_build: bool = False,
         operation_id: str | None = None,
+        resolution: dict | None = None,
+        resolution_revision: str | None = None,
     ) -> dict[str, Any]:
         """下载插件并在运行中生效
 
@@ -743,6 +747,8 @@ class StoreManager:
         with tempfile.TemporaryDirectory(prefix="zhenxun_plugin_store_") as temp_dir:
             root = Path(temp_dir)
             download_kwargs = {"operation_id": operation_id} if operation_id else {}
+            if resolution:
+                download_kwargs["resolution"] = resolution
             candidate, result = await cls._download_plugin(
                 plugin_info,
                 source,
@@ -751,6 +757,19 @@ class StoreManager:
                 confirm_source_build,
                 **download_kwargs,
             )
+            if resolution or resolution_revision:
+                from zhenxun.services.plugin_store.plugin_store_transaction import (
+                    source_preview,
+                )
+
+                if preview := source_preview(
+                    result.dependency_plan,
+                    candidate,
+                    path,
+                    store_key,
+                    resolution_revision,
+                ):
+                    return preview
             receipt = store_receipt(
                 source="community" if is_external else "official",
                 plugin_info=plugin_info,
@@ -771,6 +790,7 @@ class StoreManager:
                     reason=reason,
                     dependency_inputs=result.dependency_inputs,
                     dependency_packages=result.dependency_packages,
+                    dependency_adjustments=result.dependency_plan.get("adjustments"),
                     source_build_confirmed=confirm_source_build,
                     operation_id=operation_id,
                 )
@@ -974,6 +994,7 @@ class StoreManager:
         branch: str = "main",
         *,
         operation_id: str | None = None,
+        resolution: dict | None = None,
     ) -> tuple[Path, StoreInstallResult]:
         """下载插件到候选目录并预检依赖
 
@@ -1053,6 +1074,7 @@ class StoreManager:
             )
             from zhenxun.services.nonebot_store.dependencies import (
                 DependencyAnalysisError,
+                safe_process_error,
             )
             from zhenxun.services.plugin_store.plugin_store_transaction import (
                 preflight_source_requirements,
@@ -1063,17 +1085,23 @@ class StoreManager:
                     requirement_files,
                     store_key=store_key,
                     plugin_path=local_path,
+                    resolution=resolution,
                     allow_build=True,
                 )
             except DependencyAnalysisError as error:
-                diagnostic = error.details or str(error).partition(": ")[2] or None
+                diagnostic = safe_process_error(str(error).partition(": ")[2])
+                details = {
+                    "stage": "dependency_preflight",
+                    "diagnostic": diagnostic or error.details,
+                }
+                if isinstance(error.details, dict):
+                    for key in ("constraints", "conflict_blockers"):
+                        if error.details.get(key):
+                            details[key] = error.details[key]
                 raise PluginStoreException(
                     cls._dependency_error(error),
                     code=error.code,
-                    details={
-                        "stage": "dependency_preflight",
-                        "diagnostic": diagnostic,
-                    },
+                    details=details,
                 ) from None
         else:
             set_operation_progress(

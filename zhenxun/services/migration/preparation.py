@@ -411,6 +411,18 @@ async def run(
             raise
     finally:
         if request["state"] == "preparing":
+            # 已校验的包留给原任务重试，未完成的解压内容不能复用。
+            if request["kind"] == "restore" and not request.get("package_digest"):
+                try:
+                    task_root = tasks.task_path(request["operation_id"]).resolve()
+                    if (
+                        package.is_dir()
+                        and not package.is_symlink()
+                        and package.resolve().is_relative_to(task_root)
+                    ):
+                        await blocking(shutil.rmtree, package)
+                except OSError as error:
+                    tasks.save(request, cleanup_error=restore._message(error))
             tasks.save(request, preparation_worker=None)
 
 

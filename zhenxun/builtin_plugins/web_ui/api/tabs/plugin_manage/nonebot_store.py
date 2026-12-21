@@ -35,6 +35,7 @@ from zhenxun.services.nonebot_store.runtime import (
     LayerBuildError,
     activate_current_generation,
     commit_generation,
+    discard_candidate,
     finalize_orm_migration,
     finalize_pending_transaction,
     generation_native_extensions,
@@ -67,7 +68,6 @@ from zhenxun.services.nonebot_store.storage import (
 )
 from zhenxun.services.plugin_host import RuntimeOperation, plugin_host
 from zhenxun.services.plugin_store.operation_journal import (
-    clear_operation_progress,
     record_operation,
     set_operation_progress,
 )
@@ -119,6 +119,7 @@ class AnalyzePayload(BaseModel):
     project_link: str = Field(min_length=1, max_length=200)
     action: Literal["install", "update", "uninstall"]
     prefer_existing: bool = True
+    resolution: dict | None = None
     allow_source_build: bool = False
 
 
@@ -269,15 +270,30 @@ def _local_registry_item(plugin: dict) -> dict:
     }
 
 
+def _manual_plugins(manifest: dict) -> dict:
+    """列出可在目录离线时管理的手动 NoneBot 包，不接管外部安装。"""
+    return {
+        name: _local_registry_item(
+            {
+                "project_link": name,
+                "name": name,
+                "module_name": "",
+                "version": manifest["packages"][name]["version"],
+            }
+        )
+        for name in manifest.get("manual_requirements", {})
+        if name.startswith("nonebot-plugin-") and name in manifest.get("packages", {})
+    }
+
+
 async def _catalog_sources(
     manifest: dict, *, refresh: bool = False
 ) -> tuple[list, dict]:
     """Keep managed packages discoverable when remote catalog data is unavailable."""
-    local = {
-        p["project_link"]: _local_registry_item(p)
-        for p in manifest.get("plugins", {}).values()
-        if p.get("state") == "managed"
-    }
+    local = _manual_plugins(manifest)
+    for plugin in manifest.get("plugins", {}).values():
+        if plugin.get("state") == "managed":
+            local[plugin["project_link"]] = _local_registry_item(plugin)
     try:
         entries, meta = await get_registry(refresh=refresh)
     except Exception as error:
@@ -402,6 +418,8 @@ def _catalog_item(
     transactions: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     project_link = str(plugin["project_link"])
+    if manifest is None:
+        manifest = load_manifest()
     if pending is None:
         if transactions is None:
             transactions = _plugin_transactions()
@@ -418,11 +436,28 @@ def _catalog_item(
     ):
         pending = None
     external = None if managed else _external_version(project_link, inventory)
+    package = canonicalize_name(project_link)
+    manual = (
+        not managed
+        and package in manifest.get("manual_requirements", {})
+        and package in manifest.get("packages", {})
+    )
     operation = next(
         (
             item
             for item in (pending or {}).get("operations", [])
-            if isinstance(item, dict) and item.get("project_link") == project_link
+            if isinstance(item, dict)
+            and (
+                item.get("project_link") == project_link
+                or (
+                    item.get("kind") == "manual_dependencies"
+                    and item.get("action") == "uninstall"
+                    and any(
+                        canonicalize_name(name) == package
+                        for name in item.get("requested_requirements", [])
+                    )
+                )
+            )
         ),
         None,
     )
@@ -464,6 +499,8 @@ def _catalog_item(
         install_state = "failed"
     elif managed:
         install_state = "update_available" if update_available else "managed"
+    elif manual:
+        install_state = "manual"
     elif external:
         install_state = "external"
     elif reasons:
@@ -485,6 +522,8 @@ def _catalog_item(
         "version": str(plugin.get("version") or ""),
         "time": str(plugin.get("time") or ""),
         "install_state": install_state,
+        "installed_version": managed.get("version") if managed else external,
+        "package_missing": manual and not external,
         "load_failed": bool(
             managed
             and not pending_action
@@ -545,7 +584,11 @@ async def _analyze(analysis: dict[str, Any]) -> None:
             plugin, registry_meta = await get_registry_plugin(analysis["project_link"])
             reasons = _basic_block_reasons(plugin)
         action = analysis["action"]
-        if action == "install" and managed:
+        if action == "install" and (
+            managed
+            or canonicalize_name(plugin["project_link"])
+            in manifest.get("manual_requirements", {})
+        ):
             reasons.append({"code": "plugin_already_managed", "message": "插件已安装"})
         if action in {"update", "uninstall"} and not managed:
             reasons.append(
@@ -580,6 +623,7 @@ async def _analyze(analysis: dict[str, Any]) -> None:
                 metadata or {},
                 manifest=manifest,
                 prefer_existing=analysis.get("prefer_existing", True),
+                resolution=analysis.get("resolution"),
                 allow_build=analysis.get("allow_source_build", True),
             )
         )
@@ -706,6 +750,7 @@ def _dependency_evidence(plan: dict[str, Any]) -> dict[str, Any]:
 def _target_manifest(analysis: dict[str, Any]) -> dict[str, Any]:
     current = analysis.get("base_manifest") or load_manifest()
     target = deepcopy(current)
+    target.update(deepcopy(analysis["plan"].get("adjustments") or {}))
     target.pop("generation_digest", None)
     target["pending_verification"] = False
     target["dependency_warnings"] = deepcopy(
@@ -786,6 +831,7 @@ def _hot_candidate(
     )
     return bool(
         pending is None
+        and not plan.get("resolution")
         and not plan["source_build_required"]
         and not dependency_changed
         and not plan.get("shared_changes")
@@ -1035,10 +1081,10 @@ async def _repair_dependency_environment(
             recorded = True
             set_operation_progress(
                 identity,
-                stage="build",
+                stage="prepare",
                 steps=_NB_REPAIR_STEPS,
-                percent=40,
-                detail="正在校验并重建候选依赖层…",
+                percent=15,
+                detail="正在核对依赖环境与预览…",
             )
             response = await _perform_environment_repair(payload, binding)
             result = (
@@ -1051,6 +1097,11 @@ async def _repair_dependency_environment(
                 }
             )
             record(result)
+            if not response.suc and result.get("failed_stage"):
+                response.details = {
+                    **(response.details or {}),
+                    "failed_stage": result["failed_stage"],
+                }
             return response
     except StoreOperationBusyError:
         return Result.fail("plugin_operation_in_progress", code=409)
@@ -1085,6 +1136,9 @@ async def _repair_dependency_environment(
                 record(result)
         if isinstance(error, asyncio.CancelledError):
             raise
+        logger.error(
+            f"依赖环境修复失败: {result['reason']} | {result['diagnostic']}", "WebUi"
+        )
         if staged:
             return Result.ok(result, info="修复事务已保存；请查询原操作，不要重复提交")
         return Result.fail(result["reason"], code=409, details=result)
@@ -1135,6 +1189,13 @@ async def _perform_environment_repair(
                 source_build_confirmed=bool(selected.get("source_build_required")),
                 state="building",
             )
+            set_operation_progress(
+                str(payload.operation_id),
+                stage="build",
+                steps=_NB_REPAIR_STEPS,
+                percent=40,
+                detail="正在重建并校验候选依赖层…",
+            )
             build = await prepare_generation(transaction)
             if (await environment_report_async())["fingerprint"] != preview[
                 "fingerprint"
@@ -1158,7 +1219,7 @@ async def _perform_environment_repair(
                 and (pending_transaction() or {}).get("generation")
                 != build["generation"]
             ):
-                remove_generation(build["generation"])
+                discard_candidate(build["generation"])
     ok, detail = await preflight_environment_repair()
     if not ok:
         return Result.fail(f"dependency_repair_preflight_failed: {detail}", code=409)
@@ -1244,6 +1305,7 @@ async def list_plugins(
             if (
                 item["blocked_reasons"]
                 and not item["managed"]
+                and item["install_state"] != "manual"
                 and not include_incompatible
             ):
                 continue
@@ -1258,6 +1320,7 @@ async def list_plugins(
                 continue
             if status == "installed" and item["install_state"] not in {
                 "managed",
+                "manual",
                 "external",
                 "update_available",
             }:
@@ -1311,7 +1374,9 @@ async def list_plugins(
 async def plugin_detail(project_link: str) -> Result[dict]:
     try:
         manifest = await asyncio.to_thread(_effective_manifest)
-        local = _managed_plugin(project_link, manifest)
+        local = _managed_plugin(project_link, manifest) or _manual_plugins(
+            manifest
+        ).get(canonicalize_name(project_link))
         try:
             plugin, _ = await get_registry_plugin(project_link)
         except Exception:
@@ -1356,6 +1421,7 @@ async def analyze_plugin(payload: AnalyzePayload) -> Result[dict]:
         "project_link": payload.project_link,
         "action": payload.action,
         "prefer_existing": payload.prefer_existing,
+        "resolution": payload.resolution,
         "allow_source_build": payload.allow_source_build,
         "status": "queued",
         "created_at": utc_now(),
@@ -1455,20 +1521,19 @@ def _record_failure(
     binding: str,
     code: str,
     diagnostic: str = "",
-) -> None:
-    record_operation(
-        _journal_key(analysis),
-        {
-            "operation_id": operation_id,
-            "status": "interrupted"
-            if code == "dependency_operation_interrupted"
-            else "failed",
-            "apply_mode": "failed",
-            "reason": code,
-            "request_binding": binding,
-            "diagnostic": diagnostic,
-        },
-    )
+) -> dict:
+    result = {
+        "operation_id": operation_id,
+        "status": "interrupted"
+        if code == "dependency_operation_interrupted"
+        else "failed",
+        "apply_mode": "failed",
+        "reason": code,
+        "request_binding": binding,
+        "diagnostic": diagnostic,
+    }
+    record_operation(_journal_key(analysis), result)
+    return result
 
 
 def _merge_operation(
@@ -1809,7 +1874,7 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 "依赖事务已保存，请查询原操作状态",
             )
         if new_generation is not None:
-            remove_generation(new_generation)
+            discard_candidate(new_generation)
         if previous_pending is not None:
             save_pending_transaction(previous_pending)
         build_error = isinstance(error, LayerBuildError | DependencyAnalysisError)
@@ -1825,13 +1890,13 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
         elif reason == "plugin_import_failed" and detail:
             code, stage, diagnostic = reason, "plugin_load", detail
         logger.error(f"NoneBot 插件应用失败: {code}", "WebUi", e=error)
-        clear_operation_progress(operation_id)
-        _record_failure(analysis, operation_id, binding, code, diagnostic)
+        failure = _record_failure(analysis, operation_id, binding, code, diagnostic)
         return Result.fail(
             code,
             code=500 if stage == "dependency_transaction" else 400,
             details={
                 "stage": stage,
+                "failed_stage": failure.get("failed_stage"),
                 "diagnostic": diagnostic,
                 "issues": getattr(error, "details", None),
             },

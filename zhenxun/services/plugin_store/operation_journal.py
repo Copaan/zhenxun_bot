@@ -151,6 +151,10 @@ def begin_operation(
 def record_operation(store_key: str, result: dict[str, Any]) -> str:
     operation_id = str(result.get("operation_id") or uuid.uuid4().hex)
     result["operation_id"] = operation_id
+    if result.get("status") in {"failed", "interrupted"}:
+        progress = _LIVE_PROGRESS.get(operation_id)
+        if progress:
+            result["failed_stage"] = progress["stage"]
 
     def update(state: dict[str, Any]) -> None:
         operations = state.setdefault("operations", {})

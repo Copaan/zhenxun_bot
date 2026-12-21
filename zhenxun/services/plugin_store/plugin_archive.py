@@ -21,7 +21,6 @@ from packaging.utils import canonicalize_name
 from zhenxun.services.log import logger
 from zhenxun.services.nonebot_store import dependencies as dep_mod
 from zhenxun.services.nonebot_store import environment as env_mod
-from zhenxun.services.nonebot_store.runtime import uninstall_base_packages
 from zhenxun.services.plugin_host import plugin_host
 from zhenxun.services.plugin_host.models import ApplyMode
 from zhenxun.services.plugin_store.operation_journal import (
@@ -502,6 +501,7 @@ async def analyze_plugin_archive(filename: str, content: bytes) -> dict[str, Any
                 ):
                     conflict_blockers = raw_details["conflict_blockers"]
                 dependency_error = {
+                    "details": exc.details,
                     "code": exc.code,
                     "message": dep_mod.safe_process_error(str(exc)),
                 }
@@ -561,7 +561,8 @@ async def install_plugin_archive(
     *,
     module_name: str | None = None,
     extra_requirements: list[str] | None = None,
-    remove_conflicts: list[str] | None = None,
+    resolution: dict | None = None,
+    resolution_revision: str | None = None,
     overwrite: bool = False,
     operation_id: str | None = None,
 ) -> dict[str, Any]:
@@ -571,7 +572,8 @@ async def install_plugin_archive(
         upload_id: 分析阶段返回的上传标识
         module_name: 目标插件模块名（留空使用建议名）
         extra_requirements: 用户补充的依赖包列表
-        remove_conflicts: 安装前需要移除的非核心冲突包名
+        resolution: 依赖调整选项
+        resolution_revision: 已确认的预演摘要
         overwrite: 目标插件已存在时是否允许覆盖更新
         operation_id: 操作编号
 
@@ -625,7 +627,6 @@ async def install_plugin_archive(
     runtime_module = f"zhenxun.plugins.{target_module}"
     progress_id = operation_id or upload_id
     dep_plan: dict[str, Any] = {}
-    ignore_base = {str(n).strip() for n in (remove_conflicts or []) if str(n).strip()}
     try:
         if declared:
             set_operation_progress(
@@ -647,7 +648,7 @@ async def install_plugin_archive(
                         else (alt_path if alt_path.exists() else None)
                     ),
                     allow_build=True,
-                    ignore_base_packages=ignore_base or None,
+                    resolution=resolution,
                 )
             except dep_mod.DependencyAnalysisError as exc:
                 raise PluginArchiveError(
@@ -664,35 +665,25 @@ async def install_plugin_archive(
                 detail="无额外依赖声明，准备写入插件…",
             )
 
-        base_removed: list[str] = []
-        if ignore_base:
-            import asyncio
+        if resolution or resolution_revision:
+            from .plugin_store_transaction import source_preview
 
-            set_operation_progress(
-                progress_id,
-                stage="dependencies",
-                steps=_ARCHIVE_PROGRESS_STEPS,
-                percent=48,
-                detail=f"正在卸载所选冲突包（{len(ignore_base)} 项）…",
-            )
-            base_removed = await asyncio.to_thread(
-                uninstall_base_packages, sorted(ignore_base)
-            )
+            try:
+                if preview := source_preview(
+                    dep_plan, source_path, live_path, store_key, resolution_revision
+                ):
+                    return preview
+            except dep_mod.DependencyAnalysisError as exc:
+                raise PluginArchiveError(exc.code, str(exc)) from exc
 
         pkg_changes = dep_plan.get("package_changes") or {}
         has_dep_changes = bool(
             pkg_changes.get("added")
             or pkg_changes.get("changed")
             or pkg_changes.get("removed")
+            or dep_plan.get("adjustments")
         )
-        dep_packages = {
-            str(item["name"]): str(item.get("version") or item.get("to") or "")
-            for item in [
-                *(pkg_changes.get("added") or []),
-                *(pkg_changes.get("changed") or []),
-            ]
-            if item.get("name") and (item.get("version") or item.get("to"))
-        }
+        dep_packages = dep_plan.get("resolved_packages", {})
         receipt = {
             "store_key": store_key,
             "source": "local_archive",
@@ -727,6 +718,7 @@ async def install_plugin_archive(
                     reason="plugin_dependencies_changed",
                     dependency_inputs=declared,
                     dependency_packages=dep_packages,
+                    dependency_adjustments=dep_plan.get("adjustments"),
                     source_build_confirmed=True,
                     operation_id=operation_id,
                 )
@@ -736,7 +728,7 @@ async def install_plugin_archive(
                     "module_name": target_module,
                     "runtime_module": runtime_module,
                     "dependency_changes": pkg_changes,
-                    "base_uninstalled": base_removed,
+                    "base_uninstalled": [],
                 }
 
             set_operation_progress(
@@ -837,6 +829,7 @@ async def install_plugin_archive(
                     reason=runtime_op.reason or "plugin_restart_required",
                     dependency_inputs=declared,
                     dependency_packages=dep_packages,
+                    dependency_adjustments=dep_plan.get("adjustments"),
                     source_build_confirmed=True,
                     operation_id=operation_id,
                 )
@@ -846,7 +839,7 @@ async def install_plugin_archive(
                 "module_name": target_module,
                 "runtime_module": runtime_module,
                 "dependency_changes": pkg_changes,
-                "base_uninstalled": base_removed,
+                "base_uninstalled": [],
             }
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)

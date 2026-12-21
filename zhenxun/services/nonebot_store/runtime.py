@@ -7,6 +7,7 @@ from copy import deepcopy
 from hashlib import sha256
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from filelock import FileLock, Timeout
 from packaging.utils import canonicalize_name
 
 from zhenxun.utils.pythonpath import (
@@ -46,6 +48,9 @@ from .storage import (
     utc_now,
     write_json,
 )
+
+_NATIVE_SUFFIXES = {".pyd", ".so", ".dylib", ".dll"}
+_log = logging.getLogger(__name__)
 
 
 class LayerBuildError(RuntimeError):
@@ -313,11 +318,10 @@ def generation_native_extensions(root: Path | None = None) -> set[str]:
 
 
 def _scan_native_extensions(root: Path) -> list[str]:
-    extensions = {".pyd", ".so", ".dylib", ".dll"}
     return [
         str(path.relative_to(root)).replace("\\", "/")
         for path in root.rglob("*")
-        if path.is_file() and path.suffix.casefold() in extensions
+        if path.is_file() and path.suffix.casefold() in _NATIVE_SUFFIXES
     ]
 
 
@@ -374,7 +378,7 @@ def _reusable_distribution(distribution) -> list[tuple[Path, Path]] | None:
 
 
 def _link_files(files: list[tuple[Path, Path]], staging: Path) -> None:
-    """把文件硬链接到候选依赖层，无法硬链接时复制
+    """复用包文件，Windows 原生扩展独立复制，避免共享已加载的文件
 
     参数:
         files: (源文件, 相对依赖层的路径) 列表
@@ -383,10 +387,78 @@ def _link_files(files: list[tuple[Path, Path]], staging: Path) -> None:
     for source, relative in files:
         destination = staging / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32" and source.suffix.casefold() in _NATIVE_SUFFIXES:
+            shutil.copy2(source, destination)
+            continue
         try:
             os.link(source, destination)
         except OSError:
             shutil.copy2(source, destination)
+
+
+def discard_candidate(generation: int) -> None:
+    """尽力回收未提交的候选层，保留导致事务中止的原始错误。"""
+    try:
+        remove_generation(generation)
+    except OSError as error:
+        _log.warning("候选依赖层 %s 清理失败: %s", generation, error)
+
+
+def _discard_staging(path: Path) -> None:
+    """清理私有构建材料，文件被占用时留给下次启动重试。"""
+    try:
+        if path.resolve() != LAYER_ROOT.resolve() / path.name:
+            return
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+    except (OSError, RuntimeError) as error:
+        _log.warning("依赖构建临时文件清理失败 %s: %s", path.name, error)
+
+
+def prune_staging() -> None:
+    """启动时仅回收未发布的临时目录和构建清单。"""
+    if not LAYER_ROOT.is_dir():
+        return
+    try:
+        with FileLock(LAYER_ROOT / ".build.lock", timeout=0):
+            for path in LAYER_ROOT.glob("generation-*"):
+                if (
+                    re.fullmatch(r"generation-\d+-[a-z0-9_]{8}", path.name)
+                    and path.is_dir()
+                ) or (
+                    re.fullmatch(r"generation-\d+\.requirements\.txt", path.name)
+                    and path.is_file()
+                ):
+                    _discard_staging(path)
+    except Timeout:
+        return
+    except OSError as error:
+        _log.warning("无法回收依赖构建临时目录: %s", error)
+
+
+@contextlib.contextmanager
+def _staging_directory(generation: int):
+    """构建与启动清理互斥，清理异常不覆盖安装或校验的原始异常。"""
+    lock = FileLock(LAYER_ROOT / ".build.lock", timeout=5)
+    try:
+        lock.acquire()
+    except Timeout as error:
+        raise LayerBuildError(
+            "dependency_layer_build_busy",
+            "依赖层构建锁正被其他任务占用，请稍后重试",
+        ) from error
+    try:
+        staging = Path(
+            tempfile.mkdtemp(prefix=f"generation-{generation}-", dir=LAYER_ROOT)
+        )
+        try:
+            yield staging
+        finally:
+            _discard_staging(staging)
+    finally:
+        lock.release()
 
 
 def build_generation(
@@ -394,7 +466,7 @@ def build_generation(
 ) -> dict[str, Any]:
     """按事务的目标清单构建新的依赖层
 
-    版本未变化且适用于当前解释器的包从当前依赖层硬链接，其余包重新安装。
+    版本未变化且适用于当前解释器的包复用当前依赖层文件，其余包重新安装。
 
     参数:
         transaction: 依赖层事务
@@ -435,7 +507,7 @@ async def prepare_generation(
             with contextlib.suppress(Exception):
                 built = await asyncio.shield(task)
         if built is not None:
-            remove_generation(built["generation"])
+            discard_candidate(built["generation"])
         raise
 
 
@@ -564,10 +636,7 @@ def _build_generation(
     if final_path.exists():
         raise LayerBuildError("generation_already_exists")
 
-    with tempfile.TemporaryDirectory(
-        prefix=f"generation-{generation}-", dir=str(LAYER_ROOT)
-    ) as temporary:
-        staging = Path(temporary)
+    with _staging_directory(generation) as staging:
         for files in reused.values():
             _link_files(files, staging)
         if requested:
@@ -596,7 +665,7 @@ def _build_generation(
                     command, installer_environment(), cancel_requested
                 )
             finally:
-                requirements.unlink(missing_ok=True)
+                _discard_staging(requirements)
             if completed.returncode:
                 detail = safe_process_error(completed.stderr or completed.stdout)
                 if resolver_configuration_error(detail):
@@ -688,6 +757,9 @@ def commit_generation(
     target["pending_verification"] = bool(verify_on_start)
     target.pop("verified_transaction_revision", None)
     target["generation_digest"] = build["digest"]
+    if removals := target.pop("base_removals", {}):
+        transaction["base_uninstalled"] = uninstall_base_packages(removals)
+        write_json(PENDING_FILE, transaction)
     target["environment"] = environment_signature()
     save_manifest(target)
     return target
@@ -819,6 +891,7 @@ def record_manual_operations(transaction: dict, mode: str, status: str) -> None:
         if applied or details:
             previous["diagnostic"] = "；".join(map(str, details))
         previous["load_failed"] = operation.get("module_name") in load_failures
+        previous["base_uninstalled"] = transaction.get("base_uninstalled", [])
         record_operation(
             "dependencies:manual"
             if operation.get("kind") == "manual_dependencies"
@@ -931,6 +1004,7 @@ def reconcile_operation(value: dict[str, Any]) -> bool:
             restart_available=mode == "restart_pending",
         )
         value["result"]["transaction_state"] = state
+        value["result"]["base_uninstalled"] = transaction.get("base_uninstalled", [])
         if state == "migration_blocked":
             value["result"].update(
                 reason="external_database_manual_migration_required",
@@ -1681,14 +1755,14 @@ def rollback_pending_transaction(failed: list[dict[str, Any]] | None = None) -> 
 
 
 @transaction_lock()
-def uninstall_base_packages(names: list[str]) -> list[str]:
+def uninstall_base_packages(versions: dict[str, str]) -> list[str]:
     """安全卸载基础环境中的非核心依赖包
 
     严格校验目标包不在本体依赖闭包与受保护工具中，仅移除当前确实存在于
     基础环境（.venv）内的非核心包。
 
     参数:
-        names: 待卸载的包名列表
+        versions: 预演确认的基础包名和版本
 
     返回:
         list[str]: 实际已从基础环境卸载的包名列表
@@ -1704,18 +1778,22 @@ def uninstall_base_packages(names: list[str]) -> list[str]:
         project_closure,
     )
     from .environment import capture_environment
+    from .policy import ORM_PACKAGES
 
-    normalized = sorted({canonicalize_name(name) for name in names if name.strip()})
+    normalized = sorted(versions)
     if not normalized:
         return []
-    protected = set(project_closure()) | set(FORBIDDEN_LAYER_PACKAGES)
+    protected = set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
     blocked = sorted(set(normalized) & protected)
     if blocked:
         raise DependencyAnalysisError("dependency_core_protected", details=blocked)
     snapshot = capture_environment()
-    targets = [str(name) for name in normalized if name in snapshot.base]
-    if not targets:
-        return []
+    if any(
+        name not in snapshot.base or snapshot.base[name].version != versions[name]
+        for name in normalized
+    ):
+        raise DependencyAnalysisError("dependency_preview_changed")
+    targets = normalized
     command = uv_command(
         "pip",
         "uninstall",

@@ -53,7 +53,9 @@ def retained_conflicts(snapshot, affected) -> list[dict]:
     ]
 
 
-def external_requirements(snapshot, scope, replaced=frozenset()) -> list[str]:
+def external_requirements(
+    snapshot, scope, replaced=frozenset()
+) -> list[tuple[str, str]]:
     """解析范围外的来源对范围内包的依赖声明，已存在的冲突不计入
 
     参数:
@@ -62,11 +64,11 @@ def external_requirements(snapshot, scope, replaced=frozenset()) -> list[str]:
         replaced: 声明不再参与解析的来源
 
     返回:
-        list[str]: 依赖声明
+        list[tuple[str, str]]: 来源与依赖声明
     """
     conflicts = {(i["owner"], i["requirement"]) for i in snapshot.conflicts}
     return [
-        item["requirement"]
+        (item["owner"], item["requirement"])
         for item in snapshot.declarations
         if item["name"] in scope
         and item["owner"] not in scope
@@ -205,6 +207,12 @@ def summary_revision(value: dict) -> str:
     """Fingerprint user-visible effects independently of transient preview IDs."""
     keys = (
         "changes",
+        "adjustments",
+        "base_removals",
+        "removed_plugins",
+        "missing_registrations",
+        "resolution",
+        "impacts",
         "retained",
         "manual_requirements",
         "package_changes",

@@ -59,7 +59,11 @@ async def _(
 )
 async def _() -> Result[PluginCount]:
     try:
-        plugin_count = PluginCount()
+        from zhenxun.services.nonebot_store.storage import load_manifest
+
+        plugin_count = PluginCount(
+            paused_plugins=load_manifest().get("paused_plugins", [])
+        )
         plugins = await DbPluginInfo.get_plugins(
             load_status=True,
             filter_parent=False,
@@ -337,6 +341,14 @@ async def analyze_plugin_archive_endpoint(file: UploadFile = File(...)) -> Resul
         return Result.fail(f"分析插件压缩包失败: {error}")
 
 
+@router.post("/archive/preview", dependencies=[authentication()], response_model=Result)
+async def preview_archive_resolution(payload: ArchiveInstallPayload) -> Result:
+    """复用压缩包暂存区，仅返回预演结果。"""
+    if not payload.resolution or payload.resolution_revision:
+        return Result.fail("dependency_request_invalid", code=400)
+    return await install_plugin_archive_endpoint(payload)
+
+
 @router.post(
     "/archive/install",
     dependencies=[authentication()],
@@ -352,6 +364,8 @@ async def install_plugin_archive_endpoint(payload: ArchiveInstallPayload) -> Res
 
     from .store import StoreOperationBusyError, _store_operation
 
+    if payload.remove_conflicts:
+        return Result.fail("dependency_preview_changed", code=409)
     try:
         async with _store_operation(
             operation_id=payload.operation_id or payload.upload_id,
@@ -361,11 +375,17 @@ async def install_plugin_archive_endpoint(payload: ArchiveInstallPayload) -> Res
                 payload.upload_id,
                 module_name=payload.module_name,
                 extra_requirements=payload.extra_requirements,
-                remove_conflicts=payload.remove_conflicts,
+                resolution=payload.resolution,
+                resolution_revision=payload.resolution_revision,
                 overwrite=payload.overwrite,
                 operation_id=payload.operation_id,
             )
-        return Result.ok(data, info="插件导入操作已完成")
+        return Result.ok(
+            data,
+            info="依赖预演完成"
+            if data.get("resolution_preview")
+            else "插件导入操作已完成",
+        )
     except StoreOperationBusyError:
         return Result.fail("plugin_operation_in_progress", code=409)
     except PluginArchiveError as error:

@@ -103,7 +103,9 @@ class Launcher:
         self.boot_id = launcher_supervisor.initialize()
         reconcile_terminal()
         from zhenxun.services.migration.restore import retry_cleanup
+        from zhenxun.services.nonebot_store.runtime import prune_staging
 
+        await asyncio.to_thread(prune_staging)
         await asyncio.to_thread(retry_cleanup)
         await self.apply_restore()
         self.pending_bot_verification = applied_update_pending()

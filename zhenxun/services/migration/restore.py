@@ -547,6 +547,7 @@ async def request_restore(
         "source_binding": source_binding,
     }
     stat = path.stat()
+    await asyncio.to_thread(retry_cleanup, files_only=True)
     request, reused = tasks.reserve(
         str(operation_id or ""),
         {
@@ -1334,6 +1335,7 @@ def rollback_after_stop(request: dict | None = None) -> None:
                     },
                 )
             else:
+                cleanup(request)
                 tasks.finish(request, state="rolled_back", rollback_confirmed=True)
         except Exception as error:
             _save(
@@ -1602,48 +1604,97 @@ def commit_verified() -> bool:
         return True
 
 
+def _cleanup_paths(request: dict):
+    """仅列出任务私有临时材料，保留可供用户恢复的原生备份。"""
+    package, rollback = _paths(request)
+    root = (tasks.ROOT / "tasks").resolve()
+    directory = root / request["operation_id"]
+    if package.parent.resolve() != directory:
+        return
+    for path in (package, rollback):
+        if not path.exists() or path.resolve() != directory / path.name:
+            continue
+        if path == rollback and request.get("target_native_backup"):
+            for child in path.iterdir():
+                if child.name.casefold() != "native":
+                    yield child
+        else:
+            yield path
+
+
+def _remove_materials(request: dict) -> None:
+    """移除已结算的解压与回滚材料。"""
+    for path in _cleanup_paths(request):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
+
 def cleanup(request: dict) -> None:
     """清理已确认终态的本任务材料，清理失败保留独立诊断"""
     if request.get("target_cleanup_error"):
         return
     try:
-        for path in _paths(request):
-            if path.exists():
-                if path.name == "rollback" and request.get("target_native_backup"):
-                    for child in path.iterdir():
-                        if child.name == "native":
-                            continue
-                        if child.is_dir():
-                            shutil.rmtree(child)
-                        else:
-                            child.unlink()
-                    continue
-                shutil.rmtree(path)
-    except OSError as error:
+        _remove_materials(request)
+    except (OSError, RuntimeError) as error:
         _save(request, cleanup_error=_message(error))
     else:
         if request.get("cleanup_error"):
             _save(request, cleanup_error=None)
 
 
-def retry_cleanup() -> None:
+def retry_cleanup(*, files_only: bool = False) -> None:
     """仅重试已确认终态任务的私有材料清理，不改变任务结论"""
     from zhenxun.utils.atomic_json import write_json_locked
 
     if tasks.mutation.mutation_owner():
         return
-    for record_path in (tasks.ROOT / "tasks").glob("*/request.json"):
-        request = tasks.load(record_path.parent.name)
+    root = (tasks.ROOT / "tasks").resolve()
+    for record_path in root.glob("*/request.json"):
+        try:
+            if (
+                record_path.is_symlink()
+                or record_path.parent.is_symlink()
+                or not record_path.resolve().is_relative_to(root)
+            ):
+                continue
+            request = tasks.load(record_path.parent.name)
+        except (OSError, RuntimeError):
+            continue
         if (
             not request
+            or request.get("record_version") != 2
+            or request.get("operation_id") != record_path.parent.name
             or request["state"] not in tasks.TERMINAL
-            or not request.get("cleanup_error")
+            or (files_only and request.get("target_cleanup_error"))
         ):
             continue
+        confirmed = (
+            (
+                request["state"] in {"done", "done_partial"}
+                and request.get("verification_confirmed")
+            )
+            or (request["state"] == "rolled_back" and request.get("rollback_confirmed"))
+            or (
+                request["state"] == "canceled"
+                and request.get("original_modified") is False
+            )
+        )
+        if not confirmed:
+            continue
+        if not request.get("cleanup_error") and not request.get("target_cleanup_error"):
+            try:
+                if not any(_cleanup_paths(request)):
+                    continue
+            except (OSError, RuntimeError):
+                continue
         error = None
         with tasks.mutation.mutation_guard() as owner:
             if owner:
                 return
+            if tasks.load(request["operation_id"]) != request:
+                continue
             write_json_locked(
                 tasks.mutation.OWNER_FILE,
                 {
@@ -1658,9 +1709,7 @@ def retry_cleanup() -> None:
                 if request.get("target_cleanup_error"):
                     asyncio.run(_settle_target(request, tasks.save_terminal))
                     tasks.save_terminal(request, target_cleanup_error=None)
-                for path in _paths(request):
-                    if path.exists():
-                        shutil.rmtree(path)
+                _remove_materials(request)
             except (OSError, RuntimeError) as failure:
                 error = _message(failure)
             finally:

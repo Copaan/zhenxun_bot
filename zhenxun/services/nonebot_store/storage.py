@@ -151,10 +151,9 @@ def next_generation(
     manifest = load_manifest() if manifest is None else manifest
     generations = []
     for path in layer_root.glob("generation-*"):
-        try:
-            generations.append(int(path.name.rsplit("-", 1)[1]))
-        except (IndexError, ValueError):
-            continue
+        suffix = path.name.removeprefix("generation-")
+        if suffix.isdecimal():
+            generations.append(int(suffix))
     active = manifest.get("active_generation")
     if isinstance(active, int):
         generations.append(active)
@@ -259,10 +258,10 @@ def prune_generations(keep: set[int]) -> None:
     if not LAYER_ROOT.is_dir():
         return
     for path in LAYER_ROOT.glob("generation-*"):
-        try:
-            generation = int(path.name.rsplit("-", 1)[1])
-        except (IndexError, ValueError):
+        suffix = path.name.removeprefix("generation-")
+        if not suffix.isdecimal():
             continue
+        generation = int(suffix)
         if generation not in keep and path.is_dir():
             remove_generation(generation)
 
@@ -446,7 +445,12 @@ def merge_source_dependencies(
         current.get("target_manifest") if isinstance(current, dict) else load_manifest()
     )
     stale_owners = _stale_plugin_requirement_owners(preview_manifest, source)
-    if not layer_packages and not stale_owners:
+    adjustments = [
+        op["dependency_adjustments"]
+        for op in (source or {}).get("operations", [])
+        if op.get("dependency_adjustments")
+    ]
+    if not layer_packages and not stale_owners and not adjustments:
         return None
     if current and current.get("restore"):
         return "cross_store_restore_owned"
@@ -483,6 +487,20 @@ def merge_source_dependencies(
         ):
             return "cross_store_dependency_conflict"
         target_packages[name] = {"version": version}
+
+    for adjustment in adjustments:
+        for name in adjustment.get("drop_packages", []):
+            if name in layer_packages:
+                return "cross_store_dependency_conflict"
+            target_packages.pop(name, None)
+        for key in (
+            "manual_requirements",
+            "paused_plugins",
+            "base_removals",
+            "plugins",
+        ):
+            if key in adjustment:
+                target[key] = deepcopy(adjustment[key])
 
     for owner in _stale_plugin_requirement_owners(target, source):
         target["plugin_requirements"].pop(owner, None)

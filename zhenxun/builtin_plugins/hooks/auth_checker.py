@@ -435,9 +435,13 @@ async def auth(
                     background=e.tip_background,
                     timeout=e.tip_timeout,
                 )
-            logger.info(str(e), LOGGER_COMMAND, session=session)
-            if "deferred" not in str(e):
-                result = (False, str(e) or "skip_plugin")
+            reason_text = str(e)
+            if reason_text.startswith("插件策略禁止调用:"):
+                logger.debug(reason_text, LOGGER_COMMAND, session=session)
+            else:
+                logger.info(reason_text, LOGGER_COMMAND, session=session)
+            if "deferred" not in reason_text:
+                result = (False, reason_text or "skip_plugin")
             raise IgnoredException("权限检测 ignore") from None
         except IsSuperuserException:
             logger.debug("超级用户跳过权限检测...", LOGGER_COMMAND, session=session)

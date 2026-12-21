@@ -8,6 +8,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 from .storage import transaction_lock
 
 
@@ -55,12 +58,50 @@ def manual_requirements(manifest: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def request_digest(
-    action: str, values: list[str], remove_conflicts: list[str] | None = None
+    action: str,
+    values: list[str],
+    remove_conflicts: list[str] | None = None,
+    resolution: dict | None = None,
 ) -> str:
-    payload: list[Any] = [action, normalize_requirements(values, action)]
+    payload: list[Any] = [
+        action,
+        normalize_requirements(values, action) if values else {},
+    ]
+    if resolution and not remove_conflicts:
+        payload.append(resolution)
     if remove_conflicts:
         payload.append(sorted(normalize_requirements(remove_conflicts, "uninstall")))
     return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _guard_manual_uninstall(
+    snapshot, names: set[str], sources: dict[str, list[str]]
+) -> None:
+    """仅允许商店移除独立登记的手动包，基础环境和其他依赖来源不受影响。"""
+    from .dependencies import DependencyAnalysisError
+
+    manifest = snapshot.manifest
+    if (
+        not names <= manifest.get("manual_requirements", {}).keys()
+        or not names <= manifest.get("packages", {}).keys()
+    ):
+        raise DependencyAnalysisError("dependency_manual_layer_required")
+    used = {
+        item["name"]
+        for item in snapshot.declarations
+        if item["owner"] != f"manual:{item['name']}"
+    }
+    used.update(
+        canonicalize_name(plugin["project_link"])
+        for plugin in manifest.get("plugins", {}).values()
+    )
+    for requirements in sources.values():
+        for raw in requirements:
+            req = Requirement(raw)
+            if not req.marker or req.marker.evaluate():
+                used.add(canonicalize_name(req.name))
+    if names & used:
+        raise DependencyAnalysisError("dependency_in_use_blocked")
 
 
 async def preview_manual_dependencies(
@@ -71,6 +112,8 @@ async def preview_manual_dependencies(
     restore: bool = False,
     preferences: dict[str, str] | None = None,
     remove_conflicts: list[str] | None = None,
+    manual_only: bool = False,
+    resolution: dict | None = None,
 ) -> dict[str, Any]:
     """生成手动依赖的安装或卸载计划，不安装也不修改当前清单
 
@@ -85,6 +128,7 @@ async def preview_manual_dependencies(
         restore: 是否为恢复备份生成的计划
         preferences: 当前环境中没有的包优先选用的版本
         remove_conflicts: 安装时一并移除的非核心冲突包名
+        manual_only: 商店仅卸载已登记且独占的依赖层手动包
 
     返回:
         dict[str, Any]: 依赖计划
@@ -102,9 +146,15 @@ async def preview_manual_dependencies(
         resolve_layer,
     )
     from .environment import capture_environment, package_inventory, released_packages
-    from .policy import retained_conflicts, summary_revision
+    from .policy import ORM_PACKAGES, retained_conflicts, summary_revision
 
-    requested = normalize_requirements(values, action)
+    if resolution and action != "install":
+        raise DependencyAnalysisError("dependency_request_invalid")
+    requested = (
+        {}
+        if not values and (resolution or {}).get("resume")
+        else normalize_requirements(values, action)
+    )
     conflict_removals = (
         normalize_requirements(remove_conflicts, "uninstall")
         if remove_conflicts
@@ -112,32 +162,39 @@ async def preview_manual_dependencies(
     )
     snapshot = capture_environment()
     report = environment_report(snapshot=snapshot)
-    if report["layer_mismatch"] or report["immutable_drift"]:
-        raise DependencyAnalysisError("dependency_environment_repair_required")
-    core_closure = set(project_closure()) | set(FORBIDDEN_LAYER_PACKAGES)
+    core_closure = set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
     target = deepcopy(manifest if manifest is not None else snapshot.manifest)
     original = deepcopy(target)
     roots = manual_requirements(target)
+    mismatches = report["layer_mismatch"]
+    missing = {
+        item["name"]
+        for item in mismatches
+        if item["actual"] is None and item["recorded"]
+    }
+    requested_names = set(requested)
+    stale = bool(missing) and (
+        action == "uninstall"
+        and requested_names <= missing
+        and requested_names <= roots.keys()
+        and target == snapshot.manifest
+    )
+    if (mismatches and not stale) or report["immutable_drift"]:
+        raise DependencyAnalysisError("dependency_environment_repair_required")
+    if manual_only and (action != "uninstall" or target != snapshot.manifest):
+        raise DependencyAnalysisError("dependency_manual_layer_required")
     current = snapshot.versions
     base = {name: dist.version for name, dist in snapshot.base.items()}
     retained: list[dict[str, Any]] = []
-    base_uninstall: list[str] = []
     impact_warnings: list[dict[str, Any]] = []
     diagnostic = ""
     source_build_required = False
     result: dict[str, Any] = {}
     if action == "install":
         if conflict_removals:
-            protected_hits = sorted(set(conflict_removals) & core_closure)
-            if protected_hits:
-                raise DependencyAnalysisError(
-                    "dependency_core_protected", details=protected_hits
-                )
-            for name in conflict_removals:
-                roots.pop(name, None)
-                target.setdefault("packages", {}).pop(name, None)
-                if name in base:
-                    base_uninstall.append(name)
+            if resolution:
+                raise DependencyAnalysisError("dependency_request_invalid")
+            resolution = {"packages": dict.fromkeys(conflict_removals, "remove")}
         roots.update(requested)
         target["manual_requirements"] = roots
         result = await resolve_layer(
@@ -145,11 +202,13 @@ async def preview_manual_dependencies(
             snapshot=snapshot,
             manifest=target,
             sources=receipt_dependency_inputs(),
-            replaced=frozenset(conflict_removals),
+            resolution=resolution,
             allow_build=True,
             restore=restore,
             preferences=preferences,
         )
+        target.update(result["adjustments"])
+        roots = manual_requirements(target)
         target["packages"] = result["packages"]
         source_build_required = result["source_build_required"]
         diagnostic = result["diagnostic"]
@@ -159,16 +218,24 @@ async def preview_manual_dependencies(
             raise DependencyAnalysisError(
                 "dependency_core_protected", details=protected_hits
             )
-        inv_by_name = {
-            item["name"]: item for item in package_inventory(snapshot)["items"]
-        }
+        if manual_only and not stale:
+            _guard_manual_uninstall(
+                snapshot, requested_names, receipt_dependency_inputs()
+            )
+        inv_by_name = (
+            {}
+            if stale
+            else {item["name"]: item for item in package_inventory(snapshot)["items"]}
+        )
         packages = target.setdefault("packages", {})
         for name in requested:
             roots.pop(name, None)
             packages.pop(name, None)
-            if name in base:
-                base_uninstall.append(name)
+            if name in base and not manual_only and not stale:
+                target.setdefault("base_removals", {}).setdefault(name, base[name])
             info = inv_by_name.get(name)
+            if manual_only and info and info.get("imported_by"):
+                raise DependencyAnalysisError("dependency_in_use_blocked")
             if info and info.get("risk") == "in_use_warning":
                 impact_warnings.append(
                     {
@@ -182,21 +249,32 @@ async def preview_manual_dependencies(
                     }
                 )
         target["manual_requirements"] = roots
-        try:
-            sources = receipt_dependency_inputs()
-            released, imported = released_packages(
-                original, target, sources_before=sources, sources_after=sources
-            )
-        except (DependencyAnalysisError, OSError, KeyError, TypeError):
-            released, imported = [], []
-        for name in released:
-            packages.pop(name, None)
-        retained.extend(imported)
-    base_uninstall = sorted(set(base_uninstall))
-    effective = {
-        **{name: ver for name, ver in base.items() if name not in set(base_uninstall)},
-        **{name: info["version"] for name, info in target["packages"].items()},
-    }
+        if not stale:
+            try:
+                sources = receipt_dependency_inputs()
+                released, imported = released_packages(
+                    original, target, sources_before=sources, sources_after=sources
+                )
+            except (DependencyAnalysisError, OSError, KeyError, TypeError):
+                if manual_only:
+                    raise
+                released, imported = [], []
+            for name in released:
+                packages.pop(name, None)
+            retained.extend(imported)
+    base_uninstall = sorted(target.get("base_removals", {}))
+    effective = (
+        current
+        if stale
+        else {
+            **{
+                name: ver
+                for name, ver in base.items()
+                if name not in set(base_uninstall)
+            },
+            **{name: info["version"] for name, info in target["packages"].items()},
+        }
+    )
     changes = [
         {
             "name": name,
@@ -211,21 +289,33 @@ async def preview_manual_dependencies(
         for name in sorted(set(current) | set(effective))
         if current.get(name) != effective.get(name)
     ]
-    target["dependency_warnings"] = retained_conflicts(
-        snapshot, {item["name"] for item in changes}
-    )
+    if not stale:
+        target["dependency_warnings"] = retained_conflicts(
+            snapshot, {item["name"] for item in changes}
+        )
     no_change = target == original and not base_uninstall
-    layer_changed = target.get("packages") != original.get("packages")
+    layer_changed = not stale and any(
+        target.get(k) != original.get(k)
+        for k in ("packages", "paused_plugins", "plugins")
+    )
     plan = {
+        "resolution": resolution,
+        "impacts": result.get("impacts", {}),
         "target_manifest": target,
         "fingerprint": report["fingerprint"],
         "request_digest": request_digest(
-            action, values, remove_conflicts=list(conflict_removals)
+            action,
+            values,
+            remove_conflicts=list(conflict_removals),
+            resolution=resolution,
         ),
         "solver_policy_version": SOLVER_POLICY_VERSION,
         "changes": changes,
+        "missing_registrations": sorted(requested_names & missing),
         "retained": retained,
         "base_uninstall": base_uninstall,
+        "base_removals": target.get("base_removals", {}),
+        "removed_plugins": result.get("removed_plugins", []),
         "remove_conflicts": sorted(conflict_removals),
         "impact_warnings": impact_warnings,
         "manual_requirements": roots,
@@ -236,7 +326,7 @@ async def preview_manual_dependencies(
         "diagnostic": diagnostic,
         "no_change": no_change,
         "blocked_reasons": [],
-        "remaining_conflicts": target["dependency_warnings"],
+        "remaining_conflicts": target.get("dependency_warnings", []),
         "restart_required": bool(changes or layer_changed or base_uninstall),
         "declaration_only": not changes and not layer_changed and not base_uninstall,
     }
@@ -293,7 +383,8 @@ def stage_requirement_files(files: list[Path]) -> bool:
         values = read_requirement_files([path]) if path.is_file() else []
         if values:
             declared[path.as_posix()] = values
-            requests.extend(values)
+            if path.parent.name not in target.get("paused_plugins", []):
+                requests.extend(values)
         else:
             declared.pop(path.as_posix(), None)
     if target == original:

@@ -27,6 +27,8 @@ from .auth.context import (
     STATE_PLAIN_TEXT,
     get_event_context,
     get_permission_side_effect_cache,
+    resolve_event_channel_id,
+    resolve_event_group_id,
     set_route_modules,
 )
 from .auth.fast_eval import (
@@ -362,12 +364,189 @@ def has_active_dispatch() -> bool:
     return _active_matchers > 0
 
 
+class _DispatchPolicyGate:
+    """事件级纯内存插件策略预筛，用于在进入 matcher 规则前静默跳过已关闭插件"""
+
+    __slots__ = (
+        "bot_id",
+        "bot_snapshot",
+        "channel_id",
+        "failed_plugins",
+        "group_id",
+        "group_snapshot",
+        "is_superuser",
+        "platform_scope",
+        "plugin_profiles",
+        "policy_service",
+        "startup_planner",
+        "super_group",
+    )
+
+    def __init__(
+        self,
+        *,
+        bot_id: str,
+        platform_scope: str,
+        group_id: str | None,
+        channel_id: str | None,
+        is_superuser: bool,
+        bot_snapshot: Any,
+        group_snapshot: Any,
+        plugin_profiles: dict[str, Any],
+        policy_service: Any,
+        startup_planner: Any,
+    ) -> None:
+        self.bot_id = bot_id
+        self.platform_scope = platform_scope
+        self.group_id = group_id
+        self.channel_id = channel_id
+        self.is_superuser = is_superuser
+        self.bot_snapshot = bot_snapshot
+        self.group_snapshot = group_snapshot
+        self.super_group = bool(group_snapshot and group_snapshot.is_super)
+        self.plugin_profiles = plugin_profiles
+        self.policy_service = policy_service
+        self.startup_planner = startup_planner
+        self.failed_plugins = startup_planner.failed_plugins
+
+    def is_blocked(self, matcher: type[Matcher]) -> bool:
+        """判断 matcher 所属插件在当前事件场景是否已关闭或未准入
+
+        参数:
+            matcher: 候选响应器类
+
+        返回:
+            bool: 为 True 时静默跳过，不执行 rule、不触发 cancel 日志
+        """
+        plugin_id = matcher.plugin_id
+        if plugin_id and self.failed_plugins:
+            owner = (
+                self.startup_planner.owner_for_module(matcher.module_name or "")
+                or plugin_id.split(":", 1)[0]
+            )
+            if owner in self.failed_plugins:
+                return True
+        try:
+            if plugin_id and self.policy_service.owner_blocked(
+                plugin_id,
+                super_group=self.super_group,
+                is_superuser=self.is_superuser,
+            ):
+                return True
+        except Exception:
+            return False
+        if matcher.temp:
+            return False
+        module = matcher.plugin_name or ""
+        if not module:
+            return False
+        profile = self.plugin_profiles.get(module)
+        if profile is None:
+            return False
+        from zhenxun.utils.enum import PluginType
+
+        if getattr(profile, "plugin_type", None) == PluginType.HIDDEN:
+            return False
+        try:
+            reason = self.policy_service.availability(
+                profile,
+                self.bot_snapshot,
+                self.group_snapshot,
+                bot_id=self.bot_id,
+                platform_scope=self.platform_scope,
+                group_id=self.group_id,
+                channel_id=self.channel_id,
+                is_superuser=self.is_superuser,
+            )
+        except Exception:
+            return False
+        return bool(reason)
+
+
+def _build_dispatch_policy_gate(bot: Bot, event: Event) -> _DispatchPolicyGate | None:
+    """基于运行态内存缓存构建当前事件的插件策略预筛器，缓存未就绪时返回 None"""
+    from zhenxun.services.bot_group_policy import bot_group_policy_service
+    from zhenxun.services.cache.runtime_cache import (
+        BotMemoryCache,
+        GroupMemoryCache,
+        PluginInfoMemoryCache,
+    )
+    from zhenxun.services.cache.runtime_sync import RuntimeCacheMutation
+    from zhenxun.services.db_context.write import CacheUnavailable
+    from zhenxun.services.platform_identity import is_namespaced_scope
+    from zhenxun.services.plugin_policy import plugin_policy_service
+    from zhenxun.services.startup_load import startup_load_planner
+    from zhenxun.utils.platform import PlatformUtils
+
+    if not PluginInfoMemoryCache.is_loaded() or not bot_group_policy_service.loaded:
+        return None
+    try:
+        RuntimeCacheMutation.require_fresh(PluginInfoMemoryCache)
+    except CacheUnavailable:
+        return None
+
+    platform_scope = PlatformUtils.get_platform_scope(bot)
+    official_context = getattr(event, "_zhenxun_official_context", None)
+    bot_id = getattr(
+        official_context, "storage_bot_id", None
+    ) or PlatformUtils.get_storage_bot_id(bot)
+    group_id = resolve_event_group_id(
+        event,
+        getattr(event, "group_openid", None) or getattr(event, "guild_id", None),
+    )
+    channel_id = resolve_event_channel_id(event, None)
+    try:
+        bot_group_policy_service.scene_blocks(
+            bot_id, platform_scope, group_id, channel_id, task=False
+        )
+    except CacheUnavailable:
+        return None
+    except Exception:
+        return None
+
+    user_id = getattr(event, "user_id", None)
+    if user_id is None:
+        with suppress(Exception):
+            user_id = event.get_user_id()
+    is_superuser = (
+        PlatformUtils.is_superuser(bot, str(user_id))
+        if user_id is not None and str(user_id)
+        else False
+    )
+    bot_snapshot = (
+        BotMemoryCache._by_id.get(bot_id) if BotMemoryCache.is_loaded() else None
+    )
+    group_snapshot = None
+    if group_id and GroupMemoryCache.is_loaded():
+        if is_namespaced_scope(platform_scope):
+            storage_group_id = (
+                getattr(official_context, "storage_group_id", None)
+                or f"{platform_scope}:group:{group_id}"
+            )
+            group_snapshot = GroupMemoryCache.get_if_ready(storage_group_id)
+        else:
+            group_snapshot = GroupMemoryCache.get_if_ready(group_id, channel_id)
+    return _DispatchPolicyGate(
+        bot_id=bot_id,
+        platform_scope=platform_scope,
+        group_id=group_id,
+        channel_id=channel_id,
+        is_superuser=is_superuser,
+        bot_snapshot=bot_snapshot,
+        group_snapshot=group_snapshot,
+        plugin_profiles=PluginInfoMemoryCache._by_module,
+        policy_service=plugin_policy_service,
+        startup_planner=startup_load_planner,
+    )
+
+
 def _select_matchers(
     priority: int,
     priority_matchers: list[type[Matcher]],
     context: ActivationContext,
     bot: Bot,
     indexed: bool,
+    policy_gate: _DispatchPolicyGate | None = None,
 ) -> list[type[Matcher]]:
     selected = None
     if indexed:
@@ -386,6 +565,10 @@ def _select_matchers(
             if adapter_contract_matches(
                 matcher_supported_adapters(matcher), bot.adapter
             )
+        ]
+    if policy_gate is not None and selected:
+        selected = [
+            matcher for matcher in selected if not policy_gate.is_blocked(matcher)
         ]
     return selected
 
@@ -574,6 +757,7 @@ async def _handle_event(bot: Bot, event: Event) -> None:
                 "Error while parsing command for event"
             )
         context = await _prepare_dispatch_state(bot, event, state)
+        policy_gate = _build_dispatch_policy_gate(bot, event)
         stack.push_async_callback(_release_pending_side_effects, state)
         indexed = True
         try:
@@ -612,7 +796,7 @@ async def _handle_event(bot: Bot, event: Event) -> None:
                 }
             ):
                 selected = _select_matchers(
-                    priority, priority_matchers, context, bot, indexed
+                    priority, priority_matchers, context, bot, indexed, policy_gate
                 )
                 if selected:
                     await _dispatch_priority(

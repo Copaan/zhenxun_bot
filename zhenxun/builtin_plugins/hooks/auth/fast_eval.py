@@ -87,15 +87,10 @@ _BASE_CHECK_RULE_FUNC = Matcher.check_rule.__func__
 def _make_ignored_handler(
     msg: str,
 ) -> Callable[[BaseExceptionGroup[IgnoredException]], None]:
-    """构建 IgnoredException 异常组日志回调，兼容上游内部钩子调整"""
-    factory = getattr(nb_message, "_handle_ignored_exception", None)
-    if callable(factory):
-        return cast(
-            Callable[[BaseExceptionGroup[IgnoredException]], None], factory(msg)
-        )
+    """构建 IgnoredException 异常组日志回调，取消日志统一记为 DEBUG 避免刷屏"""
 
     def _handle(_exc_group: BaseExceptionGroup[IgnoredException]) -> None:
-        nb_logger.opt(colors=True).info(msg)
+        nb_logger.opt(colors=True).debug(msg)
 
     return _handle
 

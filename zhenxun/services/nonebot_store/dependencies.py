@@ -602,6 +602,7 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
                         "plugins",
                         "manual_requirements",
                         "plugin_requirements",
+                        "paused_plugins",
                         "generation_digest",
                         "pending_verification",
                     )
@@ -1088,7 +1089,8 @@ def _compatibility_overrides(
     shared: dict[str, str],
     current: dict[str, str],
 ) -> tuple[list[dict[str, str]], list[str]]:
-    from .policy import ORM_PACKAGES, guard_orm_request
+    from .policy import ORM_PACKAGES
+    from .resolution import without_upper_bounds
 
     overrides, inputs = [], []
     for requirement in _active_metadata_requirements(metadata):
@@ -1101,8 +1103,11 @@ def _compatibility_overrides(
         ):
             inputs.append(str(requirement))
             continue
-        if name in ORM_PACKAGES:
-            guard_orm_request({name}, current)
+        if name in ORM_PACKAGES or not without_upper_bounds(requirement).contains(
+            version, prereleases=True
+        ):
+            inputs.append(str(requirement))
+            continue
         if name in immutable:
             raise DependencyAnalysisError(
                 "core_dependency_conflict",
@@ -1220,6 +1225,54 @@ async def _diagnose_failure(
     )
 
 
+def _constraint_sources(
+    detail: str,
+    requirements: list[str],
+    sources: list[tuple[str, str]],
+    roots: list[tuple[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """列出求解器提到的包在本轮实际参与解析的版本约束及来源。"""
+    mentioned = {
+        canonicalize_name(name)
+        for name in re.findall(r"([\w.-]+)(?:\{[^}]*\})?\s*[<>=!~]", detail)
+    }
+    from .resolution import plugin_name
+
+    active = set(requirements)
+    plugins: dict[str, set[str]] = {}
+    for path, declaration in roots or ():
+        source = plugin_name(path)
+        if source:
+            requirement = Requirement(declaration)
+            if not requirement.marker or requirement.marker.evaluate():
+                name = canonicalize_name(requirement.name)
+                plugins.setdefault(name, set()).add(source)
+    lines = []
+    for owner, raw in sources:
+        if raw not in active:
+            continue
+        req = Requirement(raw)
+        if canonicalize_name(req.name) not in mentioned or not req.specifier:
+            continue
+        # 不向操作记录写入本地绝对路径、下载地址或来源凭据。
+        parents = plugins.get(owner)
+        if parents:
+            owner = f"{'、'.join(sorted(parents)[:3])} → {owner}"
+        elif plugin_name(owner) and not owner.startswith("source:"):
+            owner = plugin_name(owner)
+        elif not re.fullmatch(r"[\w.:-]+", owner):
+            owner = "插件依赖文件"
+        line = {
+            "owner": owner.removeprefix("source:"),
+            "requirement": f"{req.name}{req.specifier}",
+        }
+        if line not in lines:
+            lines.append(line)
+        if len(lines) >= 6:
+            break
+    return lines
+
+
 async def resolve_layer(
     requests: list[str],
     *,
@@ -1231,6 +1284,7 @@ async def resolve_layer(
     restore: bool = False,
     preferences: dict[str, str] | None = None,
     invalid_code: str = "dependency_resolution_failed",
+    resolution: dict | None = None,
 ) -> dict[str, Any]:
     """解析本次请求后的依赖层，所有安装入口共用
 
@@ -1256,7 +1310,7 @@ async def resolve_layer(
             source_build_required 为变化的包是否需要源码构建，diagnostic 为说明
     """
     from .environment import dependency_roots
-    from .policy import external_requirements
+    from .policy import ORM_PACKAGES, external_requirements
 
     def active(values: list[str]) -> list[str]:
         result = []
@@ -1281,6 +1335,24 @@ async def resolve_layer(
         for name, version in core.items()
     }
     floors = dependency_floors()
+    from .resolution import affected_plugins, plugin_name, prepare, relax
+
+    removed, adjustments, impacts = set(), {}, {}
+    trials = (resolution or {}).get("trials", {})
+    if resolution:
+        original = manifest
+        manifest, requests, removed, adjustments, impacts = prepare(
+            resolution, manifest, sources, snapshot, requests, replaced
+        )
+        released = (
+            set(original.get("packages", {})) - manifest.get("packages", {}).keys()
+        )
+        replaced = replaced | removed | released
+    base_removals = manifest.get("base_removals", {})
+    for name in base_removals:
+        base.pop(name, None)
+    replaced = replaced | set(base_removals)
+    paused = manifest.get("paused_plugins", [])
     packages = deepcopy(manifest.get("packages", {}))
     preferred = {
         **(preferences or {}),
@@ -1294,21 +1366,23 @@ async def resolve_layer(
         if owner not in replaced
     ]
     requests = active(requests)
-    scope = {canonicalize_name(Requirement(raw).name) for raw in requests}
+    requested = {canonicalize_name(Requirement(raw).name) for raw in requests}
+    scope = requested.copy()
     first: set[str] | None = None
     resolved: dict[str, str] = {}
     for _ in range(6):
-        requirements = active(
-            [
-                *requests,
-                *(
-                    raw
-                    for _, raw in roots
-                    if canonicalize_name(Requirement(raw).name) in scope
-                ),
-                *external_requirements(snapshot, scope, replaced),
-            ]
-        )
+        inputs = [
+            (owner, raw)
+            for owner, raw in roots
+            if canonicalize_name(Requirement(raw).name) in scope
+        ]
+        external = [
+            (owner, raw)
+            for owner, raw in external_requirements(snapshot, scope, replaced)
+            if plugin_name(owner) not in paused
+        ]
+        inputs.extend(relax(external, trials) if trials else external)
+        requirements = active([*requests, *(raw for _, raw in inputs)])
         result, detail = await _compile(
             requirements,
             frozen,
@@ -1318,7 +1392,7 @@ async def resolve_layer(
             floors=floors,
         )
         if result is None:
-            raise await _diagnose_failure(
+            error = await _diagnose_failure(
                 requests,
                 detail,
                 allow_build=allow_build,
@@ -1326,11 +1400,52 @@ async def resolve_layer(
                 snapshot=snapshot,
                 scope=scope,
             )
+            if error.code == "third_party_dependency_conflict":
+                declared = {raw for _, raw in inputs}
+                inputs.extend(
+                    ("本次安装", raw) for raw in requests if raw not in declared
+                )
+                owners = _constraint_sources(detail, requirements, inputs, roots)
+                protected = (
+                    set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
+                )
+                for blocker in (error.details or {}).get("conflict_blockers", []):
+                    name = blocker["name"]
+                    blocker["plugins"] = affected_plugins(roots, snapshot, name)
+                    blocker["requested"] = name in requested
+                    blocker["trial_targets"] = sorted(
+                        {
+                            d["name"]
+                            for d in snapshot.declarations
+                            if d["owner"] == name
+                            and d["name"] in scope
+                            and "<" in d["requirement"]
+                            and name in snapshot.layer
+                            and d["name"] not in protected
+                        }
+                    )
+                if owners:
+                    error.details = {**(error.details or {}), "constraints": owners}
+            raise error
         resolved = result
         first = set(resolved) | scope if first is None else first
         if set(resolved) <= scope:
             break
         scope |= set(resolved)
+    removed.update(base_removals)
+    if removed:
+        needed = removed.intersection(resolved) | {
+            d["name"]
+            for d in snapshot.declarations
+            if d["name"] in removed
+            and d["owner"] in snapshot.selected
+            and d["owner"] not in replaced
+            and d["owner"] not in resolved
+        }
+        if needed:
+            raise DependencyAnalysisError(
+                "dependency_in_use_blocked", ", ".join(sorted(needed))
+            )
     core_changes = [
         {
             "name": name,
@@ -1371,6 +1486,15 @@ async def resolve_layer(
         else ({}, "")
     )
     return {
+        "resolution": resolution,
+        "base_removals": base_removals,
+        "removed_plugins": sorted(
+            name
+            for name, action in (resolution or {}).get("packages", {}).items()
+            if action == "uninstall"
+        ),
+        "adjustments": adjustments,
+        "impacts": impacts,
         "resolved": resolved,
         "packages": packages,
         "changes": changes,
@@ -1386,6 +1510,7 @@ async def solve_install(
     *,
     manifest: dict[str, Any] | None = None,
     prefer_existing: bool = True,
+    resolution: dict | None = None,
     allow_build: bool = True,
 ) -> dict[str, Any]:
     """解析安装 NoneBot 插件后的依赖层
@@ -1394,7 +1519,7 @@ async def solve_install(
         plugin: 商店中的插件信息
         metadata: 插件在 PyPI 上的元数据
         manifest: 作为基线的依赖层清单，为空时使用当前清单
-        prefer_existing: 插件声明不包含已安装版本时是否优先保留已安装版本
+        prefer_existing: 正常求解失败后是否尝试保留仅超出插件版本上限的已装包
         allow_build: 是否允许解析时构建源码包读取依赖信息
 
     返回:
@@ -1433,27 +1558,52 @@ async def solve_install(
     manifest = manifest or load_manifest()
     candidate_name = canonicalize_name(str(plugin["project_link"]))
     current = snapshot.versions
-    overrides, candidate_dependencies = _compatibility_overrides(
-        metadata,
-        immutable=protected_core(),
-        shared=shared_dependencies(),
-        current=current,
+    from zhenxun.services.plugin_store.plugin_store_receipts import (
+        receipt_dependency_inputs,
     )
-    if not prefer_existing:
-        overrides = []
-    candidate_inputs = (
-        candidate_dependencies
-        if overrides
-        else [f"{plugin['project_link']}=={plugin['version']}"]
-    )
-    result = await resolve_layer(
-        candidate_inputs,
-        snapshot=snapshot,
-        manifest=manifest,
-        replaced=frozenset({candidate_name}),
-        allow_build=allow_build,
-        invalid_code="plugin_dependency_invalid",
-    )
+
+    sources = receipt_dependency_inputs()
+
+    async def solve(inputs):
+        return await resolve_layer(
+            inputs,
+            resolution=resolution,
+            sources=sources,
+            snapshot=snapshot,
+            manifest=manifest,
+            replaced=frozenset({candidate_name}),
+            allow_build=allow_build,
+            invalid_code="plugin_dependency_invalid",
+        )
+
+    candidate_inputs = [f"{plugin['project_link']}=={plugin['version']}"]
+    overrides = []
+    try:
+        result = await solve(candidate_inputs)
+    except DependencyAnalysisError as error:
+        if (
+            not prefer_existing
+            or resolution
+            or error.code
+            not in {
+                "plugin_dependency_invalid",
+                "third_party_dependency_conflict",
+                "project_dependency_conflict",
+            }
+        ):
+            raise
+        overrides, candidate_inputs = _compatibility_overrides(
+            metadata,
+            immutable=protected_core(),
+            shared=shared_dependencies(),
+            current=current,
+        )
+        if not overrides:
+            raise
+        try:
+            result = await solve(candidate_inputs)
+        except DependencyAnalysisError:
+            raise error from None
     packages = result["packages"]
     if overrides:
         packages[candidate_name] = {"version": str(plugin["version"])}
@@ -1491,7 +1641,7 @@ async def solve_install(
             if item["to"] and not item["from"]
         ],
         "changed": [item for item in changes if item["to"] and item["from"]],
-        "removed": [],
+        "removed": [item for item in changes if not item["to"]],
     }
     shared_changes = [item for item in changes if item["name"] in shared]
     scope = set(result["scope"]) | {candidate_name}
@@ -1531,6 +1681,11 @@ async def solve_install(
         or "nonebot-plugin-orm" in candidate_requirement_names
     )
     return {
+        "resolution": resolution,
+        "base_removals": result["base_removals"],
+        "removed_plugins": result["removed_plugins"],
+        "impacts": result["impacts"],
+        "adjustments": result["adjustments"],
         "requirements": candidate_inputs,
         "resolved_packages": layer_packages,
         "package_changes": package_changes,

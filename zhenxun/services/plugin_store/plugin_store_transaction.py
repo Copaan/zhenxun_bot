@@ -219,6 +219,7 @@ def stage_operation(
     reason: str,
     dependency_inputs: list[str] | None = None,
     dependency_packages: dict[str, str] | None = None,
+    dependency_adjustments: dict | None = None,
     source_build_confirmed: bool = False,
     operation_id: str | None = None,
 ) -> dict[str, Any]:
@@ -238,6 +239,7 @@ def stage_operation(
         "candidate": _digest(candidate_path) if candidate_path else None,
         "dependencies": sorted(set(dependency_inputs or [])),
         "packages": dependency_packages or {},
+        "adjustments": dependency_adjustments or {},
         "source_build_confirmed": bool(source_build_confirmed),
         "receipt": receipt,
     }
@@ -275,6 +277,11 @@ def stage_operation(
                 if existing_id.get("input_digest") != input_digest:
                     raise RuntimeError("plugin_operation_id_conflict")
                 return {"operation_id": operation_id, "apply_mode": "restart_pending"}
+        if (operations and dependency_adjustments) or any(
+            op.get("dependency_adjustments") and op["store_key"] != store_key
+            for op in operations
+        ):
+            raise RuntimeError("dependency_transaction_pending")
         previous_index = next(
             (
                 index
@@ -322,6 +329,7 @@ def stage_operation(
                     "base_source_digest": _digest(old_source, python_only=True),
                     "receipt": receipt,
                     "reason": reason,
+                    "dependency_adjustments": dependency_adjustments or {},
                     "dependency_inputs": sorted(set(dependency_inputs or [])),
                     "dependency_packages": dict(
                         sorted((dependency_packages or {}).items())
@@ -655,10 +663,18 @@ def _archive_result(transaction: dict[str, Any]) -> None:
     write_json_locked(path, transaction)
     try:
         failed = bool(transaction.get("rollback_confirmed"))
+        base = [
+            name
+            for op in transaction.get("operations", [])
+            for name in op.get("dependency_adjustments", {}).get("base_removals", {})
+        ]
         settle_operations(
             [str(item["operation_id"]) for item in transaction.get("operations", [])],
             "failed" if failed else "completed",
             "rolled_back" if failed else "applied",
+            diagnostic="请核对基础环境包，已卸载的包需手动恢复：" + "、".join(base)
+            if failed and base
+            else "",
         )
         transaction.pop("result_error", None)
     except Exception as error:
@@ -825,13 +841,40 @@ def _matching_plugin_requirement_owners(
     return matched
 
 
+def source_preview(
+    plan: dict, candidate: Path, live: Path, store_key: str, revision: str | None
+) -> dict | None:
+    """绑定候选源码、现有源码和最终依赖计划，确认前不部署。"""
+    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
+
+    if not plan.get("resolution"):
+        raise DependencyAnalysisError("dependency_preview_changed")
+    value = [
+        store_key,
+        _digest(candidate),
+        _digest(live) if live.exists() else None,
+        plan,
+    ]
+    digest = sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    if not revision:
+        return {
+            "resolution_preview": {
+                k: v for k, v in plan.items() if k not in ("adjustments", "fingerprint")
+            }
+            | {"resolution_revision": digest}
+        }
+    if revision != digest:
+        raise DependencyAnalysisError("dependency_preview_changed")
+    return None
+
+
 async def preflight_source_requirements(
     files: list[Path],
     *,
     store_key: str = "",
     plugin_path: Path | None = None,
     allow_build: bool = True,
-    ignore_base_packages: set[str] | None = None,
+    resolution: dict | None = None,
 ) -> dict[str, Any]:
     """按依赖层规则预检商店插件的 requirements 文件
 
@@ -903,40 +946,28 @@ async def preflight_source_requirements(
     ) or dependencies.load_manifest()
     replaced_owners = _matching_plugin_requirement_owners(manifest, replaced_paths)
     snapshot = capture_environment()
-    if ignore_base_packages:
-        from packaging.utils import canonicalize_name
-
-        ignored = {
-            canonicalize_name(name) for name in ignore_base_packages if name.strip()
-        }
-        protected = set(dependencies.project_closure()) | set(
-            dependencies.FORBIDDEN_LAYER_PACKAGES
-        )
-        blocked = sorted(ignored & protected)
-        if blocked:
-            raise DependencyAnalysisError("dependency_core_protected", details=blocked)
-        snapshot = replace(
-            snapshot,
-            base={k: v for k, v in snapshot.base.items() if k not in ignored},
-            conflicts=[
-                c
-                for c in snapshot.conflicts
-                if c.get("name") not in ignored and c.get("owner") not in ignored
-            ],
-        )
+    if resolution and store_key.split(":")[-1] in resolution.get("pause", []):
+        raise DependencyAnalysisError("dependency_request_invalid")
+    if resolution and (pending or pending_transaction()):
+        raise DependencyAnalysisError("dependency_transaction_pending")
     result = await dependencies.resolve_layer(
         requirements,
         snapshot=snapshot,
         manifest=manifest,
         sources=receipt_dependency_inputs(overrides),
         replaced=frozenset(replaced_owners),
+        resolution=resolution,
         allow_build=allow_build,
     )
     changes = [
         item
         for item in result["changes"]
-        if item["to"] and item["name"] in result["resolved"]
+        if resolution or item["name"] in result["resolved"]
     ]
+    adjustments = result["adjustments"]
+    drops = sorted(set(manifest.get("packages", {})) - set(result["packages"]))
+    if drops:
+        adjustments["drop_packages"] = drops
     if changes:
         affected = {item["name"] for item in result["changes"]}
         planned = replace(snapshot, manifest=manifest)
@@ -956,15 +987,27 @@ async def preflight_source_requirements(
                 details=unresolved,
             )
     return {
-        "resolved_packages": {item["name"]: item["to"] for item in changes},
+        "resolved_packages": {
+            item["name"]: item["to"]
+            for item in changes
+            if item["name"] in result["packages"]
+        },
+        "resolution": resolution,
+        "base_removals": result["base_removals"],
+        "removed_plugins": result["removed_plugins"],
+        "impacts": result["impacts"],
+        "adjustments": adjustments,
+        "fingerprint": dependencies.environment_report(snapshot=snapshot)["fingerprint"]
+        if resolution
+        else None,
         "package_changes": {
             "added": [
                 {"name": item["name"], "version": item["to"]}
                 for item in changes
                 if not item["from"]
             ],
-            "changed": [item for item in changes if item["from"]],
-            "removed": [],
+            "changed": [item for item in changes if item["from"] and item["to"]],
+            "removed": [item for item in changes if not item["to"]],
         },
         "candidate_inputs": list(requirements),
         "source_build_required": result["source_build_required"],

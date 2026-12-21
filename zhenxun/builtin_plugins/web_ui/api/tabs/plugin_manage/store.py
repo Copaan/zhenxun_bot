@@ -337,7 +337,11 @@ async def _decorate_operation(operation: dict, store_key: str) -> dict:
 
 
 def _record_operation_issue(
-    operation_id: str | None, store_key: str | None, action: str, reason: str
+    operation_id: str | None,
+    store_key: str | None,
+    action: str,
+    reason: str,
+    details: dict[str, Any] | None = None,
 ) -> None:
     """记录商店预检待确认或操作失败的原因。"""
     if not operation_id or not store_key:
@@ -353,6 +357,18 @@ def _record_operation_issue(
     }
     if mode == "failed":
         result["rolled_back"] = True
+        if details:
+            for key in ("stage", "diagnostic"):
+                if isinstance(details.get(key), str):
+                    result[key] = details[key]
+            if isinstance(details.get("constraints"), list):
+                result["constraints"] = details["constraints"][:6]
+            if isinstance(details.get("conflict_blockers"), list):
+                result["conflict_blockers"] = [
+                    {"name": item["name"]}
+                    for item in details["conflict_blockers"][:6]
+                    if isinstance(item, dict) and item.get("name")
+                ]
     record_operation(store_key, result)
 
 
@@ -386,6 +402,25 @@ def _replayed_operation(
         return None
     if result.get("reason") == _BUILD_CONFIRMATION:
         return Result.fail(_BUILD_CONFIRMATION, code=409)
+    if (
+        result.get("status") == "failed"
+        and result.get("stage")
+        and result.get("reason")
+    ):
+        return Result.fail(
+            result["reason"],
+            details={
+                key: result[key]
+                for key in (
+                    "reason",
+                    "stage",
+                    "diagnostic",
+                    "constraints",
+                    "conflict_blockers",
+                )
+                if key in result
+            },
+        )
     return Result.ok(result, info="重复请求已复用原操作结果")
 
 
@@ -566,6 +601,7 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                     [plugin_info], source=requested_source
                 )
                 if health.get(plugin_info.module, {}).get("status") == "missing":
+                    clear_operation_progress(param.operation_id)
                     return Result.fail("catalog_source_missing", code=409)
             source = _validate_requested_source(param, is_external=is_external)
             journal_store_key = _store_key(source, plugin_info.module)
@@ -573,11 +609,16 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                 param.operation_id, journal_store_key, param.download_source
             ):
                 return replayed
-            journal_operation_id = begin_operation(
-                journal_store_key,
-                action,
-                param.operation_id,
-                download_source=param.download_source,
+            preview = bool(param.resolution and not param.resolution_revision)
+            journal_operation_id = (
+                None
+                if preview
+                else begin_operation(
+                    journal_store_key,
+                    action,
+                    param.operation_id,
+                    download_source=param.download_source,
+                )
             )
             already_latest = False
             if action == "update" and not param.force:
@@ -605,8 +646,15 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
                     is_external,
                     requested_source,
                     confirm_source_build=param.confirm_source_build,
+                    resolution=param.resolution,
+                    resolution_revision=param.resolution_revision,
                     operation_id=journal_operation_id,
                 )
+        if preview:
+            clear_operation_progress(param.operation_id)
+            if not operation.get("resolution_preview"):
+                return Result.fail("dependency_preview_changed", code=409)
+            return Result.ok(operation)
         operation.setdefault("operation_id", journal_operation_id)
         operation["download_source"] = param.download_source
         return await _finish_operation(
@@ -618,13 +666,20 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
         return Result.fail("plugin_operation_in_progress", code=409)
     except Exception as e:
         reason = _safe_store_error(e)
-        _record_operation_issue(journal_operation_id, journal_store_key, action, reason)
+        error_code = getattr(e, "code", None)
+        raw_details = _safe_store_details(getattr(e, "details", None) or {})
+        details = raw_details if isinstance(raw_details, dict) else {}
+        _record_operation_issue(
+            journal_operation_id,
+            journal_store_key,
+            action,
+            reason if reason == _BUILD_CONFIRMATION else error_code or reason,
+            details,
+        )
         clear_operation_progress(param.operation_id)
         if reason == _BUILD_CONFIRMATION:
             return Result.fail(reason, code=409)
-        if error_code := getattr(e, "code", None):
-            raw_details = _safe_store_details(getattr(e, "details", None) or {})
-            details = raw_details if isinstance(raw_details, dict) else {}
+        if error_code:
             diagnostic = details.get("diagnostic")
             diag_text = (
                 " ".join(str(diagnostic).split())[:300]
@@ -639,6 +694,22 @@ async def _install_or_update(param: PluginIr, action: str) -> Result:
             )
             return Result.fail(error_code, details={"reason": error_code, **details})
         return Result.fail(f"{label}插件失败: {reason}")
+
+
+@router.post(
+    "/preview_{action}", dependencies=[authentication()], response_model=Result
+)
+async def preview_resolution(action: str, param: PluginIr) -> Result:
+    """只预演有调整选项的安装或更新，不创建安装记录。"""
+    if (
+        action not in {"install", "update"}
+        or not param.resolution
+        or param.resolution_revision
+    ):
+        return Result.fail("dependency_request_invalid", code=400)
+    return await _install_or_update(
+        param.model_copy(update={"operation_id": None}), action
+    )
 
 
 @router.post(

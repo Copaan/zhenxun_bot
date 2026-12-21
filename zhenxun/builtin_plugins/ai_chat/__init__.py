@@ -104,6 +104,19 @@ async def _with_reply(bot: Bot, event: Event, message: UniMessage) -> UniMessage
     return message
 
 
+async def _private_blocked(bot: Bot, user_id: str) -> bool:
+    """检查私聊场景下 AI 聊天插件是否被全局、账号或私聊策略禁用"""
+    from types import SimpleNamespace
+
+    from zhenxun.services.scheduler.engine import _plugin_blocked
+
+    from ._data_source import PLUGIN_MODULE
+
+    return bool(
+        await _plugin_blocked(PLUGIN_MODULE, bot, SimpleNamespace(user_id=user_id))
+    )
+
+
 async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) -> bool:
     """供模糊词条判断定向唤醒，不消费补问、不登记消息或触发插话。"""
     if not await AIChatManager.is_globally_enabled():
@@ -121,15 +134,8 @@ async def expects_direct_message(bot: Bot, event: Event, message: UniMessage) ->
             return False
         if AtWaiter.pending(bot.self_id, group, user):
             return True
-    else:
-        from types import SimpleNamespace
-
-        from zhenxun.services.scheduler.engine import _plugin_blocked
-
-        from ._data_source import PLUGIN_MODULE
-
-        if await _plugin_blocked(PLUGIN_MODULE, bot, SimpleNamespace(user_id=user)):
-            return False
+    elif await _private_blocked(bot, user):
+        return False
     return command is not None or await AIChatManager.should_reply(
         event, message, group, bot
     )
@@ -142,19 +148,22 @@ async def _rule(bot: Bot, event: Event, message: UniMsg, state: T_State) -> bool
         return False
     if not classify_input(bot, event, message)[0]:
         return False
+    deps = NoneBotDeps(bot=bot, event=event)
+    group_id = ContextUtils.extract_group_id(deps)
+    user_id = ContextUtils.extract_user_id(deps) or ""
+    if group_id:
+        if await AIChatManager.blocked(bot, group_id, user_id, event=event):
+            return False
+    elif await _private_blocked(bot, user_id):
+        return False
     qq = None
     if address.platform == "qq_api" and address.native_user:
         qq = await official_linked_qq(address.bot_id, address.native_user)
         object.__setattr__(event, "_zx_linked_qq", qq)
     message = state[MESSAGE_KEY] = await _with_reply(bot, event, message)
-    deps = NoneBotDeps(bot=bot, event=event)
-    group_id = ContextUtils.extract_group_id(deps)
     line = None
     recorded = False
     if group_id:
-        user_id = ContextUtils.extract_user_id(deps) or ""
-        if await AIChatManager.blocked(bot, group_id, user_id, event=event):
-            return False
         line = ChatLine(
             source_message_id(event),
             user_id,
@@ -228,6 +237,14 @@ async def _control_rule(
         return False
     _, value = classify_input(bot, event, message)
     if value is None:
+        return False
+    deps = NoneBotDeps(bot=bot, event=event)
+    group_id = ContextUtils.extract_group_id(deps)
+    user_id = ContextUtils.extract_user_id(deps) or ""
+    if group_id:
+        if await AIChatManager.blocked(bot, group_id, user_id, event=event):
+            return False
+    elif await _private_blocked(bot, user_id):
         return False
     state["ai_control_command"] = value
     head = message.extract_plain_text().strip().split(maxsplit=1)[0]

@@ -109,6 +109,7 @@ class PluginCount(BaseModel):
     插件数量
     """
 
+    paused_plugins: list[str] = Field(default_factory=list)
     normal: int = 0
     """普通插件"""
     admin: int = 0
@@ -157,6 +158,8 @@ class RenameMenuTypePayload(BaseModel):
 
 
 class PluginIr(BaseModel):
+    resolution: dict | None = None
+    resolution_revision: str | None = None
     download_source: Literal["auto", "ali", "git"] = "auto"
     id: int | None = None
     """插件id"""
@@ -211,16 +214,21 @@ class InstallDependenciesPayload(BaseModel):
     confirmed: bool = False
     confirm_source_build: bool = False
     summary_revision: str | None = None
+    resolution: dict | None = None
     remove_conflicts: list[str] = Field(default_factory=list)
     only_unreferenced: bool = False
+    manual_only: bool = False
 
 
 class ArchiveInstallPayload(BaseModel):
     """本地插件压缩包安装参数"""
 
+    resolution_revision: str | None = None
+
     upload_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     module_name: str | None = Field(default=None, min_length=1, max_length=120)
     extra_requirements: list[str] = Field(default_factory=list)
+    resolution: dict | None = None
     remove_conflicts: list[str] = Field(default_factory=list)
     overwrite: bool = False
     operation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")

@@ -180,6 +180,9 @@ class StartupLoadPlanner:
         known_imports = cached.get("imports", {})
         scan_cache = cached.get("scan_cache", {})
         digest = hashlib.sha256()
+        from zhenxun.services.nonebot_store.storage import load_manifest
+
+        paused = set(load_manifest().get("paused_plugins", []))
         for source, raw_root in roots:
             root = raw_root.resolve()
             if not root.is_dir():
@@ -197,6 +200,8 @@ class StartupLoadPlanner:
                     root=plugin_root,
                     manager=manager,
                 )
+                if source != "builtin" and plugin_id in paused:
+                    entry.status = "unloaded"
                 self._scan(entry, digest, cached_entry=scan_cache.get(plugin_id))
                 known = known_imports.get(plugin_id) or {}
                 if known.get("digest") == entry.source_digest:
