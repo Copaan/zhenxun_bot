@@ -76,10 +76,11 @@ def _check_links(path: Path, *, stop_at: Path | None = None) -> None:
 
 
 def _excluded_runtime_dirs(root: Path) -> tuple[Path, ...]:
-    """返回可重建且常含符号链接的运行时子目录，备份时自动跳过。"""
+    """返回可重建或仅含运行期锁/租约文件的子目录，备份时自动跳过。"""
     resolved = root.resolve()
     return (
         resolved / "data" / "ai" / "dsh" / "sdk-install",
+        resolved / "data" / "runtime" / "instance",
         resolved / "data" / "runtime" / "nonebot-site-packages",
     )
 
@@ -177,6 +178,8 @@ def _copy_backup(
                     if skipped_links is not None:
                         skipped_links.append(str(child))
                     continue
+                if stat.S_ISREG(child_info.st_mode) and entry.name.endswith(".lock"):
+                    continue
                 _copy_backup(
                     child,
                     target / entry.name,
@@ -188,7 +191,10 @@ def _copy_backup(
                 )
         shutil.copystat(source, target, follow_symlinks=False)
     elif stat.S_ISREG(info.st_mode):
-        descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(
+            source,
+            os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
         with os.fdopen(descriptor, "rb") as input_file:
             opened = os.fstat(input_file.fileno())
             if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
@@ -316,7 +322,11 @@ def _run_backup(values: list[str], root: Path, stop: threading.Event) -> dict:
             counts["stopped"] += 1
         except Exception as error:
             counts["failed"] += 1
-            logger.error("备份项目失败，保留可恢复的旧备份", "自动备份", e=error)
+            logger.error(
+                f"备份项目失败，保留可恢复的旧备份 | source={source}",
+                "自动备份",
+                e=error,
+            )
     return dict(counts)
 
 

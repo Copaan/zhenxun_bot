@@ -76,21 +76,28 @@ async def _safe_get_group_info(bot: Bot, group_id: str) -> dict | None:
 async def _refresh_member_info_async(
     bot: Bot, group_id: str, user_id: str, platform: str | None
 ) -> None:
-    user_info = await _safe_get_group_member_info(bot, group_id, user_id)
-    if user_info is None:
-        return
-    defaults = {"platform": platform}
-    if nickname := user_info.get("nickname"):
-        defaults["user_name"] = nickname
-    if card := user_info.get("card") or user_info.get("nickname"):
-        defaults["nickname"] = card
-    if len(defaults) == 1:
-        return
-    await GroupInfoUser.update_or_create(
-        user_id=user_id, group_id=group_id, defaults=defaults
-    )
-    await invalidate_group_members(group_id, [user_id])
-    await invalidate_member_names([user_id])
+    try:
+        user_info = await _safe_get_group_member_info(bot, group_id, user_id)
+        if user_info is None:
+            return
+        user_name = user_info.get("card") or user_info.get("nickname")
+        if not user_name:
+            return
+        await GroupInfoUser.update_or_create(
+            user_id=user_id,
+            group_id=group_id,
+            defaults={"platform": platform, "user_name": user_name},
+        )
+        await invalidate_group_members(group_id, [user_id])
+        await invalidate_member_names([user_id])
+    except Exception as e:
+        logger.warning(
+            "后台刷新群成员信息失败",
+            "入群检测",
+            group_id=group_id,
+            user_id=user_id,
+            e=e,
+        )
 
 
 class GroupManager:
