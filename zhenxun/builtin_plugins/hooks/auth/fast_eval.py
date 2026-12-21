@@ -883,7 +883,7 @@ async def fast_check_and_run_matcher(
         )
         return
 
-    nb_logger.info(f"Event will be handled by {matcher_cls}")
+    nb_logger.debug(f"Event will be handled by {matcher_cls}")
     if matcher_cls.temp:
         with suppress(Exception):
             matcher_cls.destroy()
