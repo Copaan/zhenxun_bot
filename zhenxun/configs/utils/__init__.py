@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import copy
 from io import StringIO
 from pathlib import Path
@@ -8,7 +8,12 @@ from typing import Any, TypeVar
 
 import cattrs
 from nonebot.log import logger as _nonebot_logger
-from nonebot.plugin import _current_plugin, get_plugin_by_module_name
+from nonebot.plugin import (
+    Plugin,
+    _current_plugin,
+    get_plugin,
+    get_plugin_by_module_name,
+)
 from pydantic import BaseModel, Field
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedBase
@@ -184,10 +189,64 @@ import_readers: dict[tuple[str, str], set[str]] = {}
 """导入期读取过的配置项 (模块, 键) 到读取它的插件 id"""
 
 
-def _track_import_read(module: str, key: str) -> None:
-    """插件导入期间读取配置时，记录该插件依赖此配置项"""
-    if (plugin := _current_plugin.get()) is not None:
-        import_readers.setdefault((module, key), set()).add(plugin.id_)
+def plugin_config_items(plugin: Plugin) -> Iterator[tuple[str, RegisterConfig]]:
+    """按注册顺序读取插件声明，导入期间从正在执行的模块取元数据。"""
+    meta = plugin.metadata or getattr(plugin.module, "__plugin_meta__", None)
+    extra = getattr(meta, "extra", None)
+    if not isinstance(extra, dict) or not extra.get("configs"):
+        return
+    data = PluginExtraData.from_extra({"configs": extra["configs"]}, plugin.name)
+    for config in data.configs or ():
+        yield config.module or plugin.name, config
+
+
+def _config_for_read(
+    module: str,
+    key: str,
+    registered: ConfigModel | None,
+    manager: "ConfigsManager | None" = None,
+) -> ConfigModel | None:
+    """在插件注册前按 YAML 和当前声明解析读值，不提交未加载成功的声明。"""
+    importing = _current_plugin.get()
+    if importing is not None:
+        import_readers.setdefault((module, key), set()).add(importing.id_)
+        owner = importing
+    elif registered is not None:
+        return registered
+    else:
+        if manager is None:
+            from zhenxun.configs.config import Config
+
+            manager = Config
+        if getattr(manager, "_reconciled", False):
+            return registered
+        # 原生启动钩子可能先于统一的配置登记运行。
+        owner = get_plugin(module) or sys._getframe(2).f_globals.get("__plugin__")
+    if not isinstance(owner, Plugin):
+        return registered
+
+    if manager is None:
+        from zhenxun.configs.config import Config
+
+        manager = Config
+    value = manager._get_simple_config_value(module, key)
+    while owner is not None:
+        for group, field in plugin_config_items(owner):
+            if group != module or field.key.upper() != key:
+                continue
+            if value is _MISSING:
+                value = registered.value if registered else field.value
+            return ConfigModel(
+                value=copy.deepcopy(_dump_pydantic_obj(value)),
+                default_value=_dump_pydantic_obj(field.default_value),
+                type=field.type,
+                arg_parser=field.arg_parser,
+            )
+        owner = owner.parent_plugin
+    # 构造元数据本身也可能读取尚未注册的配置。
+    if importing is not None and registered is None and value is not _MISSING:
+        return ConfigModel(value=copy.deepcopy(value))
+    return registered
 
 
 class ConfigGroup(BaseModel):
@@ -209,8 +268,7 @@ class ConfigGroup(BaseModel):
         获取配置项的值。如果指定了类型，会自动构建实例。
         """
         key = c.upper()
-        _track_import_read(self.module, key)
-        cfg = self.configs.get(key)
+        cfg = _config_for_read(self.module, key, self.configs.get(key))
 
         if cfg is None:
             return default
@@ -265,6 +323,7 @@ class ConfigsManager:
         self._data: dict[str, ConfigGroup] = {}
         self._simple_data: dict = {}
         self._simple_file = DATA_PATH / "config.yaml"
+        self._reconciled = False
         self.add_module = []
         if file:
             file.parent.mkdir(exist_ok=True, parents=True)
@@ -604,12 +663,10 @@ class ConfigsManager:
         - 优先使用Pydantic原生方式解析，失败后回退到cattrs。
         """
         key = key.upper()
-        _track_import_read(module, key)
         config_group = self._data.get(module)
-        if not config_group:
-            return copy.deepcopy(default)
-
-        config = config_group.configs.get(key)
+        config = _config_for_read(
+            module, key, config_group.configs.get(key) if config_group else None, self
+        )
         if not config:
             return copy.deepcopy(default)
 

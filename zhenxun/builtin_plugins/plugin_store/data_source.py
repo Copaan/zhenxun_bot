@@ -646,11 +646,23 @@ class StoreManager:
         if mode == "restart_pending":
             return f"插件 {plugin_name} {action}已暂存，等待重启后生效"
         reason = operation.get("reason") or ""
-        if reason.startswith("plugin_configuration_required:"):
-            key = reason.partition(":")[2]
+        code, _, key = reason.partition(":")
+        if code in {"plugin_configuration_required", "plugin_configuration_invalid"}:
+            issue = (
+                "缺少配置项"
+                if code == "plugin_configuration_required"
+                else "配置项格式无效"
+            )
+            rollback = ""
+            if operation.get("rolled_back"):
+                rollback = (
+                    "，已回滚"
+                    if operation.get("rollback_runtime") in {None, "hot_reloaded"}
+                    else "，文件已回滚，重启后恢复原版本"
+                )
             return (
-                f"插件 {plugin_name} {action}失败，缺少配置项 {key}，"
-                "请在 系统设置 → 配置中心 → 环境配置 中填写并保存，重启生效后重试"
+                f"插件 {plugin_name} {action}失败，{issue} {key}{rollback}。"
+                "请在系统设置的运行配置中检查并保存，重启生效后重试"
             )
         if operation.get("rolled_back"):
             if operation.get("rollback_runtime") in {None, "hot_reloaded"}:

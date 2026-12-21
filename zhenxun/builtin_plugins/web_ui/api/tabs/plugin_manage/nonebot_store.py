@@ -40,6 +40,7 @@ from zhenxun.services.nonebot_store.runtime import (
     generation_native_extensions,
     issue_text,
     module_source_path,
+    plugin_config_reason,
     prepare_generation,
     probe_plugin_import,
     record_manual_operations,
@@ -856,14 +857,22 @@ async def _apply_hot(
             "revision"
         ):
             code, _, config_key = (str(error) or type(error).__name__).partition(":")
-            config_required = code == "plugin_configuration_required"
+            config_required = code in {
+                "plugin_configuration_required",
+                "plugin_configuration_invalid",
+            }
+            config_paths = (
+                [item for item in config_key.split("、") if item]
+                if config_required and config_key
+                else []
+            )
             failed["error_code"] = "plugin_hot_apply_failed"
             failed["failure_reasons"] = [
                 {
                     "code": code if config_required else str(error) or code,
                     "store_key": f"nonebot:{plugin['project_link']}",
                     "module_name": module_name,
-                    "paths": [config_key] if config_required else [],
+                    "paths": config_paths,
                 }
             ]
             write_json(PENDING_FILE, failed)
@@ -1645,7 +1654,7 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                 return _completed(
                     analysis, operation_id, binding, result, _hot_apply_info(action)
                 )
-            # 需要重启才能生效时先试导入：更新缺少配置时不进入待重启，
+            # 需要重启才能生效时先试导入：更新配置无效时不进入待重启，
             # 新装插件的问题随结果提示，重启后加载失败也会保留安装
             failure = (
                 await asyncio.to_thread(probe_plugin_import, module_name, build["path"])
@@ -1655,11 +1664,9 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
             if (
                 failure
                 and action == "update"
-                and failure.get("code") == "plugin_configuration_required"
+                and (reason := plugin_config_reason(failure))
             ):
-                raise RuntimeError(
-                    f"plugin_configuration_required:{'、'.join(failure['paths'])}"
-                )
+                raise RuntimeError(reason)
             stage_generation(transaction, build)
             staged = True
             result = await _operation_result(
@@ -1715,6 +1722,8 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
         reason, _, detail = str(error).partition(":")
         if reason == "plugin_configuration_required":
             code, stage, diagnostic = reason, "plugin_load", f"缺少配置项 {detail}"
+        elif reason == "plugin_configuration_invalid":
+            code, stage, diagnostic = reason, "plugin_load", f"配置项格式无效 {detail}"
         elif reason == "plugin_import_failed" and detail:
             code, stage, diagnostic = reason, "plugin_load", detail
         logger.error(f"NoneBot 插件应用失败: {code}", "WebUi", e=error)

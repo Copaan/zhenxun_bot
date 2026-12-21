@@ -44,6 +44,14 @@ RECENT_MINUTES = 30
 """最近这么多分钟内发过的表情不列入提醒"""
 MARKER = re.compile(r"[\[【]\s*表情\s*[:：]\s*#?(\d+)\s*[\]】]")
 """回复中的表情标记 [表情:#id]"""
+HEAD_MARKER = re.compile(
+    r"\A[ \t]*[\[【][ \t]*表情[ \t]*[:：]?[ \t]*#[ \t]*([0-9]{1,18})(?![0-9])"
+    r"[^\[\]【】\r\n`]{0,80}[\]】][ \t]*\r?\n?"
+)
+LINE_MARKER = re.compile(
+    r"(?m)^[ \t]*[\[【][ \t]*表情[ \t]*[:：]?[ \t]*#[ \t]*([0-9]{1,18})(?![0-9])"
+    r"[^\[\]【】\r\n`]{0,80}[\]】][ \t]*\r?\n?"
+)
 TAIL_MARKER = re.compile(
     r"[\[【][ \t]*表情[ \t]*[:：]?[ \t]*#[ \t]*([0-9]{1,18})(?![0-9])"
     r"[^\[\]【】\r\n`]{0,80}[\]】][ \t]*\Z"
@@ -731,11 +739,14 @@ class Stickers:
         result = DeliveryResult()
         if reason := SendQuota.take(scene.key, hint="本轮不要再补发表情。"):
             return reason
+        history_label = (
+            f"[发了表情：{sticker.remark}]" if sticker.remark else "[发了表情]"
+        )
         try:
             result = await deliver_tool_message(
                 context,
                 UniMessage(segments),
-                f"[表情 #{sticker.id} {sticker.remark}]",
+                history_label,
                 media_key=media_key,
                 result=result,
             )
@@ -754,7 +765,7 @@ class Stickers:
             await cls.mark_used(sticker)
         except Exception as exc:
             logger.warning(f"表情已发送，计数更新失败: {type(exc).__name__}", MODULE)
-        scene.note(f"[发了表情 #{sticker.id} {sticker.remark}]")
+        scene.note(history_label)
         return None
 
     @classmethod
@@ -888,6 +899,10 @@ def split_sticker(text: str) -> tuple[str, int | None]:
         parts = _INLINE_CODE.split(block)
         for i, part in enumerate(parts):
             if not i % 2:
+                if index == 0 and i == 0:
+                    if head := HEAD_MARKER.search(part):
+                        part = f"[表情:#{head[1]}]" + part[head.end() :]
+                part = LINE_MARKER.sub(lambda m: f"[表情:#{m[1]}]", part)
                 if index == len(blocks) - 1 and i == len(parts) - 1:
                     if tail := TAIL_MARKER.search(part):
                         part = part[: tail.start()] + f"[表情:#{tail[1]}]"

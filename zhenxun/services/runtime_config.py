@@ -145,6 +145,35 @@ def is_known_env_key(key: str) -> bool:
     return key.upper() in KNOWN_ENV_KEYS
 
 
+def environment_field_names(name: str, field: Any) -> tuple[str, ...]:
+    """返回插件字段可使用的环境变量名，别名优先。"""
+    alias = getattr(field, "alias", None)
+    if isinstance(alias, str) and alias and alias.upper() != name.upper():
+        return alias.upper(), name.upper()
+    return (name.upper(),)
+
+
+def _environment_consumers(keys: set[str]) -> list[str]:
+    """记录保存时声明这些环境配置的插件，供新进程核对加载结果。"""
+    targets = {k.upper().partition("__")[0] for k in keys} - KNOWN_ENV_KEYS
+    if not targets:
+        return []
+    consumers = []
+    for plugin in nonebot.get_loaded_plugins():
+        model = getattr(plugin.metadata, "config", None)
+        if model is None:
+            continue
+        fields = getattr(model, "model_fields", None) or getattr(
+            model, "__fields__", {}
+        )
+        if any(
+            not targets.isdisjoint(environment_field_names(name, field))
+            for name, field in fields.items()
+        ):
+            consumers.append(plugin.id_)
+    return sorted(consumers)
+
+
 @dataclass(slots=True)
 class EnvironmentApplyResult:
     apply_mode: str
@@ -314,7 +343,7 @@ class RuntimeEnvironmentManager:
                             key: restart_value_digest(after.get(key))
                             for key in sorted(pending_keys)
                         },
-                        "consumers": [],
+                        "consumers": _environment_consumers(pending_keys),
                     },
                 )
             else:
@@ -508,6 +537,7 @@ __all__ = [
     "RuntimeConfigReloadError",
     "changed_config_dependencies",
     "environment_effect",
+    "environment_field_names",
     "is_known_env_key",
     "normalize_env",
     "reload_runtime_config",

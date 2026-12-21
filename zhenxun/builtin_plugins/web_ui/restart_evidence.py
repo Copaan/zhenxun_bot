@@ -157,21 +157,41 @@ def configuration_state(
     ):
         return "attention_required", "configuration_target_changed"
     stages = snapshot.get("stages", {})
-    stage = "management" if kind == "environment" else "runtime"
+    plugin_env = kind == "environment" and bool(evidence.get("consumers"))
+    if plugin_env and same_boot and not bound:
+        return "restart_pending", "configuration_not_applied"
+    stage = "management" if kind == "environment" and not plugin_env else "runtime"
     runtime = stages.get(stage, {}).get("state")
     if runtime not in {"completed", "failed", "skipped"}:
         return "verifying", "configuration_consumer_starting"
     if runtime != "completed":
         return "attention_required", "configuration_runtime_unavailable"
     if kind == "environment":
+        from zhenxun.services.runtime_config import runtime_environment_manager
+
         from .api.tabs.system.configuration import _environment_fields
 
-        fields = _environment_fields(values)
+        if plugin_env and (consumer := _consumers(evidence, snapshot)):
+            return consumer
+        fields = {
+            name: field
+            for key, field in _environment_fields(values).items()
+            for name in field.get("input_names", [key])
+        }
         for key in targets:
-            field = fields.get(key, {})
+            field = fields.get(key.upper().partition("__")[0], {})
             if field.get("overridden"):
                 return "attention_required", f"environment_overridden:{key}"
+            if field.get("consumers"):
+                if same_boot and not bound:
+                    return "restart_pending", "configuration_not_applied"
+                startup_value = runtime_environment_manager.startup_values.get(key)
+                if restart_value_digest(startup_value) != targets[key]:
+                    return "attention_required", "configuration_startup_value_mismatch"
+                continue
             if not field.get("runtime_available"):
+                if same_boot and not bound:
+                    return "restart_pending", "configuration_not_applied"
                 return "unknown", f"environment_effective_value_unknown:{key}"
             if field.get("apply_state") != "applied":
                 return (
@@ -190,8 +210,7 @@ def configuration_state(
                 if same_boot and not bound
                 else ("attention_required", "configuration_startup_value_mismatch")
             )
-    consumer = _consumers(evidence, snapshot)
-    if consumer is not None:
+    if not plugin_env and (consumer := _consumers(evidence, snapshot)):
         return consumer
     return "applied", "configuration_verified"
 

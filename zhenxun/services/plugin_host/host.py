@@ -98,6 +98,23 @@ def _missing_dependency(error: BaseException, module_name: str) -> str | None:
     return None
 
 
+def _load_failure(module_name: str, error: Exception) -> str:
+    """为新装、更新和恢复生成一致的加载错误，配置错误只记录字段路径。"""
+    from zhenxun.services.nonebot_store.runtime import (
+        _safe_plugin_import_failure,
+        import_error_summary,
+        plugin_config_reason,
+    )
+
+    if reason := plugin_config_reason(_safe_plugin_import_failure(error)):
+        logger.error(f"插件 {module_name} 加载失败: {reason}", _LOG_COMMAND)
+        return reason
+    logger.error(f"插件 {module_name} 加载失败", _LOG_COMMAND, e=error)
+    if missing := _missing_dependency(error, module_name):
+        return f"plugin_dependency_missing:{missing}"
+    return f"plugin_import_failed:{import_error_summary(error)}"
+
+
 def purge_failed_import(module_name: str) -> None:
     """清理启动期导入失败的插件已产生的登记与模块
 
@@ -107,6 +124,8 @@ def purge_failed_import(module_name: str) -> None:
     参数:
         module_name: 插件模块名
     """
+    from zhenxun.configs.config import Config
+
     prefix = registry.Ownership.build([module_name], [], [])
     plugins = [p for p in list(_plugins.values()) if prefix.module_owned(p.module_name)]
     files = [Path(f) for p in plugins if (f := getattr(p.module, "__file__", None))]
@@ -116,6 +135,7 @@ def purge_failed_import(module_name: str) -> None:
         files,
     )
     notes: list[str] = []
+    Config.forget_import_readers(own.plugin_ids)
     try:
         registry.remove(registry.collect(own), notes)
         for plugin in sorted(plugins, key=lambda p: p.id_.count(":"), reverse=True):
@@ -261,14 +281,13 @@ async def _sync_shop_goods() -> None:
 
 def _registered_configs(plugin: Plugin) -> set[tuple[str, str]]:
     """插件元数据中声明的配置项 (模块, 键)"""
-    result = set()
-    for item in [plugin, *registry.iter_sub_plugins(plugin)]:
-        extra = getattr(item.metadata, "extra", None) or {}
-        for config in extra.get("configs") or []:
-            data = config if isinstance(config, dict) else vars(config)
-            if key := data.get("key"):
-                result.add((data.get("module") or item.name, str(key).upper()))
-    return result
+    from zhenxun.configs.utils import plugin_config_items
+
+    return {
+        (module, config.key.upper())
+        for item in [plugin, *registry.iter_sub_plugins(plugin)]
+        for module, config in plugin_config_items(item)
+    }
 
 
 def _forget_configs(configs: set[tuple[str, str]]) -> None:
@@ -771,12 +790,8 @@ class PluginHost:
                 self.stopped[name] = _Stopped(root, name, kept, missing)
                 for other in dependents.get(name, ()):
                     causes.setdefault(other, name)
-                reason = reason or (
-                    f"plugin_dependency_missing:{missing}"
-                    if missing
-                    else f"plugin_load_failed:{type(error).__name__}"
-                )
-                logger.error(f"插件 {name} 加载失败，已停用", _LOG_COMMAND, e=error)
+                failure = _load_failure(name, error)
+                reason = reason or failure
             else:
                 self.stopped.pop(name, None)
         return loaded, reason
@@ -1035,25 +1050,8 @@ class PluginHost:
             try:
                 plugins = await self._load(module_name, root, [], notes)
             except Exception as error:
-                logger.error(f"插件 {module_name} 热加载失败", _LOG_COMMAND, e=error)
-                await self._commit([], [], notes)
-                from zhenxun.services.nonebot_store.runtime import (
-                    import_error_summary,
-                    missing_config_key,
-                )
-
-                missing = _missing_dependency(error, module_name)
-                config_key = missing_config_key(error)
-                return self._finish(
-                    ApplyMode.FAILED,
-                    [module_name],
-                    f"plugin_dependency_missing:{missing}"
-                    if missing
-                    else f"plugin_configuration_required:{config_key}"
-                    if config_key
-                    else f"plugin_import_failed:{import_error_summary(error)}",
-                    notes,
-                )
+                reason = _load_failure(module_name, error)
+                return self._finish(ApplyMode.FAILED, [module_name], reason, notes)
             await self._commit(plugins, [], notes)
             ids = [plugin.id_ for plugin in plugins]
             logger.info(f"插件已热加载: {', '.join(ids)}", _LOG_COMMAND)

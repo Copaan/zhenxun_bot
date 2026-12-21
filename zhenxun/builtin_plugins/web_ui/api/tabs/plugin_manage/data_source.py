@@ -1,7 +1,6 @@
 import re
 from urllib.parse import quote
 
-from fastapi import Query
 import nonebot
 from tortoise.exceptions import DoesNotExist
 
@@ -15,7 +14,11 @@ from zhenxun.services.plugin_store.plugin_store_receipts import StoreReceiptStor
 from zhenxun.services.runtime_mutation import managed_mutation
 from zhenxun.utils.enum import BlockType, PluginType
 
-from ..system.configuration import simple_config_groups
+from ..system.configuration import (
+    plugin_env_config,
+    related_config_plugins,
+    simple_config_groups,
+)
 from .model import (
     BatchUpdatePlugins,
     PluginDetail,
@@ -135,7 +138,7 @@ class ApiDataSource:
     @classmethod
     async def get_plugin_list(
         cls,
-        plugin_type: list[PluginType] = Query(None),
+        plugin_type: list[PluginType] | None = None,
         menu_type: str | None = None,
         *,
         module: str | None = None,
@@ -369,7 +372,7 @@ class ApiDataSource:
             try:
                 db_plugin = plugin_map.get(item.module)
                 if db_plugin is None:
-                    raise DoesNotExist()
+                    raise DoesNotExist(DbPluginInfo)
                 plugin_changed_other = False
                 plugin_changed_block = False
 
@@ -489,7 +492,7 @@ class ApiDataSource:
     def config_modules(cls, module: str) -> set[str]:
         """获取插件相关的配置组
 
-        包括与插件同名的配置组，以及插件及其父插件注册过的配置组
+        包括与插件同名的配置组，以及插件及其父子插件注册过的配置组
 
         参数:
             module: 插件模块名
@@ -497,14 +500,7 @@ class ApiDataSource:
         返回:
             set[str]: 配置组名
         """
-        names = {module}
-        plugin = next(
-            (item for item in nonebot.get_loaded_plugins() if item.name == module),
-            None,
-        )
-        while plugin is not None:
-            names.add(plugin.name)
-            plugin = plugin.parent_plugin
+        names = {module, *(item.name for item in related_config_plugins(module))}
         return {
             group
             for group in Config.keys()
@@ -534,8 +530,12 @@ class ApiDataSource:
         if summary is None:
             raise ValueError("插件不存在")
         simple = simple_config_groups(cls.config_modules(module))
+        env_cfg = plugin_env_config(module)
         return PluginDetail(
             **summary.model_dump(),
             config_groups=simple["groups"],
             config_revision=simple["revision"],
+            env_fields=env_cfg["fields"],
+            env_revision=env_cfg["revision"],
+            env_source_file=env_cfg["source_file"],
         )

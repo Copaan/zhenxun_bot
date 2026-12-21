@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1081,10 +1082,13 @@ def load_managed_plugins() -> dict[str, Any]:
             except Exception as error:
                 from nonebot import logger
 
-                logger.opt(exception=error).error(
-                    f"WebUI 托管的 NoneBot 插件 {module_name} 加载失败"
-                )
                 failure = _safe_plugin_import_failure(error)
+                if reason := plugin_config_reason(failure):
+                    logger.error(f"WebUI 托管的 NoneBot 插件 {module_name}: {reason}")
+                else:
+                    logger.opt(exception=error).error(
+                        f"WebUI 托管的 NoneBot 插件 {module_name} 加载失败"
+                    )
                 failed.append(
                     {
                         "store_key": store_key,
@@ -1251,6 +1255,36 @@ def import_error_summary(error: BaseException) -> str:
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
+def plugin_config_errors(error: BaseException) -> list[tuple[str, bool]] | None:
+    """从 NoneBot 配置解析或 Pydantic 校验异常中提取字段路径和缺失标记。"""
+    from nonebot.config import SettingsError
+
+    if isinstance(error, SettingsError):
+        match = re.fullmatch(r'error parsing env var "(\w+)"', str(error))
+        return [(match[1], False)] if match else []
+    errors = getattr(error, "errors", None)
+    if not callable(errors) or not type(error).__module__.startswith("pydantic"):
+        return None
+    try:
+        entries = errors(include_url=False, include_context=False, include_input=False)
+    except TypeError:
+        # Pydantic v1 不接受 include_*，仅提取错误类型和路径。
+        entries = errors()
+    except ValueError:
+        return []
+    issues = []
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        path = ".".join(
+            str(part)
+            for part in entry.get("loc") or ()
+            if isinstance(part, str | int) and len(str(part)) <= 80
+        )
+        issues.append((path, entry.get("type") in {"missing", "value_error.missing"}))
+    return issues
+
+
 def _safe_plugin_import_failure(error: Exception) -> dict[str, Any]:
     """把插件导入失败整理为错误码、缺少或无效的配置项与异常摘要
 
@@ -1264,56 +1298,49 @@ def _safe_plugin_import_failure(error: Exception) -> dict[str, Any]:
         return {"code": "plugin_configuration_required", "paths": [key]}
     current: BaseException | None = error
     seen: set[int] = set()
+    dependency_error = None
     for _ in range(8):
         if current is None or id(current) in seen:
             break
         seen.add(id(current))
-        if isinstance(current, ImportError):
-            return {
-                "code": "dependency_import_failed",
-                "paths": [],
-                "detail": import_error_summary(current),
-            }
-        errors = getattr(current, "errors", None)
-        if callable(errors) and type(current).__module__.startswith("pydantic"):
-            try:
-                entries = errors(
-                    include_url=False,
-                    include_context=False,
-                    include_input=False,
-                )
-            except (TypeError, ValueError):
-                entries = []
-            paths: list[str] = []
-            missing = False
-            for entry in entries if isinstance(entries, list) else []:
-                if not isinstance(entry, dict):
-                    continue
-                missing = missing or entry.get("type") == "missing"
-                loc = entry.get("loc")
-                if not isinstance(loc, list | tuple):
-                    continue
-                parts = [
-                    str(part)
-                    for part in loc
-                    if isinstance(part, str | int) and len(str(part)) <= 80
-                ]
-                if parts:
-                    paths.append(".".join(parts))
+        if isinstance(current, ImportError) and dependency_error is None:
+            dependency_error = current
+        issues = plugin_config_errors(current)
+        if issues is not None:
+            missing = any(required for _, required in issues)
             return {
                 "code": (
                     "plugin_configuration_required"
                     if missing
                     else "plugin_configuration_invalid"
                 ),
-                "paths": sorted(set(paths))[:20],
+                "paths": sorted({path for path, _ in issues if path})[:20],
             }
         current = current.__cause__ or current.__context__
+    if dependency_error is not None:
+        return {
+            "code": "dependency_import_failed",
+            "paths": [],
+            "detail": import_error_summary(dependency_error),
+        }
     return {
         "code": "plugin_import_failed",
         "paths": [],
         "detail": import_error_summary(error),
     }
+
+
+def plugin_config_reason(failure: dict[str, Any]) -> str | None:
+    """将配置错误码和字段路径编码为商店操作的失败原因。"""
+    code = failure.get("code")
+    if code not in {"plugin_configuration_required", "plugin_configuration_invalid"}:
+        return None
+    paths = []
+    for path in failure.get("paths") or ():
+        if isinstance(path, str) and path:
+            name, separator, suffix = path.partition(".")
+            paths.append(name.upper() + separator + suffix)
+    return f"{code}:{'、'.join(paths)}" if paths else code
 
 
 def issue_text(item: dict[str, Any]) -> str:
@@ -1328,8 +1355,14 @@ def issue_text(item: dict[str, Any]) -> str:
     code = str(item.get("code") or "")
     if item.get("module_name") or item.get("store_key"):
         name = item.get("module_name") or item.get("store_key")
-        if code == "plugin_configuration_required" and item.get("paths"):
-            return f"插件 {name} 缺少配置项 {'、'.join(map(str, item['paths']))}"
+        if reason := plugin_config_reason(item):
+            paths = reason.partition(":")[2]
+            message = (
+                "缺少配置项"
+                if code == "plugin_configuration_required"
+                else "配置项格式无效"
+            )
+            return f"插件 {name} {message} {paths}".rstrip()
         detail = f"：{item['detail']}" if item.get("detail") else ""
         return f"插件 {name} 加载失败（{code}）{detail}"
     if code == "loaded_source_mismatch":

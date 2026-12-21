@@ -15,7 +15,7 @@ from dotenv.parser import parse_stream
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic.errors import PydanticUserError
 
 from zhenxun.configs.config import Config
@@ -32,6 +32,7 @@ from zhenxun.services.plugin_host import ApplyMode, RuntimeOperation
 from zhenxun.services.runtime_config import (
     KNOWN_ENV_KEYS,
     environment_effect,
+    environment_field_names,
     reload_runtime_config,
     runtime_environment_manager,
 )
@@ -63,8 +64,13 @@ from ....config_validation import (
 )
 from ....environment_fields import (
     CORE_FIELDS,
+    ENV_KEY_PATTERN,
     comparable_value,
     environment_category,
+    plugin_env_issues,
+    plugin_environment_fields,
+    plugin_value_bindings,
+    schema_type,
     typed_environment_value,
     visible_environment_fields,
 )
@@ -81,7 +87,6 @@ router = APIRouter(prefix="/configuration")
 _ENV_FILE = Path(".env.dev")
 _ENV_TEMPLATE = Path(".env.example")
 _SIMPLE_FILE = Path("data/config.yaml")
-_ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DELETE = object()
 _PAGE_GROUPS = {"ai", "web-ui"}
 _HIDDEN_ENV_CATEGORIES = {"adapters", "legacy", "plugins", "storage"}
@@ -432,8 +437,7 @@ def _split_stale(
     return result
 
 
-def _environment_models():
-    from nonebot import get_loaded_plugins
+def _system_models():
     from nonebot.adapters.onebot.v11.config import Config as OneBotConfig
     from nonebot.config import Config as NoneBotConfig
 
@@ -441,24 +445,35 @@ def _environment_models():
     from zhenxun.configs.config import BotSetting
     from zhenxun.services.cache import Config as CacheConfig
 
-    models = [NoneBotConfig, BotSetting, QQOfficialConfig, CacheConfig, OneBotConfig]
+    return [NoneBotConfig, BotSetting, QQOfficialConfig, CacheConfig, OneBotConfig]
+
+
+def _plugin_models() -> dict[type, list[Any]]:
+    """将插件环境配置模型关联到实际声明它的插件。"""
+    from nonebot import get_loaded_plugins
+
+    models: dict[type, list[Any]] = {}
+    system = _system_models()
     for plugin in sorted(get_loaded_plugins(), key=lambda item: item.id_):
         model = getattr(getattr(plugin, "metadata", None), "config", None)
-        if model is not None and model not in models:
-            models.append(model)
+        if model is not None and model not in system:
+            models.setdefault(model, []).append(plugin)
     return models
 
 
-def _environment_fields(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _environment_fields(
+    values: dict[str, Any], *, aliases: dict[str, str] | None = None
+) -> dict[str, dict[str, Any]]:
     """构建环境配置字段登记表
 
     参数:
         values: dotenv 中的键值
+        aliases: 保存时用于决定 dotenv 编码方式的字段别名映射
 
     返回:
         dict[str, dict[str, Any]]: 键名到字段描述的映射
     """
-    from nonebot import get_adapters, get_driver, get_loaded_plugins
+    from nonebot import get_adapters, get_driver
     from pydantic_core import PydanticUndefined
 
     from zhenxun.configs.config import BotConfig, BotSetting
@@ -472,14 +487,15 @@ def _environment_fields(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
     defaults = {}
     declarations = {}
     conflicts = set()
-    owner_names = {
-        plugin.metadata.config: plugin.metadata.name or plugin.id_
-        for plugin in get_loaded_plugins()
-        if plugin.metadata and plugin.metadata.config
-    }
+    reserved = (
+        set(KNOWN_ENV_KEYS)
+        | set(CORE_FIELDS)
+        | set(PROXY_KEYS)
+        | {"DRIVER", "ENVIRONMENT"}
+    )
     labels = {}
     attribute_names = {}
-    for model in _environment_models():
+    for model in _system_models():
         source = f"{model.__module__}.{model.__name__}"
         fields = dict(
             getattr(model, "model_fields", None) or getattr(model, "__fields__", {})
@@ -495,6 +511,7 @@ def _environment_fields(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
             }
         properties = dict(root.get("properties", {}))
         for name, field in list(fields.items()):
+            reserved.update(environment_field_names(name, field))
             attribute_names.setdefault(name.upper(), name)
             alias = getattr(field, "alias", None)
             if (
@@ -525,25 +542,16 @@ def _environment_fields(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
                     ):
                         defaults.setdefault(key, default)
             declarations.setdefault(key, []).append(source)
-            labels.setdefault(key, []).append(owner_names.get(model, source))
-            # Ignore presentation/default differences; retain definitions when
-            # comparing referenced types so equal names cannot hide conflicts.
-            signature = {
-                k: v
-                for k, v in schema.items()
-                if k not in {"title", "description", "default", "examples"}
-            }
-            if "$ref" in json.dumps(signature):
-                signature["definitions"] = root.get(
-                    "$defs", root.get("definitions", {})
-                )
+            labels.setdefault(key, []).append(source)
+            schema = {**schema, "x-root-schema": root}
+            signature = schema_type(schema)
             if key in schemas and schemas[key]["signature"] != signature:
                 conflicts.add(key)
             else:
                 schemas.setdefault(
                     key,
                     {
-                        "schema": {**schema, "x-root-schema": root},
+                        "schema": schema,
                         "signature": signature,
                     },
                 )
@@ -599,10 +607,6 @@ def _environment_fields(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
             provider = onebot
         available = hasattr(provider, attr)
         category = environment_category(key, declarations.get(key, []))
-        if provider is runtime and category == "plugins":
-            # Driver extras are loader inputs, not evidence of the plugin's
-            # currently consumed configuration instance.
-            available = False
         effective = getattr(provider, attr, None)
         if available:
             try:
@@ -664,7 +668,62 @@ def _environment_fields(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
             "external_environment_present": external_present,
             "apply_effect": environment_effect(key),
         }
+    result.update(
+        plugin_environment_fields(
+            _plugin_models(), values, reserved, runtime_environment_manager, aliases
+        )
+    )
     return result
+
+
+def related_config_plugins(module: str) -> list[Any]:
+    """获取当前插件、其子树及祖先，不引入同级插件的配置。"""
+    from nonebot import get_loaded_plugins
+
+    from zhenxun.services.plugin_host.registry import iter_sub_plugins
+
+    root = next(
+        (
+            item
+            for item in get_loaded_plugins()
+            if module in (item.name, item.module_name, item.id_)
+        ),
+        None,
+    )
+    if root is None:
+        return []
+    targets = [root, *iter_sub_plugins(root)]
+    parent = root.parent_plugin
+    while parent is not None:
+        targets.append(parent)
+        parent = parent.parent_plugin
+    return targets
+
+
+def plugin_env_config(module: str) -> dict[str, Any]:
+    """读取插件及其父子插件声明的环境配置、文件版本与来源文件名。"""
+    consumers = {
+        item.id_
+        for item in related_config_plugins(module)
+        if item.metadata and item.metadata.config is not None
+    }
+    if not consumers:
+        return {"fields": [], "revision": "", "source_file": ""}
+
+    env_path = _path("env")
+    env_content = _read(env_path)
+    values = dict(dotenv_values(stream=StringIO(env_content)))
+    registry = _environment_fields(values)
+    fields = [
+        field
+        for field in registry.values()
+        if consumers.intersection(field.get("consumers", ()))
+    ]
+    return {
+        "fields": fields,
+        "revision": _revision(env_content),
+        "source_file": env_path.name,
+    }
 
 
 def _validate_environment_types(
@@ -680,6 +739,11 @@ def _validate_environment_types(
     from zhenxun.utils.pydantic_compat import parse_as
 
     descriptors = _environment_fields(values)
+    changed = (
+        {key.upper().partition("__")[0] for key in changed_keys}
+        if changed_keys is not None
+        else None
+    )
     issues = [
         {
             "code": "env_schema_conflict",
@@ -689,11 +753,14 @@ def _validate_environment_types(
             "severity": "error",
         }
         for key, field in descriptors.items()
-        if key in values
-        and field["readonly_reason"]
-        and (changed_keys is None or key in changed_keys)
+        if field["readonly_reason"]
+        and (
+            field["configured"]
+            if changed is None
+            else not changed.isdisjoint(field.get("input_names", [key]))
+        )
     ]
-    for model in _environment_models():
+    for model in _system_models():
         fields = dict(
             getattr(model, "model_fields", None) or getattr(model, "__fields__", {})
         )
@@ -711,7 +778,7 @@ def _validate_environment_types(
             try:
                 parse_as(annotation, descriptors[key]["value"])
             except Exception as error:
-                details = error.errors() if hasattr(error, "errors") else [{}]
+                details = error.errors() if isinstance(error, ValidationError) else [{}]
                 issues.extend(
                     {
                         "code": "env_value_invalid",
@@ -722,6 +789,11 @@ def _validate_environment_types(
                     }
                     for detail in details
                 )
+    effective = dict(values)
+    if _path("env") != Path(".env") and Path(".env").is_file():
+        effective = _env_values(Path(".env").read_text("utf-8")) | effective
+    for model in _plugin_models():
+        issues.extend(plugin_env_issues(model, effective, changed, str(_path("env"))))
     if issues:
         raise ConfigurationValidationError(issues)
 
@@ -785,7 +857,7 @@ def _rewrite_env(content: str, changes: dict[str, Any]) -> str:
 def _update_env(content: str, fields: dict[str, Any]) -> str:
     validate_dotenv(content)
     remaining = {key.upper(): value for key, value in fields.items()}
-    for model in _environment_models():
+    for model in [*_system_models(), *_plugin_models()]:
         declarations = getattr(model, "model_fields", None) or getattr(
             model, "__fields__", {}
         )
@@ -807,17 +879,29 @@ def _update_env(content: str, fields: dict[str, Any]) -> str:
 
 
 def _form_env_keys(registry: dict[str, dict[str, Any]]) -> set[str]:
-    """获取由配置表单或机器人接入页面管理的环境变量
+    """配置表单已管理的变量名，包括插件别名和嵌套变量。"""
+    from nonebot import get_loaded_plugins
 
-    插件声明的环境变量不在表单中展示，按自定义变量维护。
-
-    参数:
-        registry: 环境配置字段登记表
-
-    返回:
-        set[str]: 键名
-    """
-    return {key for key, field in registry.items() if field["category"] != "plugins"}
+    unlisted = {
+        p.id_
+        for p in get_loaded_plugins()
+        if (
+            getattr(p.metadata, "type", None) == "library"
+            or (
+                isinstance(getattr(p.metadata, "extra", None), dict)
+                and str(p.metadata.extra.get("plugin_type", "")).upper()
+                in {"HIDDEN", "DEPENDANT"}
+            )
+        )
+        and not p.sub_plugins
+    }
+    return {
+        name
+        for key, field in registry.items()
+        if not field.get("readonly_reason")
+        and (not field.get("consumers") or not unlisted.issuperset(field["consumers"]))
+        for name in (key, *field.get("input_names", ()), *field.get("source_keys", ()))
+    }
 
 
 def _custom_env_allowed(key: str, managed: set[str]) -> bool:
@@ -833,7 +917,11 @@ def _custom_env_allowed(key: str, managed: set[str]) -> bool:
         bool: 是否允许
     """
     key = key.upper()
-    return key not in managed and environment_category(key, []) != "adapters"
+    return (
+        key not in managed
+        and key.partition("__")[0] not in managed
+        and environment_category(key, []) != "adapters"
+    )
 
 
 def _update_custom_env(
@@ -852,7 +940,7 @@ def _update_custom_env(
     changes: dict[str, Any] = {}
     for operation in operations:
         key = operation.key.strip()
-        if not _ENV_KEY_PATTERN.fullmatch(key):
+        if not ENV_KEY_PATTERN.fullmatch(key):
             raise ValueError("custom_env_key_invalid")
         if not _custom_env_allowed(key, registered):
             raise ValueError("custom_env_key_managed")
@@ -916,15 +1004,9 @@ def _update_simple(content: str, fields: dict[str, Any]) -> str:
     return stream.getvalue()
 
 
-def _unset_fields(content: str, file: str, paths: list[list[str]]) -> str:
+def _unset_simple_fields(content: str, paths: list[list[str]]) -> str:
     if not paths:
         return content
-    if file == "env":
-        if any(
-            len(path) != 1 or not _ENV_KEY_PATTERN.fullmatch(path[0]) for path in paths
-        ):
-            raise ValueError("invalid_unset_path")
-        return _rewrite_env(content, {path[0]: _DELETE for path in paths})
     parser = _yaml_parser()
     data = parser.load(StringIO(content)) or {}
     for path in paths:
@@ -1070,6 +1152,43 @@ async def validate_configuration(payload: ConfigurationValidation) -> Result:
     return Result.ok()
 
 
+def _render_environment_form(
+    current: str, previous: dict[str, Any], payload: ConfigurationFileUpdate
+) -> str:
+    """按同一份文件修订更新插件表单，删除或更新字段时同步处理其实际绑定。"""
+    aliases: dict[str, str] = {}
+    registry = _environment_fields(previous, aliases=aliases)
+    editable = {
+        name: key
+        for key, field in registry.items()
+        if field["category"] not in (_HIDDEN_ENV_CATEGORIES - {"plugins"})
+        and not field["readonly_reason"]
+        for name in field.get("input_names", [key])
+    }
+    changes: dict[str, Any] = {}
+    removed: set[str] = set()
+    for name, value in (payload.fields or {}).items():
+        key = editable.get(name)
+        if key is None or key in changes:
+            raise ValueError("env_field_not_editable")
+        changes[key] = value
+    for path in payload.unset_fields:
+        if len(path) != 1 or (key := editable.get(path[0])) is None or key in changes:
+            raise ValueError("env_field_not_editable")
+        removed.update(registry[key].get("source_keys", [key]))
+    for key in changes.keys() & aliases.keys():
+        field = registry[key]
+        bindings = plugin_value_bindings(field, changes.pop(key), aliases[key])
+        removed.update(set(field["source_keys"]) - bindings.keys())
+        changes.update(bindings)
+    content = _update_env(current, changes)
+    if removed:
+        content = _rewrite_env(content, dict.fromkeys(removed, _DELETE))
+    return _update_custom_env(
+        content, payload.custom_operations or [], _form_env_keys(registry)
+    )
+
+
 def _render_update(current: str, file: str, payload: ConfigurationFileUpdate) -> str:
     """按提交内容生成新的配置文件内容并校验
 
@@ -1091,32 +1210,24 @@ def _render_update(current: str, file: str, payload: ConfigurationFileUpdate) ->
         content = payload.content
         if content is None:
             content = _update_simple(current, payload.fields or {})
-        content = _unset_fields(content, file, payload.unset_fields)
+        content = _unset_simple_fields(content, payload.unset_fields)
         validate_simple_yaml(content)
         return content
     previous = _env_values(current)
     content = payload.content
     if content is None:
-        registry = _environment_fields(previous)
-        editable = {
-            key
-            for key, field in registry.items()
-            if field["category"] not in _HIDDEN_ENV_CATEGORIES
-        }
-        if set(payload.fields or {}) - editable:
-            raise ValueError("env_field_not_editable")
-        content = _update_env(current, payload.fields or {})
-        content = _update_custom_env(
-            content, payload.custom_operations or [], _form_env_keys(registry)
-        )
-    content = _unset_fields(content, file, payload.unset_fields)
+        content = _render_environment_form(current, previous, payload)
     _validate_env(content)
     values = _env_values(content)
     _validate_environment_types(
         values,
         None
         if payload.content is not None
-        else {key for key in values if previous.get(key) != values[key]},
+        else {
+            key
+            for key in values.keys() | previous.keys()
+            if previous.get(key, _DELETE) != values.get(key, _DELETE)
+        },
     )
     return content
 

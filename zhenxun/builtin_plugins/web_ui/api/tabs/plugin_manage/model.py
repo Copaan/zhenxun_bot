@@ -143,6 +143,12 @@ class PluginDetail(PluginInfo):
     """插件相关的 config.yaml 配置组"""
     config_revision: str = ""
     """config.yaml 文件版本"""
+    env_fields: list[dict[str, Any]] = Field(default_factory=list)
+    """插件声明的 .env 环境配置项"""
+    env_revision: str = ""
+    """.env 配置文件版本"""
+    env_source_file: str = ""
+    """环境配置来源文件名"""
 
 
 class RenameMenuTypePayload(BaseModel):

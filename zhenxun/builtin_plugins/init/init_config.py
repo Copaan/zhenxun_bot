@@ -10,7 +10,7 @@ from ruamel.yaml.comments import CommentedMap
 
 from zhenxun.configs.config import Config
 from zhenxun.configs.path_config import DATA_PATH
-from zhenxun.configs.utils import RegisterConfig, fast_load_yaml
+from zhenxun.configs.utils import fast_load_yaml, plugin_config_items
 from zhenxun.services.log import logger
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 
@@ -34,28 +34,24 @@ def _handle_config(plugin: Plugin, exists_module: list[str]):
         plugin: Plugin
         exists_module: 已注册的配置键列表
     """
-    if plugin.metadata and plugin.metadata.extra:
-        extra = plugin.metadata.extra
-        if configs := extra.get("configs"):
-            for config in configs:
-                reg_config = RegisterConfig(**config)
-                module = reg_config.module or plugin.name
-                g_config = Config.get(module)
-                if not g_config.name or plugin.name == module:
-                    g_config.name = plugin.metadata.name
-                Config.add_plugin_config(
-                    module,
-                    reg_config.key,
-                    reg_config.value,
-                    help=reg_config.help,
-                    default_value=reg_config.default_value,
-                    type=reg_config.type,  # type: ignore
-                    arg_parser=reg_config.arg_parser,
-                    ui=reg_config.ui,
-                    plugin=plugin.name,
-                    _override=False,
-                )
-                exists_module.append(f"{module}:{reg_config.key}".lower())
+    if not plugin.metadata:
+        return
+    for module, config in plugin_config_items(plugin):
+        group = Config.get(module)
+        if not group.name or plugin.name == module:
+            group.name = plugin.metadata.name
+        Config.add_plugin_config(
+            module,
+            config.key,
+            config.value,
+            help=config.help,
+            default_value=config.default_value,
+            type=config.type,  # type: ignore
+            arg_parser=config.arg_parser,
+            ui=config.ui,
+            plugin=plugin.name,
+        )
+        exists_module.append(f"{module}:{config.key}".lower())
 
 
 def _normalize_config_keys(config_keys: list[str]) -> list[str]:
@@ -95,8 +91,13 @@ def _generate_simple_config(exists_module: list[str]) -> bool:
         _tmp_data[module] = {}
         for k in Config[module].configs.keys():
             try:
-                if _data.get(module) and k in _data[module].keys():
-                    Config.set_config(module, k, _data[module][k])
+                module_data = _data.get(module)
+                if (
+                    isinstance(module_data, dict)
+                    and (raw_key := Config._find_mapping_key(module_data, k))
+                    is not None
+                ):
+                    Config.set_config(module, k, module_data[raw_key])
                 if f"{module}:{k}".lower() in exists_set:
                     _tmp_data[module][k] = Config.get_config(
                         module, k, build_model=False
@@ -142,4 +143,5 @@ def reconcile_config_runtime() -> set[Path]:
             _handle_config(plugin, exists_module)
     changed = _generate_simple_config(_normalize_config_keys(exists_module))
     Config.reload()
+    Config._reconciled = True
     return {SIMPLE_CONFIG_FILE.resolve()} if changed else set()
