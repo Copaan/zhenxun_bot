@@ -192,6 +192,7 @@ def settle_operations(
     reason: str = "",
     *,
     diagnostic: str = "",
+    startup_errors: dict[str, str] | None = None,
 ) -> None:
     """更新待重启操作的最终状态
 
@@ -200,6 +201,7 @@ def settle_operations(
         status: 操作状态
         apply_mode: 生效方式
         reason: 失败原因
+        startup_errors: 按操作 ID 记录的插件初始化错误
     """
     if not operation_ids:
         return
@@ -213,6 +215,10 @@ def settle_operations(
             entry.update(changes, updated_at=_now())
             result = entry.setdefault("result", {})
             result.update(changes, restart_required=False, restart_available=False)
+            if startup_errors and operation_id in startup_errors:
+                result.update(
+                    load_failed=True, startup_error=startup_errors[operation_id]
+                )
             if reason:
                 result.update(reason=reason, reason_codes=[reason])
             if diagnostic:

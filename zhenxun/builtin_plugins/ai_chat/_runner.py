@@ -166,8 +166,10 @@ async def recovery_history(backend, session_id, binding, new, current_id):
     return history[::-1]
 
 
-def fit_input(blocks, optional, definitions, binding):
+def fit_input(blocks, optional, definitions, binding, *, instruction_bytes=0):
     """限制本轮新增输入，保留当前问题与附件；不估作远端历史的精确大小。"""
+    from zhenxun.services.ai.run.dsh_tools import HINT_LIMIT
+
     limits = binding.get("context_limits") or {}
     if limits.get("model") != binding.get("model"):
         limits = {}
@@ -183,8 +185,10 @@ def fit_input(blocks, optional, definitions, binding):
         return 8192
 
     size += sum(cost(block) for block in blocks)
+    # 可选历史不应挤掉静态工具说明；必要输入始终优先。
+    reserve = min(HINT_LIMIT, max(256, instruction_bytes))
     for candidate in optional:
-        if size <= available - 256:
+        if size <= available - reserve:
             break
         for index, block in enumerate(blocks):
             if block is candidate:
@@ -193,7 +197,7 @@ def fit_input(blocks, optional, definitions, binding):
                 break
     if size > available:
         raise LLMException("本轮必要输入超过 DSH 输入预算，未提交。")
-    return min(8192, available - size)
+    return min(HINT_LIMIT, available - size)
 
 
 async def dsh_mode(context: RunContext, persona: AIPersona | None) -> str:
@@ -490,7 +494,7 @@ async def _run_dsh(
                 settings = dsh_settings()
                 if settings.transport != binding.get("transport", "desktop"):
                     raise LLMException("排队期间 DSH 连接方式已切换，请重新发送。")
-                search_allowed = (
+                search_allowed = not context.state.get("_sticker_only") and (
                     not selected
                     or selected.tools is None
                     or "web_search" in selected.tools
@@ -538,7 +542,10 @@ async def _run_dsh(
                 bridge = ChatToolBridge(AIChatManager.get_agent(selected), context)
                 context.state["_dsh_chat_tools"] = bridge
                 await bridge.prepare()
-                if source == "api" and "web_search" not in bridge.identities:
+                if source == "api" and not bridge.identities.keys() & {
+                    "web_search",
+                    "web_fetch",
+                }:
                     source = context.state["_dsh_search_source"] = "off"
                 context.run.operations.setdefault("dsh", {})["search_requested"] = (
                     source
@@ -644,8 +651,17 @@ async def _run_dsh(
                     ]
                     optional.extend(reminders)
                     bridge.hint_budget = fit_input(
-                        blocks, optional, bridge.definitions, binding
+                        blocks,
+                        optional,
+                        bridge.definitions,
+                        binding,
+                        instruction_bytes=bridge.instruction_bytes,
                     )
+                    bridge.reminders = [
+                        b["text"]
+                        for b in reminders
+                        if any(b is item for item in blocks)
+                    ]
                     if has_background and not any(b is input_blocks[0] for b in blocks):
                         metadata = {
                             k: v for k, v in metadata.items() if k != "background_claim"

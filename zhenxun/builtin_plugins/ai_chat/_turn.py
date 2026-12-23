@@ -203,8 +203,15 @@ class ChatTurn:
         if attachment := operations.get("attachment"):
             report["attachment"] = dict(attachment)
         record = operations.get("deliveries", {}).get(self.target)
+        if record and record.get("tool_delivery_failure"):
+            report["tool_delivery_failure"] = (
+                f"当前答复累计确认 {len(self.tool_texts)} 条；"
+                f"最后一批{record['tool_delivery_failure']}"
+            )
         if record and record.get("search_hint"):
             report["search_hint"] = dict(record["search_hint"])
+        if record and record.get("interactions"):
+            report["interactions"] = record["interactions"]
         records = [record] if record else []
         entries = [entry for record in records for entry in record["entries"]]
         if record and record.get("media_issues"):
@@ -391,13 +398,21 @@ class ChatTurn:
             else:
                 delivery.status = "failed"
             return
-        if (
-            record.get("tool_delivery_failure")
-            or record.get("uncertain")
-            or value is None
-        ):
+        if record.get("uncertain") or value is None:
             self.reply_kind = "failure"
             delivery.status = "failed"
+            return
+        if failure := record.get("tool_delivery_failure"):
+            self.reply_kind = "failure"
+            delivery.status = "failed"
+            if self.source == "qq" and not value.stopped:
+                await send_reply(
+                    failure,
+                    group_id,
+                    result=delivery,
+                    context=context,
+                    failure_notice=True,
+                )
             return
         if value.stopped:
             delivery.status = "skipped"

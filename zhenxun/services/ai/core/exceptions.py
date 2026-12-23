@@ -67,6 +67,9 @@ class ControlFlowExit(BaseException):
 class RunInterrupted(ControlFlowExit):
     """本轮通信未完成，禁止恢复请求或让模型继续执行。"""
 
+    tool_feedback: str | None = None
+    """中断前已取得的执行摘要，仅用于工具事件与审计。"""
+
     def __init__(self, stage: str):
         self.reason = "network"
         self.stage = stage

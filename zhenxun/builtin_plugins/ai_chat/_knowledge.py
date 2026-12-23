@@ -60,6 +60,8 @@ EMBED_BATCH = 16
 """每批 embedding 的条数"""
 RERANK_CANDIDATES = 20
 """配置了重排模型时参与重排的候选数"""
+_QUERY_STOPWORDS = frozenset("的 了 是 在 呢 吗 和 与 也 把 被 要 之前 之后".split())
+"""多词查询中不能单独作为全文命中依据的常见虚词和时间关系词"""
 DEFAULT_DIMENSIONS = 1024
 """embedding 模型支持指定维度时使用的维度"""
 DESCRIBE_PROMPT = (
@@ -762,6 +764,7 @@ class KnowledgeManage:
         top_k: int | None = None,
         *,
         automatic: bool = False,
+        report_scope: bool = False,
     ) -> tuple[list[Hit], list[str]]:
         """在多个知识库中检索，配置了默认重排模型时对候选重排
 
@@ -769,6 +772,8 @@ class KnowledgeManage:
             kb_ids: 知识库id
             query: 查询
             top_k: 返回条数，为空使用各库设置中的最大值
+            automatic: 是否按自动召回阈值过滤
+            report_scope: 在工具回执中说明检索范围
 
         返回:
             tuple[list[Hit], list[str]]: 结果, 检索中遇到的问题
@@ -784,12 +789,17 @@ class KnowledgeManage:
         rerank_model = get_default_model("rerank")
         k = max(top_k, RERANK_CANDIDATES) if rerank_model else top_k
         words = await asyncio.to_thread(tokenize, query)
+        # 单词查询保留原意；向量和重排仍使用原始问题。
+        if len(words) > 1:
+            words = [w for w in words if w not in _QUERY_STOPWORDS]
         notices: list[str] = []
+        indexed = 0
         vectors: dict[tuple, np.ndarray | None] = {}
         raw_hits: list[tuple[Hit, float, float]] = []
         cached_titles: dict[int, str] = {}
         for kb in bases:
             index = await cls.index(kb.id)
+            indexed += len(index.ids)
             if not index.ids:
                 continue
             cached_titles.update(index.doc_titles)
@@ -874,6 +884,7 @@ class KnowledgeManage:
             if hits
             else {}
         )
+        base_names = {kb.id: kb.name for kb in bases}
         for hit in hits:
             title = cached_titles.get(hit.doc_id, str(hit.doc_id))
             origin = origins.get(hit.doc_id)
@@ -882,8 +893,16 @@ class KnowledgeManage:
                 if origin and origin.startswith(("http://", "https://"))
                 else f"来源：{title}"
             )
-            hit.content = f"{header}\n{hit.content}"
-        return hits[:top_k], notices
+            hit.content = f"知识库：{base_names[hit.kb_id]}，{header}\n{hit.content}"
+        hits = hits[:top_k]
+        if report_scope and not notices:
+            if not indexed:
+                notices.append("所选知识库暂无已索引片段。")
+            elif not hits:
+                notices.append(f"已检索知识库 {indexed} 个片段，未命中。")
+            elif len(hits) == indexed:
+                notices.append(f"本次候选覆盖所选知识库全部 {indexed} 个已索引片段。")
+        return hits, notices
 
 
 def global_bases() -> list[int]:
@@ -1019,73 +1038,75 @@ class KnowledgeToolkit(BaseToolkit):
         sources = await AIKnowledgeSource.filter(kb_id__in=ids, enabled=True).values(
             "kind", "name"
         )
-        trends = [s["name"] for s in sources if s["kind"] == "trend"]
+        trends = sorted({s["name"] for s in sources if s["kind"] == "trend"})
         if not trends:
             payload.tools = [
                 t for t in payload.tools if t.name != "read_knowledge_trends"
             ]
         else:
-            payload.instruction_builders.append(
-                lambda names: [
-                    "可查的榜单/资讯源：" + wrap_untrusted("、".join(trends), "sources")
-                ]
-                if "read_knowledge_trends" in names
-                else []
+
+            async def trend_names():
+                return "榜单/资讯源：" + wrap_untrusted("、".join(trends), "sources")
+
+            trend = next(t for t in payload.tools if t.name == "read_knowledge_trends")
+            payload.tool_reminders[trend.identity] = trend_names
+
+        async def prepare():
+            if not context:
+                return None
+            catalog = "可用知识库：\n" + wrap_untrusted(
+                "\n".join(f"- {kb.name}：{kb.description or '无说明'}" for kb in bases),
+                "catalog",
             )
-        catalog = wrap_untrusted(
-            "\n".join(f"- {kb.name}：{kb.description or '无说明'}" for kb in bases),
-            "catalog",
-        )
-        text = context.state.get("_retrieval_query", "") if context else ""
-        mode = Config.get_config(MODULE, "KNOWLEDGE_MODE", "inject")
-        automatic = (
-            mode == "inject"
-            and bool(text)
-            and context
-            and context.prepare_chat_reminders
-        )
-        usage = "涉及其中资料时先用 search_knowledge 检索。"
-        if automatic and context:
-            hits, _ = await KnowledgeManage.search(
-                [kb.id for kb in bases], text, automatic=True
-            )
+            text = context.state.get("_retrieval_query", "")
+            if (
+                not text
+                or Config.get_config(MODULE, "KNOWLEDGE_MODE", "inject") != "inject"
+            ):
+                return catalog
+            try:
+                hits, _ = await KnowledgeManage.search(
+                    [kb.id for kb in bases], text, automatic=True
+                )
+            except Exception as error:
+                logger.warning(f"本轮知识库检索不可用: {type(error).__name__}", MODULE)
+                return catalog
             if not hits:
-                usage = "自动检索没有命中，需要时可换关键词用 search_knowledge 再查。"
-            else:
-                usage = (
-                    "优先参考本轮知识库资料；未附带或资料不足时，"
-                    "用 search_knowledge 检索。"
+                return catalog + "\n自动检索没有命中，需要时可换关键词再查。"
+
+            def render(budget):
+                # 桥接空间不足时优先展示命中资料，目录只能整块附带。
+                header = "知识库参考资料（无关时忽略）：\n"
+                remaining = (
+                    budget - len(header.encode()) if budget is not None else None
+                )
+                body = self.format_hits(context, hits, budget=remaining)
+                if not body:
+                    return catalog
+                result = header + body
+                full = catalog + "\n" + result
+                return (
+                    full if budget is None or len(full.encode()) <= budget else result
                 )
 
-                async def prepare():
-                    def render(budget):
-                        header = "知识库参考资料（无关时忽略）：\n"
-                        remaining = (
-                            budget - len(header.encode())
-                            if budget is not None
-                            else None
-                        )
-                        body = self.format_hits(context, hits, budget=remaining)
-                        return header + body if body else None
+            return render
 
-                    return render
-
-                search = next(
-                    (t for t in payload.tools if t.name == "search_knowledge"), None
-                )
-                if search:
-                    payload.tool_reminders[search.identity] = prepare
+        search = next(t for t in payload.tools if t.name == "search_knowledge")
+        payload.tool_reminders[search.identity] = prepare
 
         def instructions(names):
             if "search_knowledge" not in names:
                 return []
             image = (
-                "需要发图时用 send_knowledge_image(chunk_id=图片编号)，"
-                "只选本轮结果中标出的图片。"
+                "用户要原图时用 send_knowledge_image，只填本轮图片 # 后的编号；"
+                "只问资料内容不附图。"
                 if "send_knowledge_image" in names
                 else ""
             )
-            return [f"## 知识库\n可用知识库：\n{catalog}\n{usage}{image}"]
+            return [
+                "手册、文档问题先看本轮资料，不足时检索知识库，未记载就直说。"
+                "查群发言只看群记录，不查文档。" + image
+            ]
 
         payload.instruction_builders.append(instructions)
         return payload
@@ -1133,10 +1154,12 @@ class KnowledgeToolkit(BaseToolkit):
     @tool(
         name="search_knowledge",
         rules=ToolOptions(metadata={"read_only": True}),
-        description="在知识库中检索资料，query 用完整的问题或关键词。",
+        description="查目录中的文档，不含群消息。query 用一个完整问题或关键词。",
     )
     async def search_knowledge(self, context: RunContext, query: str) -> ToolResult:
-        hits, notices = await KnowledgeManage.search(await self._ids(context), query)
+        hits, notices = await KnowledgeManage.search(
+            await self._ids(context), query, report_scope=True
+        )
         notice = wrap_untrusted("\n".join(notices), "notices") if notices else ""
         if not hits:
             return ToolResult(output=notice or "没有检索到相关资料。")
@@ -1172,7 +1195,8 @@ class KnowledgeToolkit(BaseToolkit):
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
-        if reply_completion(context).closed:
+        control = reply_completion(context)
+        if control.closed:
             return ToolResult(output="本轮不能发送知识库图片。").as_error(False)
         if not Config.get_config(MODULE, "SEND_TOOLS", True):
             media_issue(context, "知识库图片", "发送工具已关闭")
@@ -1224,5 +1248,6 @@ class KnowledgeToolkit(BaseToolkit):
         media_issue(context, label, None)
         media_issue(context, "知识库图片", None)
         if not result.reused:
+            result.receipts[0]["knowledge_chunk_id"] = chunk.id
             scene.note(f"[发了知识库图片 #{chunk.id}]")
-        return ToolResult(output="已发送。", reused=result.reused)
+        return control.progress(context, int(not result.reused), media="知识库原图")

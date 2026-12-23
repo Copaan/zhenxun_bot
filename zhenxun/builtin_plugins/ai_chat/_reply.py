@@ -14,7 +14,7 @@ from nonebot.matcher import current_bot, current_event
 from nonebot_plugin_alconna import Image, Reference, Reply, Text, UniMessage, Voice
 
 from zhenxun.configs.config import BotConfig, Config
-from zhenxun.services.ai.core.exceptions import LLMException
+from zhenxun.services.ai.core.exceptions import LLMException, RunInterrupted
 from zhenxun.services.ai.core.options import TTSConfig
 from zhenxun.services.ai.llm import create_speech, get_default_model
 from zhenxun.services.log import logger
@@ -414,6 +414,17 @@ class DeliveryResult:
     def __bool__(self) -> bool:
         return self.status == "sent"
 
+    def failure_summary(self, total: int) -> str:
+        """分段投递遇错即停，只有最后一次尝试可能失败或未确认。"""
+        confirmed = len(self.parts)
+        details = [f"共 {total} 条，已确认 {confirmed} 条"]
+        if self.attempted > confirmed:
+            state = "结果未确认" if self.uncertain else "发送失败"
+            details.append(f"第 {self.attempted} 条{state}")
+        if self.attempted < total:
+            details.append(f"未尝试 {total - self.attempted} 条")
+        return "，".join(details) + "。"
+
     def as_dict(self) -> dict:
         return {
             "status": self.status,
@@ -579,9 +590,18 @@ async def _deliver(
                     result.uncertain = True
                     result.error = "本轮该目标的投递结果未确认，不自动补发"
                     return result
-                if failure := record.get("tool_delivery_failure"):
+                failure = record.get("tool_delivery_failure")
+                if origin == "failure_notice":
+                    # 只投递本体生成的数量摘要，不转发模型的补发内容。
+                    if not failure or record.get("failure_notified"):
+                        result.status = "skipped"
+                        return result
+                    record["failure_notified"] = True
+                    text = f"消息未全部发出。最后一批{failure}"
+                    chunks = [(UniMessage(Text(text)), text)]
+                elif failure:
                     result.status = "skipped"
-                    result.error = failure
+                    result.error = f"本次未发送。上一批：{failure}"
                     return result
                 if request_key is not None and request_key in record["requests"]:
                     previous = record["requests"][request_key]
@@ -620,6 +640,10 @@ async def _deliver(
                     claim=claim,
                     notice=origin == "notice",
                 )
+            except RunInterrupted as exc:
+                if origin == "tool" and result.uncertain:
+                    exc.tool_feedback = result.failure_summary(len(chunks))
+                raise
             finally:
                 if record is not None:
                     if result.attempted > attempts:
@@ -647,12 +671,19 @@ async def _deliver(
                         result.status == "failed" and not is_media_tool
                     ):
                         record["failed"] = True
-                    if origin == "tool" and (
-                        result.status == "partial" or result.uncertain
-                    ):
-                        record["tool_delivery_failure"] = (
-                            f"这次共 {len(chunks)} 条，"
-                            f"平台已确认 {len(result.parts)} 条，其余未确认送达。"
+                    # 分多次发送时，前一次成功、这次被拒也属于部分送达。
+                    partial = result.status == "partial" or (
+                        result.status == "failed"
+                        and result.attempted
+                        and not is_media_tool
+                        and any(
+                            e["origin"] == "tool" and e.get("reply_epoch") == epoch
+                            for e in record["entries"]
+                        )
+                    )
+                    if origin == "tool" and (partial or result.uncertain):
+                        record["tool_delivery_failure"] = result.failure_summary(
+                            len(chunks)
                         )
                     if request_key is not None and result.status == "sent":
                         record["requests"][request_key] = result
@@ -784,6 +815,14 @@ async def _deliver_unlocked(
                 {
                     "accepted": True,
                     "message_ids": _receipt_ids(confirmed),
+                    "kind": next(
+                        (
+                            s.type
+                            for s in message
+                            if isinstance(s, Voice | Image | Reference)
+                        ),
+                        "text",
+                    ),
                 }
             )
             if claim and not notice:
@@ -1132,6 +1171,7 @@ async def send_reply(
     result: DeliveryResult | None = None,
     *,
     context=None,
+    failure_notice: bool = False,
 ) -> DeliveryResult:
     """向当前事件发送回复并返回逐段投递结果；插话不跟随定向回复的引用开关。"""
 
@@ -1160,5 +1200,13 @@ async def send_reply(
         context.get_user_id() if context else event.get_user_id() if event else "",
     )
     return await _deliver(
-        text, bot, send, voice_input, voice_mode, result, target=target, context=context
+        text,
+        bot,
+        send,
+        voice_input,
+        voice_mode,
+        result,
+        target=target,
+        context=context,
+        origin="failure_notice" if failure_notice else "final",
     )

@@ -1,6 +1,5 @@
 from collections.abc import Callable
 import inspect
-import json
 import re
 from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
@@ -121,22 +120,48 @@ def build_tool_model(func: Callable) -> tuple[dict, type[BaseModel]]:
     return schema_def, DynamicModel
 
 
-def build_schema_hint(args_schema: type[BaseModel] | None) -> str:
-    """
-    构建友好的人类可读 Schema 提示，供大模型在参数错误时进行自愈反思。
-    """
-    if args_schema is None:
-        return ""
-    try:
-        schema = model_json_schema(args_schema)
-        props = schema.get("properties", {})
-        req = schema.get("required", [])
+_TYPES = {
+    "integer": "整数",
+    "number": "数字",
+    "string": "字符串",
+    "boolean": "布尔值",
+    "array": "数组",
+    "object": "对象",
+    "int": "整数",
+    "float": "数字",
+    "bool": "布尔值",
+    "list": "数组",
+    "dict": "对象",
+}
+_BOUNDS = {"gt": ">", "ge": ">=", "lt": "<", "le": "<="}
 
-        hint = (
-            f"\n\n💡 [系统提示] 该工具期望的正确 JSON 参数格式为:\n"
-            f"```json\n{json.dumps(props, ensure_ascii=False, indent=2)}\n```\n"
-            f"必填字段: {req}"
-        )
-        return hint
-    except Exception:
-        return ""
+
+def validation_hint(errors: list, schema: dict | None) -> str:
+    """只反馈出错的字段和约束，不回显实参、校验器异常或整份 Schema。"""
+    properties = (schema or {}).get("properties", {})
+    issues = []
+    for error in errors[:3]:
+        loc = error.get("loc") or ()
+        field = ".".join(map(str, loc))[:64] or "参数"
+        spec = properties.get(loc[0], {}) if len(loc) == 1 else {}
+        kind = error["type"]
+        ctx = error.get("ctx") or {}
+        expected = _TYPES.get(spec.get("type"))
+        if kind == "missing":
+            issue = f"缺少 {field}" + (f"（{expected}）" if expected else "")
+        elif kind in {"literal_error", "enum"} and "expected" in ctx:
+            choices = "、".join(map(str, spec.get("enum", []))) or str(ctx["expected"])
+            issue = f"{field} 可选值：{choices[:80]}"
+        elif bound := next((key for key in _BOUNDS if key in ctx), None):
+            issue = f"{field} 应 {_BOUNDS[bound]} {ctx[bound]}"
+        elif "max_length" in ctx or "min_length" in ctx:
+            limit = "max_length" if "max_length" in ctx else "min_length"
+            bound = "最多" if limit == "max_length" else "至少"
+            issue = f"{field} 长度{bound} {ctx[limit]}"
+        else:
+            expected = expected or _TYPES.get(kind.split("_")[0])
+            issue = f"{field} 应为{expected}" if expected else f"{field} 格式不符"
+        issues.append(issue)
+    if len(errors) > 3:
+        issues.append(f"另有 {len(errors) - 3} 项错误")
+    return "；".join(issues) + "。"

@@ -408,6 +408,9 @@ def stage_requirement_files(files: list[Path]) -> bool:
     )
     for name in released:
         target.get("packages", {}).pop(name, None)
+    from zhenxun.services.launcher.maintenance import protect_maintenance_commit
+
+    protect_maintenance_commit()
     before, after = original.get("packages", {}), target.get("packages", {})
     if not pending and before == after:
         save_manifest(target)

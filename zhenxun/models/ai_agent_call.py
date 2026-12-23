@@ -12,6 +12,9 @@ class AIAgentCall(Model):
     """自增id"""
     run_id = fields.CharField(32, null=True, description="运行id")
     """所属运行的id"""
+    tool_call_id = fields.TextField(null=True, description="执行器调用编号")
+    attempt_id = fields.CharField(32, null=True, description="本次调用尝试编号")
+    status = fields.CharField(16, null=True, description="工具执行状态")
     session_id = fields.CharField(255, description="会话id")
     """会话id"""
     user_id = fields.CharField(255, description="发起人")
@@ -23,8 +26,8 @@ class AIAgentCall(Model):
     arguments = fields.TextField(description="调用参数")
     """调用参数"""
     decision = fields.CharField(16, description="审批结果")
-    """审批结果：auto 自动放行，approved 批准，rejected 拒绝，timeout 超时，
-    dsh 由 DSH 执行端自行审批"""
+    """审批或执行来源：auto 自动放行，approved 批准，rejected 拒绝，timeout 超时，
+    local 普通工具，bridge 桥接工具，dsh 由 DSH 执行端自行审批"""
     approver = fields.CharField(255, null=True, description="处理人")
     """处理人"""
     result = fields.TextField(default="", description="执行结果")
@@ -39,7 +42,7 @@ class AIAgentCall(Model):
     class Meta:  # pyright: ignore [reportIncompatibleVariableOverride]
         table = "ai_agent_call"
         table_description = "AI Agent 工具调用记录"
-        indexes: ClassVar = [("created_at",)]
+        indexes: ClassVar = [("created_at",), ("run_id",)]
 
     @classmethod
     async def cleanup(cls, keep_days: int = 30) -> int:

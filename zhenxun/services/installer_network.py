@@ -1,5 +1,8 @@
 """Target-owned package sources and child-only network policy for installers."""
 
+from collections.abc import Callable
+import contextlib
+import errno
 import hashlib
 import ipaddress
 import json
@@ -9,6 +12,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from urllib.parse import urlsplit
 
 from .network_proxy import ProxyPolicyError, proxy_runtime
@@ -207,6 +212,15 @@ def source_environment():
             environment.pop(key)
     environment.update(authentication)
     environment.update(UV_DEFAULT_INDEX=index, UV_NO_CONFIG="1", UV_NO_PROGRESS="1")
+    # 缓存锁等待须短于单轮求解；网络重试交给 uv。
+    for key, default in (
+        ("UV_LOCK_TIMEOUT", 60),
+        ("UV_HTTP_TIMEOUT", 30),
+        ("UV_HTTP_CONNECT_TIMEOUT", 10),
+        ("UV_HTTP_RETRIES", 3),
+    ):
+        value = os.getenv(key, "")
+        environment[key] = value if re.fullmatch(r"[0-9]{1,5}", value) else str(default)
     if extra:
         environment["UV_INDEX"] = extra
     return environment
@@ -255,7 +269,7 @@ def project_environment():
     返回:
         dict[str, str]: 子进程环境变量
     """
-    environment = {**os.environ, "UV_NO_PROGRESS": "1"}
+    environment = {"UV_LOCK_TIMEOUT": "60", **os.environ, "UV_NO_PROGRESS": "1"}
     if sys.prefix != sys.base_prefix:
         environment["UV_PROJECT_ENVIRONMENT"] = sys.prefix
     return _apply_proxy(environment)
@@ -288,7 +302,17 @@ _ENVIRONMENT_FAILURES = tuple(
             r"|unknown option",
             "dependency_resolver_configuration",
         ),
-        (r"no space left|disk full", "dependency_disk_full"),
+        (r"no space left|disk full|os error 112\b", "dependency_disk_full"),
+        (
+            r"uv_lock_timeout|timed out .*?\block\b"
+            r"|timeout .*?(?:acquir|waiting for).*?\block\b",
+            "dependency_lock_timeout",
+        ),
+        (
+            r"os error (?:32|33)\b|being used by another process|sharing violation",
+            "dependency_file_locked",
+        ),
+        (r"os error 5\b|access is denied|permission denied", "dependency_permission"),
         (
             r"proxy authentication|\b407 proxy|\bstatus(?: code)?:? 407\b",
             "dependency_proxy_auth",
@@ -322,6 +346,142 @@ _RESOLUTION_FAILURES = tuple(
 )
 
 
+def run_dependency_tool(
+    command: list[str],
+    *,
+    stage: str,
+    env: dict[str, str],
+    cwd: Path | None = None,
+    timeout: float,
+    cancel_requested: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """限时运行依赖工具，回收已确认归属的子进程，只读取诊断末尾。"""
+    import psutil
+
+    from zhenxun.services.launcher.supervisor import launcher_log
+    from zhenxun.services.nonebot_store.dependencies import (
+        DependencyAnalysisError,
+        safe_process_error,
+    )
+    from zhenxun.utils.process_tree import kill_tree, verified_descendants
+
+    def failure(code: str) -> DependencyAnalysisError:
+        return DependencyAnalysisError(
+            code, details={"stage": stage, "timeout": timeout}
+        )
+
+    def tail(stream) -> str:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 16384))
+        return stream.read(16384).decode("utf-8", errors="replace")
+
+    # Windows 的 PIPE 读取线程会等到所有继承写端的后代退出，超时关闭也可能阻塞。
+    with contextlib.ExitStack() as streams:
+        if cancel_requested and cancel_requested():
+            raise failure("dependency_operation_interrupted")
+        try:
+            stdout = streams.enter_context(tempfile.TemporaryFile())
+            stderr = streams.enter_context(tempfile.TemporaryFile())
+        except OSError as error:
+            code = {
+                errno.ENOSPC: "dependency_disk_full",
+                errno.EACCES: "dependency_permission",
+            }.get(error.errno, "dependency_process_start_failed")
+            raise failure(code) from None
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdout=stdout,
+                stderr=stderr,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as error:
+            if cwd is not None and not cwd.is_dir():
+                code = "dependency_working_directory_missing"
+            elif isinstance(error, PermissionError):
+                code = "dependency_permission"
+            elif isinstance(error, FileNotFoundError):
+                code = "dependency_tool_unavailable"
+            else:
+                code = "dependency_process_start_failed"
+            raise DependencyAnalysisError(
+                code,
+                details={
+                    "stage": stage,
+                    "errno": error.errno,
+                    "executable": safe_process_error(command[0]),
+                },
+            ) from None
+
+        owned: dict[int, psutil.Process] = {}
+        started = time.monotonic()
+        next_notice = started + 30
+        try:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                owned[process.pid] = psutil.Process(process.pid)
+            parent = owned.get(process.pid)
+            while process.poll() is None:
+                if parent:
+                    with contextlib.suppress(psutil.NoSuchProcess):
+                        owned.update((p.pid, p) for p in verified_descendants(parent))
+                if cancel_requested and cancel_requested():
+                    raise failure("dependency_operation_interrupted")
+                now = time.monotonic()
+                remaining = started + timeout - now
+                if remaining <= 0:
+                    raise failure(f"{stage}_timeout")
+                if now >= next_notice:
+                    activity = ""
+                    if parent:
+                        with contextlib.suppress(psutil.Error, AttributeError, OSError):
+                            io = parent.io_counters()
+                            activity = (
+                                f"，累计读取 {io.read_bytes / 1048576:.1f} MiB"
+                                f"，写入 {io.write_bytes / 1048576:.1f} MiB"
+                            )
+                    launcher_log(
+                        f"依赖工具 {stage}：已运行 {now - started:.0f} 秒{activity}"
+                    )
+                    next_notice = now + 30
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=min(0.2, remaining))
+        finally:
+            children = [p for pid, p in owned.items() if pid != process.pid]
+            if children and process.returncode == 0:
+                _, children = psutil.wait_procs(children, timeout=5)
+            try:
+                alive = kill_tree(list(owned.values()))
+            except psutil.Error:
+                raise failure("dependency_tool_cleanup_unconfirmed") from None
+            finally:
+                if process.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        raise failure("dependency_tool_cleanup_unconfirmed") from None
+            if alive:
+                raise failure("dependency_tool_cleanup_unconfirmed")
+        if children and process.returncode == 0:
+            raise failure("dependency_tool_child_incomplete")
+        return subprocess.CompletedProcess(
+            command, process.returncode, tail(stdout), tail(stderr)
+        )
+
+
+def installer_failure_code(text: str) -> str | None:
+    """提取安装和预构建共用的环境错误，不把求解冲突当作网络错误。"""
+    lowered = text.lower()
+    if re.search(r"no solution found|unsatisfiable", lowered):
+        return None
+    return next(
+        (code for pattern, code in _ENVIRONMENT_FAILURES if pattern.search(lowered)),
+        None,
+    )
+
+
 def resolver_failure(text):
     """对 uv 解析失败输出分类并脱敏
 
@@ -337,11 +497,8 @@ def resolver_failure(text):
             source_build_available 是否可尝试源码构建
     """
     lowered = text.lower()
-    rules = _RESOLUTION_FAILURES
-    if not re.search(r"no solution found|unsatisfiable", lowered):
-        rules = _ENVIRONMENT_FAILURES + _RESOLUTION_FAILURES
-    code = next(
-        (code for pattern, code in rules if pattern.search(lowered)),
+    code = installer_failure_code(text) or next(
+        (code for pattern, code in _RESOLUTION_FAILURES if pattern.search(lowered)),
         "dependency_resolution_failed",
     )
     from zhenxun.services.nonebot_store.dependencies import safe_process_error

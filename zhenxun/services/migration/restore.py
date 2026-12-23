@@ -15,6 +15,7 @@ import zipfile
 
 from . import policy
 from . import state as tasks
+from .paths import io_path
 
 STATE_DIR = tasks.ROOT
 REQUEST = tasks.REQUEST
@@ -129,6 +130,7 @@ def status(operation_id: str | None = None) -> dict:
     if request is None:
         return {"state": "idle"}
     report = request.get("dependencies") or {}
+    remaining = _supplement_items(request)
     if report.get("revision"):
         request["dependencies"] = {
             **report,
@@ -152,6 +154,13 @@ def status(operation_id: str | None = None) -> dict:
                 "dependencies",
                 "report",
                 "unrestorable_files",
+                "omissions",
+                "skip_all",
+                "excluded_tables",
+                "associations",
+                "file_counts",
+                "selected_count",
+                "source_skipped_files",
                 "error",
                 "error_code",
                 "error_detail",
@@ -178,6 +187,9 @@ def status(operation_id: str | None = None) -> dict:
             }
         },
         "historical_result": request.get("record_version") != 2,
+        "supplement_of": (request.get("supplement") or {}).get("parent"),
+        "remaining": remaining,
+        "password_required": bool(remaining and request.get("archive_password_digest")),
         "cancel_requested": tasks.cancellation_requested(request)
         if request.get("record_version") == 2
         else False,
@@ -242,7 +254,7 @@ def inspect(path: Path, password: str | None = None) -> dict:
     from .preflight import archive_check
 
     try:
-        archive_check(path, password)
+        ignored = archive_check(path, password)
     except (RuntimeError, OSError, zipfile.BadZipFile) as error:
         raise backup.BackupError(str(error)) from error
     manifest = backup.read_manifest(path, password)
@@ -254,6 +266,11 @@ def inspect(path: Path, password: str | None = None) -> dict:
     current = f"{sys.platform}-{platform.machine()}".lower()
     if saved["platform"] != current:
         warnings.append(f"备份来自 {saved['platform']}，部分依赖可能需要重新解析")
+    if ignored:
+        warnings.append(
+            f"将跳过 {ignored} 个原机运行文件，不覆盖本机环境。"
+            "如需使用托管 DSH SDK，请在目标机器上检查安装状态。"
+        )
     if skipped := manifest["unrestorable_files"]:
         names = "、".join(name.removeprefix("files/") for name in skipped[:5])
         warnings.append(
@@ -446,6 +463,26 @@ async def retry_preparation(
             )
         ):
             raise RestoreError("migration_operation_input_changed")
+    preparation_state = request.get("preparation") or {}
+    decision = (inputs or {}).get("decision")
+    issue = preparation_state.get("issue")
+    issues = preparation_state.get("issues") or ([issue] if issue else [])
+    selected_items = []
+    if decision or issues:
+        if (
+            not issues
+            or preparation_state.get("phase") != "waiting_decision"
+            or decision not in {"retry", "skip", "skip_all", "skip_selected"}
+            or (inputs or {}).get("decision_revision") != request["revision"]
+            or tasks.cancellation_requested(request)
+        ):
+            raise RestoreError("待处理项已变化，请刷新恢复进度后重试")
+        if decision == "skip_selected":
+            selected_items = policy.select_items(issues, inputs.get("indices") or [])
+        elif decision in {"skip", "skip_all"}:
+            if not issue:
+                raise RestoreError("请在批量预检中选择需要跳过的项目")
+            selected_items = [issue]
     if operation_id in _tasks:
         return status(operation_id)
     if password is not None and request.get("archive_password_digest") not in {
@@ -458,7 +495,15 @@ async def retry_preparation(
     ) and confirmation != request["preparation"].get("impact_digest"):
         raise RestoreError("migration_impact_confirmation_required")
     return await _accepted(
-        request, lambda: preparation.run(request, password, restart, confirmation)
+        request,
+        lambda: preparation.run(
+            request,
+            password,
+            restart,
+            confirmation,
+            decision=decision,
+            selected_items=selected_items,
+        ),
     )
 
 
@@ -477,14 +522,88 @@ async def cancel_preparation(operation_id: str) -> None:
 
     task = _tasks.get(operation_id)
     if task:
+        current = tasks.load(operation_id)
+        if not current or current["state"] != "preparing":
+            return
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        return
+        if _tasks.get(operation_id) is task:
+            _tasks.pop(operation_id)
+        if not task.cancelled():
+            return
     request = tasks.load(operation_id)
     if request and request["state"] == "preparing":
         with tasks.owned(request):
             preparation.claim(request)
             await preparation.cancel(request)
+
+
+def _supplement_items(request: dict) -> list[dict]:
+    if request.get("record_version") != 2 or request.get("kind") != "restore":
+        return []
+    if request.get("state") == "done_partial" and request.get("verification_confirmed"):
+        return policy.remaining(request)
+    if request.get("state") in {"canceled", "rolled_back", "failed"}:
+        scope = request.get("supplement") or {}
+        return scope.get("items", []) + scope.get("deferred", [])
+    return []
+
+
+async def request_supplement(
+    parent: str,
+    operation_id: str,
+    indices: list[int],
+    password: str | None,
+    restart: Restart | None = None,
+) -> dict:
+    """从上次终态记录重建受限范围；不信任浏览器提供的备份路径和目标。"""
+    from . import backup
+
+    previous = tasks.load()
+    if not previous or previous.get("operation_id") != parent:
+        raise RestoreError("恢复记录已更新，请刷新后重新选择")
+    available = _supplement_items(previous)
+    selected = policy.select_items(available, indices)
+    chosen = set(indices)
+    identity = (previous.get("supplement") or {}).get("identity") or previous.get(
+        "target_identity"
+    )
+    if (
+        not identity
+        or not previous.get("archive_digest")
+        or previous.get("db_url") != _current_db_url()
+    ):
+        raise RestoreError("原备份或当前数据库与上次任务不一致")
+    if (
+        previous.get("archive_password_digest")
+        and sha256((password or "").encode()).hexdigest()
+        != previous["archive_password_digest"]
+    ):
+        raise RestoreError("请提供原备份的正确密码")
+    files = {item["kind"] for item in selected} & {"data", "resources"}
+    tables = {table for item in selected for table in item.get("tables", [])}
+    if any(
+        item["kind"] == "plugin" and "tables" not in item for item in selected
+    ) and previous.get("excluded_tables"):
+        raise RestoreError("旧任务缺少插件与表的对应关系，请改用按表恢复")
+    return await request_restore(
+        backup.backup_path(previous["name"]),
+        password,
+        sorted(files),
+        restart=restart,
+        operation_id=operation_id,
+        restore_mode="replace_tables",
+        included_tables=sorted(tables),
+        source_binding=previous.get("source_binding"),
+        batch_preflight=True,
+        supplement={
+            "parent": parent,
+            "identity": identity,
+            "digest": previous["archive_digest"],
+            "items": selected,
+            "deferred": [item for i, item in enumerate(available) if i not in chosen],
+        },
+    )
 
 
 async def request_restore(
@@ -501,6 +620,8 @@ async def request_restore(
     included_tables: list[str] | None = None,
     source_binding: str | None = None,
     setup_account: dict | None = None,
+    batch_preflight: bool = False,
+    supplement: dict | None = None,
 ) -> dict:
     """占位并准备恢复，完成停写后的最终快照才允许 launcher 应用"""
     from . import preparation
@@ -512,7 +633,7 @@ async def request_restore(
     if included_tables is not None:
         if (
             not isinstance(included_tables, list)
-            or not included_tables
+            or (not included_tables and not supplement)
             or any(not isinstance(name, str) or not name for name in included_tables)
         ):
             raise RestoreError("migration_included_tables_invalid")
@@ -541,6 +662,8 @@ async def request_restore(
             "password_hash": await asyncio.to_thread(hash_password, password_value),
         }
     options = {
+        **({"supplement": supplement} if supplement else {}),
+        **({"batch_preflight": True} if batch_preflight else {}),
         "restore_mode": restore_mode,
         "backup_before_replace": backup_before_replace,
         "included_tables": included_tables,
@@ -567,6 +690,7 @@ async def request_restore(
             "name": path.name,
             "archive_path": str(path.resolve()),
             "archive_stat": [stat.st_size, stat.st_mtime_ns],
+            "archive_digest": (supplement or {}).get("digest"),
             "archive_password_digest": (
                 sha256(password.encode()).hexdigest() if password else None
             ),
@@ -840,12 +964,16 @@ def _write_files(request: dict, root: Path, files: tasks.Files) -> None:
     local = {
         path.name: dotenv_values(path) for path in root.glob(".env*") if path.is_file()
     }
-    source = package / "files"
+    source = io_path(package / "files")
+    scope = policy.Choices(request)
+    progress = tasks.progress_writer(request, "applying")
+    count = 0
     if source.is_dir():
         for path in sorted(source.rglob("*")):
             relative = path.relative_to(source).as_posix()
             if (
                 not path.is_file()
+                or scope.omitted(relative)
                 or backup.category_for(relative) not in request["categories"]
             ):
                 continue
@@ -854,7 +982,12 @@ def _write_files(request: dict, root: Path, files: tasks.Files) -> None:
                 candidate = staged / relative
                 shutil.copy2(path, candidate)
                 _keep_local_keys(candidate, local[relative])
-            files.write(relative, candidate)
+            files.write(relative, candidate, create_only=bool(scope.supplement))
+            count += 1
+            if "file_counts" in request:
+                progress(relative, count, sum(request["file_counts"].values()))
+    if scope.supplement:
+        return
     if "plugins" in request["categories"]:
         saved = json.loads((package / backup.DEPENDENCIES).read_text("utf-8"))
         receipts = read_json_locked(root / RECEIPT_FILE, {}, strict=True)
@@ -966,7 +1099,7 @@ def _apply(request: dict, root: Path) -> None:
     _save(request, state="applying", original_modified=True)
     try:
         _write_files(request, root, files)
-        _save(request, state="importing")
+        _save(request, state="importing", progress=None)
     except Exception as error:
         _save(request, error=_message(error), error_code=getattr(error, "code", None))
         try:
@@ -1054,7 +1187,7 @@ def bind_worker(startup_id: str) -> None:
         _old_worker_exited(request)
         canceled = tasks.cancellation_requested(request)
         preparation = request.get("preparation", {})
-        if canceled or preparation.get("phase") != "blocked":
+        if canceled or not preparation.get("retryable"):
             preparation = {
                 **preparation,
                 "phase": "cleanup_pending" if canceled else "interrupted",
@@ -1541,7 +1674,20 @@ def settle_commit(request: dict) -> None:
             for item in storage.settled_transactions()
         ):
             raise RestoreError("migration_dependency_commit_unconfirmed")
-    partial = bool((request.get("report") or {}).get("skipped_tables"))
+    dependencies = request.get("dependencies") or {}
+    partial = any(
+        (
+            (request.get("supplement") or {}).get("deferred"),
+            (request.get("report") or {}).get("skipped_tables"),
+            request.get("omissions"),
+            request.get("excluded_tables"),
+            request.get("unrestorable_files"),
+            request.get("source_skipped_files"),
+            dependencies.get("skipped_plugins"),
+            dependencies.get("skipped_requirements"),
+            dependencies.get("unsupported_requirements"),
+        )
+    )
     cleanup(request)
     tasks.finish(
         request,
@@ -1626,7 +1772,7 @@ def _remove_materials(request: dict) -> None:
     """移除已结算的解压与回滚材料。"""
     for path in _cleanup_paths(request):
         if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
+            shutil.rmtree(io_path(path))
         else:
             path.unlink(missing_ok=True)
 
@@ -1821,7 +1967,7 @@ async def import_pending() -> None:
                 selected = (
                     included & set(table_manifest)
                     if included is not None
-                    else set(table_manifest) - set(request.get("excluded_tables") or [])
+                    else policy.selected_tables(request, table_manifest)
                 )
                 revision = {
                     name: value for name, value in revision.items() if name in selected
@@ -1829,12 +1975,15 @@ async def import_pending() -> None:
             report = await data.import_data(
                 source,
                 Tortoise.get_connection("default"),
+                progress=tasks.progress_writer(request, "importing"),
                 replace=bool(
                     policy.original_snapshot(request) and request["kind"] == "restore"
                 ),
                 restore_mode=(
                     "replace_tables"
                     if rollback
+                    else "empty"
+                    if request.get("supplement")
                     else policy.mode(request)
                     if request.get("restore_mode")
                     else None
@@ -1846,6 +1995,7 @@ async def import_pending() -> None:
                 else request["target_identity"],
                 expected_revision=revision,
                 strict_tables=True,
+                supplement=bool(request.get("supplement") and not rollback),
                 excluded_tables=set(request.get("excluded_tables") or [])
                 if not rollback
                 else set(),
@@ -1911,15 +2061,13 @@ async def _prepare_target(client, request: dict) -> None:
     if request.get("target_cleared") or request.get("target_prepared"):
         return
     package, rollback = _paths(request)
-    validated = preflight.validate_data(package / "database", client)
+    validated = preflight.validate_data(package / "database", client, request)
     selected = policy.selected_tables(request, validated["manifest"]["tables"])
     models = {data._table_key(model): model for model in data._models()}
     unavailable = selected - models.keys()
-    excluded = selected & set(request.get("excluded_tables") or [])
-    if unavailable or excluded:
+    if unavailable:
         raise RestoreError(
-            "migration_restore_models_unavailable:"
-            + ",".join(sorted(unavailable | excluded))
+            "migration_restore_models_unavailable:" + ",".join(sorted(unavailable))
         )
     if policy.mode(request).startswith("merge_"):
         from . import merge
@@ -2025,6 +2173,13 @@ async def prepare_schema(client) -> bool:
     from . import data, data_guard, target
 
     with tasks.owned(request):
+        if (
+            request.get("supplement")
+            and not request.get("selected_count")
+            and not (request.get("dependencies") or {}).get("staged")
+        ):
+            await data_guard.require_same(client, request["target_identity"])
+            return True
         if request["state"] == "importing" and not request.get("import_started"):
             await _prepare_target(client, request)
         if (

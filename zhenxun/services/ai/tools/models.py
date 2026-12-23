@@ -4,7 +4,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,6 +28,43 @@ class ToolResult(BaseModel):
     """外部操作可能已经执行，不能按普通失败重放。"""
     reused: bool = False
     """返回本轮已经完成的操作结果，没有再次执行。"""
+    outcome: Literal["partial", "skipped", "cancelled"] | None = None
+    """补充执行状态，不改变模型侧的错误与重试语义。"""
+
+    @property
+    def status(self) -> str:
+        """统一工具事件和审计记录的显示状态。"""
+        if self.outcome == "skipped":
+            return "skipped"
+        if self.uncertain:
+            return "unknown"
+        if self.reused and not self.is_error:
+            return "reused"
+        if self.outcome:
+            return self.outcome
+        return "failed" if self.is_error else "completed"
+
+    def error_text(self, text: str) -> str:
+        """两个执行器共用简短的错误前缀，不重复追加。"""
+        label = {
+            "unknown": "结果未确认",
+            "skipped": "未执行",
+            "partial": "部分成功",
+            "cancelled": "已取消",
+        }.get(self.status, "未完成")
+        if text.startswith(f"{label}："):
+            return text
+        return f"{label}：{text}" if text.strip() else label
+
+    @classmethod
+    def cancelled(cls, uncertain: bool) -> "ToolResult":
+        """取消写操作不代表外部操作已撤销。"""
+        return cls(
+            output="工具调用已取消，外部操作结果待核查。"
+            if uncertain
+            else "工具调用已取消。",
+            outcome="cancelled",
+        ).as_error(False, uncertain=uncertain)
 
     def add_notice(self, notice: str) -> None:
         """附加工具状态提示，保留图文片段和结构化字段。"""
@@ -45,9 +82,9 @@ class ToolResult(BaseModel):
     def as_error(
         self, is_retryable: bool = True, *, uncertain: bool = False
     ) -> "ToolResult":
-        """链式方法：标记此结果为错误，并引导大模型在下一轮进行重试自愈"""
+        """标记失败；外部操作结果未确认时不得重试。"""
         self.is_error = True
-        self.is_retryable = is_retryable
+        self.is_retryable = is_retryable and not uncertain
         self.uncertain = uncertain
         return self
 

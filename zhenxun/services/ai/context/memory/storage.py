@@ -23,6 +23,7 @@ from zhenxun.services.ai.core.messages import (
     UserMessage,
     VideoPart,
 )
+from zhenxun.services.ai.core.templates import strip_group_background
 from zhenxun.utils.pydantic_compat import TypeAdapter, model_copy, model_dump
 from zhenxun.utils.time_utils import TimeUtils
 
@@ -192,12 +193,26 @@ class DBMessageSerializer:
 
 
 def visible_messages(messages: list[LLMMessage]) -> list[LLMMessage]:
-    """读取已结算对话，只把平台确认的正文作为最终回复。"""
+    """读取已结算对话，排除当轮群背景，只把平台确认的正文作为最终回复。"""
     out = []
     for msg in messages:
         meta = msg.metadata or {}
         if meta.get("chat_run"):
-            if not meta.get("chat_settled") or not meta.get("chat_visible"):
+            if not meta.get("chat_settled"):
+                continue
+            # 仅在模型读历史时补入中断收据，不把它伪装成已发给用户的正文。
+            if meta.get("chat_final") and (
+                failure := meta.get("tool_delivery_failure")
+            ):
+                note = TextPart(
+                    text=f"\n[平台记录：已调用发送工具。{failure}未自动补发。]"
+                )
+                parts = list(msg.content) if meta.get("chat_visible") else []
+                msg = model_copy(
+                    msg, update={"content": [*parts, note], "metadata": dict(meta)}
+                )
+                msg.token_cost = None
+            elif not meta.get("chat_visible"):
                 continue
             if msg.role == "assistant" and not meta.get("chat_final"):
                 msg = model_copy(
@@ -210,6 +225,19 @@ def visible_messages(messages: list[LLMMessage]) -> list[LLMMessage]:
                 )
                 if not msg.content:
                     continue
+        if msg.role == "user" and meta.get("background_claim") and msg.content:
+            first = msg.content[0]
+            if (
+                isinstance(first, TextPart)
+                and (text := strip_group_background(first.text)) != first.text
+            ):
+                parts = list(msg.content[1:])
+                if text:
+                    parts.insert(0, model_copy(first, update={"text": text}))
+                if not parts:
+                    continue
+                msg = model_copy(msg, update={"content": parts, "metadata": dict(meta)})
+                msg.token_cost = None
         out.append(msg)
     return out
 
@@ -227,29 +255,26 @@ def _settled_message(msg: LLMMessage, run_id: str, revision: int, delivery: dict
     content = msg.content
     if meta.get("chat_final"):
         content = [TextPart(text=delivery.get("text", ""))]
+        if failure := delivery.get("tool_delivery_failure"):
+            meta["tool_delivery_failure"] = failure
         meta.pop("token_cost", None)
     return model_copy(msg, update={"metadata": meta, "content": content})
 
 
 def _delivered_fallback(messages, run_id, revision, delivery):
-    """生成失败后若兜底已经送达，为该轮补入确认正文。"""
+    """没有最终回复时保留已确认正文及只读的工具投递状态。"""
     related = [m for m in messages if (m.metadata or {}).get("chat_run") == run_id]
     if (
-        not delivery.get("text")
+        not (delivery.get("text") or delivery.get("tool_delivery_failure"))
         or not related
         or any((m.metadata or {}).get("chat_final") for m in related)
     ):
         return None
-    return AssistantMessage(
-        content=[TextPart(text=delivery["text"])],
-        metadata={
-            **(related[0].metadata or {}),
-            "chat_final": True,
-            "chat_settled": True,
-            "chat_visible": True,
-            "chat_revision": revision,
-            "delivery": delivery.get("status", "unknown"),
-        },
+    return _settled_message(
+        AssistantMessage(metadata={**(related[0].metadata or {}), "chat_final": True}),
+        run_id,
+        revision,
+        delivery,
     )
 
 

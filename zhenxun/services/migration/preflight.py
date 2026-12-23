@@ -12,6 +12,7 @@ import sys
 
 from . import policy
 from . import state as tasks
+from .paths import io_path
 
 
 def digest(value) -> str:
@@ -27,6 +28,7 @@ def file_digest(path: Path) -> str:
 
 def tree_digest(path: Path) -> str:
     """绑定任务私有制品内容，不依赖文件时间或工作目录。"""
+    path = io_path(path)
     return digest(
         {
             item.relative_to(path).as_posix(): file_digest(item)
@@ -63,12 +65,15 @@ def environment() -> str:
     )
 
 
-def archive_check(path: Path, password: str | None) -> None:
-    """只读核验归档路径、重复成员及暂存空间，不解压或执行包内代码。"""
+def archive_check(
+    path: Path, password: str | None, choices: policy.Choices | None = None
+) -> int:
+    """核验路径、重复成员及暂存空间，返回无需落盘的文件数。"""
     from . import backup
 
     seen = set()
     required = 0
+    ignored = 0
     with backup._open(path, "r", password) as archive:
         for info in archive.infolist():
             relative = PurePosixPath(info.filename)
@@ -84,15 +89,21 @@ def archive_check(path: Path, password: str | None) -> None:
             if normalized in seen:
                 raise RuntimeError("migration_archive_duplicate_path:" + info.filename)
             seen.add(normalized)
+            if info.is_dir():
+                continue
+            if not backup.stage_member(relative, choices):
+                ignored += 1
+                continue
             required += info.file_size
     directory = tasks.ROOT
     while not directory.exists():
         directory = directory.parent
     if shutil.disk_usage(directory).free < required:
         raise RuntimeError("migration_staging_space_insufficient")
+    return ignored
 
 
-def validate_data(directory: Path, db=None) -> dict:
+def validate_data(directory: Path, db=None, request: dict | None = None) -> dict:
     """逐行检查备份结构和已知字段转换，未知插件模型留到受控验证。"""
     from . import data
 
@@ -102,6 +113,7 @@ def validate_data(directory: Path, db=None) -> dict:
     ):
         raise RuntimeError("migration_database_manifest_invalid")
     models = {data._table_key(model): model for model in data._models()}
+    selected = policy.selected_tables(request or {}, manifest["tables"])
     deferred, maxima = [], {}
     for name, table in manifest["tables"].items():
         if (
@@ -120,7 +132,7 @@ def validate_data(directory: Path, db=None) -> dict:
             or table["rows"] < 0
         ):
             raise RuntimeError("migration_table_manifest_invalid:" + name)
-        model = models.get(name)
+        model = models.get(name) if name in selected else None
         executor = db.executor_class(model=model, db=db) if db and model else None
         converters = {}
         to_db = data.column_converters(executor) if executor else {}
@@ -134,7 +146,7 @@ def validate_data(directory: Path, db=None) -> dict:
                     converters[field] = data._decoder(definition)
                 else:
                     data._default(model, field)
-        else:
+        elif name in selected:
             deferred.append(name)
         count, seen, maximum = 0, set(), None
         with (directory / (name + ".jsonl")).open(encoding="utf-8") as stream:
@@ -174,37 +186,96 @@ def validate_data(directory: Path, db=None) -> dict:
     return {"manifest": manifest, "deferred": deferred, "maxima": maxima}
 
 
-def files_check(request: dict, package: Path) -> dict:
+def files_check(
+    request: dict, package: Path, choices: policy.Choices | None = None, progress=None
+) -> dict:
     """检查计划覆盖的目标、祖先目录及空间；不试写正式目录。"""
     from . import backup, restore
 
     root = tasks.mutation.INSTANCE_ROOT
     journal = tasks.Files(root, package.parent / "rollback")
-    targets = {restore._environment_file(root): 0}
+    scope = choices or policy.Choices(request)
+    targets = {} if scope.supplement else {restore._environment_file(root): 0}
     if request.get("setup_account"):
         targets.update({"data/config.yaml": 0, "data/configs/plugins2config.yaml": 0})
-    for item in (package / "files").rglob("*"):
+    categories = {}
+    source = io_path(package / "files")
+    for item in source.rglob("*"):
         if item.is_file():
-            relative = item.relative_to(package / "files").as_posix()
-            if backup.category_for(relative) in request["categories"]:
+            relative = item.relative_to(source).as_posix()
+            category = backup.category_for(relative)
+            if category in request["categories"] and not scope.omitted(relative):
                 targets[relative] = item.stat().st_size
+                categories[relative] = category
     result, required = {}, 0
-    for relative, size in targets.items():
+    for index, (relative, size) in enumerate(targets.items(), 1):
+        if progress:
+            progress(relative, index, len(targets))
         target = journal.target(relative)
-        if target.exists() and not target.is_file():
-            raise RuntimeError("migration_target_not_file:" + relative)
-        parent = target.parent
-        while not parent.exists():
-            parent = parent.parent
-        if not parent.is_dir() or not os.access(parent, os.W_OK):
-            raise RuntimeError("migration_target_directory_unwritable:" + relative)
-        if target.exists() and not os.access(target, os.W_OK):
-            raise RuntimeError("migration_target_file_unwritable:" + relative)
-        result[relative] = tasks.Files.digest(target)
-        required += size + (target.stat().st_size if target.exists() else 0)
+        try:
+            if scope.supplement and target.exists():
+                raise RuntimeError("migration_supplement_file_exists:" + relative)
+            if target.exists() and not target.is_file():
+                raise RuntimeError("migration_target_not_file:" + relative)
+            parent = target.parent
+            while not parent.exists():
+                parent = parent.parent
+            if not parent.is_dir() or not os.access(parent, os.W_OK):
+                raise RuntimeError("migration_target_directory_unwritable:" + relative)
+            if target.exists() and not os.access(target, os.W_OK):
+                raise RuntimeError("migration_target_file_unwritable:" + relative)
+            digest_value = tasks.Files.digest(target)
+            required += size + (target.stat().st_size if target.exists() else 0)
+        except (RuntimeError, PermissionError) as error:
+            if choices is None:
+                raise
+            reasons = {
+                "migration_supplement_file_exists": "已有同名文件，不覆盖",
+                "migration_target_not_file": "目标路径已被目录占用",
+                "migration_target_directory_unwritable": "目标目录不可写",
+                "migration_target_file_unwritable": "文件只读或被占用",
+            }
+            category = categories.get(relative)
+            reason = (
+                "目标文件无权访问"
+                if isinstance(error, PermissionError)
+                else reasons.get(str(error).partition(":")[0])
+            )
+            if not reason or category not in {"data", "resources"}:
+                raise
+            choices.skip(category, relative, reason)
+            continue
+        result[relative] = digest_value
+        if category := categories.get(relative):
+            scope.counts[category] = scope.counts.get(category, 0) + 1
     if shutil.disk_usage(root).free < required:
         raise RuntimeError("migration_target_space_insufficient")
     return result
+
+
+async def occupied_tables(request: dict, tables: set[str]) -> set[str]:
+    """在生成依赖候选前识别无法安全补回的插件表，切换和导入时仍须复核。"""
+    from . import data
+    from . import data_guard as guard
+
+    client = await data.open_client(request["db_url"], "zx_supplement", read_only=True)
+    try:
+        identity = await guard.require_same(client, request["supplement"]["identity"])
+        present = await guard.table_names(client)
+        occupied = set()
+        for table in tables:
+            schema, name = (
+                table.rsplit(".", 1)
+                if identity["engine"] == "postgres" and "." in table
+                else (identity.get("schema"), table)
+            )
+            if (schema, name) in present and await guard.has_business_rows(
+                client, schema, name
+            ):
+                occupied.add(table)
+        return occupied
+    finally:
+        await client.close()
 
 
 async def database_check(request: dict, package: Path | None = None) -> dict:
@@ -220,6 +291,8 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
     if policy.target_backup(request):
         native_backup.tools_for(endpoint)
     if endpoint.engine == "sqlite" and not Path(endpoint.database).exists():
+        if request.get("supplement"):
+            raise RuntimeError("补充恢复的目标数据库已不存在")
         return {
             "identity": {
                 "engine": "sqlite",
@@ -232,11 +305,15 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
         }
     client = await data.open_client(request["db_url"], "zx_preflight", read_only=True)
     try:
-        identity = await guard.identity(client)
+        identity = await guard.require_same(
+            client, (request.get("supplement") or {}).get("identity")
+        )
         existing = await guard.table_names(client)
         models = data._models()
         model_map = {data._table_key(model): model for model in models}
-        validated = validate_data(package / "database", client) if package else None
+        validated = (
+            validate_data(package / "database", client, request) if package else None
+        )
         tables = (
             set(validated["manifest"]["tables"])
             if validated
@@ -266,6 +343,12 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
                 client, backup=policy.target_backup(request)
             )
         for schema, name in sorted(existing & selected, key=str):
+            if request.get("supplement") and await guard.has_business_rows(
+                client, schema, name
+            ):
+                raise RuntimeError(
+                    f"表 {name} 已有数据，不能补充覆盖。请改用按表合并。"
+                )
             if client.capabilities.dialect == "sqlite":
                 definition = await client.execute_query_dict(
                     "SELECT type,name,sql FROM sqlite_master WHERE tbl_name=?"

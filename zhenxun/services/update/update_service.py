@@ -2493,39 +2493,43 @@ def _restore_bot_update(backup: Path, *, skip_dependency_sync: bool = False) -> 
 def _run_update_uv(root: Path, *args: str, timeout: int) -> None:
     """使用当前项目的安装策略，只向控制台和更新任务返回分类错误码。"""
     from zhenxun.services.installer_network import (
+        installer_failure_code,
         project_environment,
         resolver_failure,
+        run_dependency_tool,
         uv_executable,
     )
     from zhenxun.services.network_proxy import ProxyPolicyError
+    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
 
     uv = uv_executable()
     if uv is None:
         raise UpdateServiceError("dependency_tool_unavailable")
     try:
-        result = subprocess.run(
+        result = run_dependency_tool(
             [uv, *args],
             cwd=root,
-            capture_output=True,
+            stage="dependency",
             timeout=timeout,
-            check=False,
             env=project_environment(),
         )
     except ProxyPolicyError:
         raise UpdateServiceError("dependency_proxy") from None
-    except subprocess.TimeoutExpired:
-        raise UpdateServiceError("dependency_timeout") from None
+    except DependencyAnalysisError as error:
+        raise UpdateServiceError(error.code) from None
     except OSError:
         raise UpdateServiceError("dependency_tool_unavailable") from None
     if not result.returncode:
         return
-    text = result.stderr.decode("utf-8", errors="replace")
+    text = result.stderr or result.stdout
     if "lockfile" in text.lower() and "needs to be updated" in text.lower():
         raise UpdateServiceError("dependency_lock_stale")
     if "incompatible with the project's python requirement" in text.lower():
         raise UpdateServiceError("dependency_python")
     if args[0] == "lock":
-        raise UpdateServiceError("dependency_lock_unverified")
+        raise UpdateServiceError(
+            installer_failure_code(text) or "dependency_lock_unverified"
+        )
     code = resolver_failure(text)["code"]
     if code == "dependency_resolution_failed":
         code = "dependency_sync_failed"

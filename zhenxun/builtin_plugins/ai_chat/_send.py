@@ -31,7 +31,7 @@ from ._reply import (
     quote_reply,
 )
 from ._safety import Safety, prune
-from ._tools import GroupHistory, _message_id
+from ._tools import MEMBER_QUERY_FAILED, GroupHistory, _message_id
 
 SEND_MAX_MESSAGES = 5
 """send_message 单次最多条数"""
@@ -121,8 +121,9 @@ class Scene:
                     return ToolResult(output="插话已让位，不要补发。").as_error(False)
                 return ToolResult(output="请只引用本轮可用的目标消息。").as_error()
             return message_id
-        if await GroupHistory.message(self.bot, self.group_id, message_id) is None:
-            return ToolResult(output="只能引用当前群里的消息。").as_error()
+        found = await GroupHistory.message(self.bot, self.group_id, message_id)
+        if isinstance(found, ToolResult):
+            return ToolResult(output=f"无法引用：{found.output}").as_error()
         index = ChatBuffer.quote_ref(self.bot.self_id, self.group_id, message_id)
         if not index:
             return ToolResult(output="无法确认该消息的引用索引，未发送。").as_error(
@@ -130,26 +131,13 @@ class Scene:
             )
         return index
 
-    async def is_member(self, user_id: str) -> bool:
-        """判断用户是否为当前群成员（仅 OneBot V11 群聊）
-
-        参数:
-            user_id: QQ 号
-
-        返回:
-            bool: 是否为本群成员
-        """
+    async def member_error(self, user_id: str) -> str | None:
+        """返回无法核验指定互动对象的原因，核验通过时为空。"""
         if not self.group_id or not user_id.isdigit() or not self.group_id.isdigit():
-            return False
-        try:
-            await self.bot.call_api(
-                "get_group_member_info",
-                group_id=int(self.group_id),
-                user_id=int(user_id),
-            )
-        except Exception:
-            return False
-        return True
+            return "请指定本群成员的 QQ 号。"
+        if await GroupHistory.protocol_member(self.bot, self.group_id, user_id) is None:
+            return MEMBER_QUERY_FAILED
+        return None
 
     def note(self, text: str) -> None:
         """在群聊缓冲中记一条 Bot 的动作
@@ -249,11 +237,13 @@ class ReplyCompletion:
         )
         self.epoch = 0
         self.closed = False
+        self.poke_attempted = False
 
     def new_input(self) -> None:
         """已消费的新用户输入拥有独立的答复段。"""
         self.epoch += 1
         self.closed = False
+        self.poke_attempted = False
 
     async def correction_prompt(self, context: RunContext, text: str) -> str | None:
         """仅为未执行工具、未尝试投递的定向根请求提供一次静默纠正。"""
@@ -344,7 +334,7 @@ class ReplyCompletion:
             return "子任务尚未结束，请等待结果后再结束答复。"
         return None
 
-    def finish(self, context: RunContext) -> ToolResult:
+    def finish(self, context: RunContext, accepted: int = 0) -> ToolResult:
         """仅依据当前输入段的成功投递记录关闭自动转发。"""
         from ._reply import delivery_record
 
@@ -379,10 +369,46 @@ class ReplyCompletion:
             output={
                 "delivery_status": "partial" if note else "accepted",
                 "reply_state": "closed",
-                "accepted_count": len(entries),
+                "accepted_count": accepted,
+                "accepted_total": len(entries),
                 **({"note": note} if note else {}),
             },
+            outcome="partial" if note else None,
             reused=reused,
+        )
+
+    def progress(
+        self,
+        context: RunContext,
+        accepted: int,
+        *,
+        media: str = "",
+        note: str = "",
+        partial: bool = False,
+    ) -> ToolResult:
+        """回报本次新增的确认数，不替模型决定媒体之后是否还有正文。"""
+        available = context.state.get("_available_tool_names", ())
+        disabled = context.state.get("_disabled_tools", ())
+        if context.run.parent_run_id:
+            next_step = "结果交给父任务，由父任务结束答复。"
+        elif "finish_reply" in available and "finish_reply" not in disabled:
+            next_step = (
+                "只需媒体就调用 finish_reply，不加说明；还要回答则直接补充正文。"
+                if media
+                else "还有内容请继续，已答完就调用 finish_reply。"
+            )
+        else:
+            next_step = "只补充尚未回答的内容。"
+        return ToolResult(
+            output={
+                "delivery_status": "partial" if partial else "accepted",
+                "reply_state": "open",
+                "accepted_count": accepted,
+                **({"media": media} if media else {}),
+                "note": note + "已确认的内容不要重复发送。" + next_step,
+            },
+            outcome="partial" if partial else None,
+            reused=not accepted and not partial,
         )
 
     async def search_hint(self, context: RunContext, hint: str) -> None:
@@ -548,7 +574,7 @@ class QQSendToolkit(BaseToolkit):
         if (
             not scene
             or not scene.numeric_qq
-            or (context and context.run.source == "task")
+            or (context and context.run.source in {"task", "interject"})
         ):
             payload.tools = [t for t in payload.tools if t.name != "poke"]
         if send_enabled:
@@ -574,7 +600,8 @@ class QQSendToolkit(BaseToolkit):
                     continue
                 definition = await item.get_definition(context)
                 definition.description = (
-                    f"向当前会话发送 1 到 5 条文字，每条最多 500 字。{address}{purpose}"
+                    f"向当前会话发送文字，每条最多 500 字。一次传 1 到 5 条，"
+                    f"按数组顺序分别发送。{address}{purpose}"
                 )
                 props = dict(definition.parameters.get("properties", {}))
                 if not mention:
@@ -584,16 +611,17 @@ class QQSendToolkit(BaseToolkit):
                 if child:
                     props["purpose"] = {"type": "string", "enum": ["progress"]}
                 definition.parameters = {**definition.parameters, "properties": props}
-            instructions = (
-                "## QQ 发送工具\n需要中途发言或分段连发时用 send_message。"
-                + address
-                + purpose
+            usage = "实际 @、分条或中途发言" if mention else "分条或中途发言"
+            payload.instruction_builders.append(
+                lambda names: [f"普通答复直接输出，{usage}用 send_message。"]
+                if "send_message" in names
+                else []
             )
             payload.instruction_builders.append(
-                lambda names: [instructions] if "send_message" in names else []
-            )
-            payload.instruction_builders.append(
-                lambda names: ["poke 可戳一戳对方，不代替正常答复。"]
+                lambda names: [
+                    "对方请你戳一下就调用 poke，默认戳说话人。玩笑时可偶尔回戳，"
+                    "认真问答、转述或翻译不主动戳。戳后自然接话，不必播报动作。"
+                ]
                 if "poke" in names
                 else []
             )
@@ -673,14 +701,17 @@ class QQSendToolkit(BaseToolkit):
             )
             if result.status != "sent":
                 media_issue(context, "语音", result.error or "未确认送达")
+                if result.uncertain:
+                    return ToolResult(output="语音投递未确认。").as_error(
+                        False, uncertain=True
+                    )
                 return ToolResult(output="语音发送未成功，请改用文字回复。").as_error(
-                    False, uncertain=result.uncertain
+                    False
                 )
             media_issue(context, "语音", None)
             note = "表情标记不属于朗读正文，未发表情。" if marker is not None else ""
-            return ToolResult(
-                output="语音已发送，无需用文字重复相同内容。" + note,
-                reused=result.reused,
+            return control.progress(
+                context, int(not result.reused), media="语音", note=note
             )
         finally:
             if not result.attempted:
@@ -760,8 +791,8 @@ class QQSendToolkit(BaseToolkit):
                 return ToolResult(output="当前会话不支持 @，请省略 at。").as_error()
             if not texts:
                 return ToolResult(output="纯表情不能 @，请加文字或省略 at。").as_error()
-            if not await scene.is_member(at):
-                return ToolResult(output="只能 @ 本群成员的 QQ 号。").as_error()
+            if reason := await scene.member_error(at):
+                return ToolResult(output=reason + "消息未发送。").as_error()
         quote = await scene.quote_id(reply_to, context)
         if isinstance(quote, ToolResult):
             return quote
@@ -815,59 +846,38 @@ class QQSendToolkit(BaseToolkit):
             finally:
                 SendQuota.refund(scene.key, max(0, reserve - result.attempted))
             if result.status != "sent":
-                if result.status == "skipped" and result.error:
-                    return ToolResult(output=result.error).as_error(False)
+                if not result.attempted and result.error:
+                    return ToolResult(output=result.error).as_error(
+                        False, uncertain=result.uncertain
+                    )
                 if sticker_id is not None:
                     sticker_issue(context, sticker_id, "正文投递未完成，不再补发表情。")
-                notice = (
-                    f"共 {len(texts)} 条，已发送 {len(result.parts)} 条，其余发送失败。"
-                )
-                return ToolResult(output=notice).as_error(
-                    False, uncertain=result.uncertain
-                )
+                notice = result.failure_summary(len(texts))
+                return ToolResult(
+                    output=notice, outcome="partial" if result.parts else None
+                ).as_error(False, uncertain=result.uncertain)
         note = ""
         if sticker_id is not None:
             reason = await send_marked(
                 context, sticker_id, reply_to="" if texts else reply_to
             )
             if reason:
+                if record["uncertain"]:
+                    prefix = "文字已确认，" if texts else ""
+                    return ToolResult(output=f"{prefix}表情：{reason}").as_error(
+                        False, uncertain=True
+                    )
                 note = f"标记的表情未发送：{reason}"
                 if not texts:
-                    return ToolResult(output=note).as_error(
-                        "不在本轮" in reason, uncertain=record["uncertain"]
-                    )
-                if record["uncertain"]:
-                    return ToolResult(
-                        output=f"文字已确认，表情发送结果未确认，不要重发。{reason}"
-                    ).as_error(False, uncertain=True)
-        if purpose == "final":
-            return control.finish(context)
+                    return ToolResult(output=note).as_error("不在本轮" in reason)
         accepted = len(record["entries"]) - before
-        can_finish = (
-            not context.run.parent_run_id
-            and "finish_reply" in context.state.get("_available_tool_names", ())
-            and "finish_reply" not in context.state.get("_disabled_tools", ())
-        )
-        next_step = (
-            "结果交给父任务，由父任务结束答复。"
-            if context.run.parent_run_id
-            else "已经说完就调用 finish_reply。"
-            if can_finish
-            else "有新内容再补充。"
-        )
-        return ToolResult(
-            output={
-                "delivery_status": "partial" if note else "accepted",
-                "reply_state": "open",
-                "accepted_count": accepted,
-                "note": note + "已确认的内容不要复述；" + next_step,
-            },
-            reused=not accepted and not note,
-        )
+        if purpose == "final":
+            return control.finish(context, accepted)
+        return control.progress(context, accepted, note=note, partial=bool(note))
 
     @tool(
         name="finish_reply",
-        description="已通过工具完整回复后调用，结束本轮不再补充文字。",
+        description="按收据结束答复。只需图或语音时，发送成功后调用；检索或戳人不算答复。",
         rules=ToolOptions(metadata={"reply_action": "finish"}),
     )
     async def finish_reply(self, context: RunContext) -> ToolResult:
@@ -876,28 +886,54 @@ class QQSendToolkit(BaseToolkit):
 
     @tool(
         name="poke",
-        description="戳一戳当前群的一位成员或私聊对象；user_id 为空时戳当前说话的人。",
+        rules=ToolOptions(metadata={"replay": "call"}),
+        description="QQ 戳一戳。戳我、戳回来时省略 user_id；群聊可指定本群成员 QQ 号。",
     )
     async def poke(self, context: RunContext, user_id: str = "") -> ToolResult:
+        from ._reply import delivery_record
+
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
         if (
             not scene.numeric_qq
-            or context.run.source == "task"
+            or context.run.source in {"task", "interject"}
+            or context.state.get("_sticker_only")
             or not Config.get_config(MODULE, "SEND_TOOLS", True)
         ):
             return ToolResult(output="当前会话不支持戳一戳。").as_error(False)
         target = user_id.strip() or context.get_user_id() or ""
+        if not target.isdecimal() or str(int(target)) == scene.bot.self_id:
+            return ToolResult(output="请指定对方的 QQ 号，不能戳自己。").as_error()
         if scene.group_id:
-            if not await scene.is_member(target):
-                return ToolResult(output="只能戳本群成员。").as_error()
+            event = context.get_event()
+            speaker = (
+                str(getattr(event, "group_id", "")) == scene.group_id
+                and str(getattr(event, "user_id", "")) == target
+            )
+            if not speaker and (reason := await scene.member_error(target)):
+                return ToolResult(
+                    output=reason + "只能戳本群成员，本次未执行。"
+                ).as_error()
         elif target != scene.user_id:
             return ToolResult(output="私聊中只能戳对方。").as_error()
-        if not target.isdigit():
-            return ToolResult(output="用户 id 应为 QQ 号。").as_error()
+        if check := context.state.get("_chat_delivery_check"):
+            await check()
+        control = reply_completion(context)
+        if control.closed:
+            return ToolResult(output=REPLY_CLOSED).as_error(False)
+        if control.poke_attempted:
+            return ToolResult(output="本轮已尝试戳一戳，不要重复。").as_error(False)
         if reason := SendQuota.take(scene.key):
             return ToolResult(output=reason).as_error(False)
+        # 并发工具和子代理共用答复段，发出请求前占位，结果不明时也不重发。
+        control.poke_attempted = True
+        receipt = {
+            "action": "poke",
+            "input_segment": control.epoch,
+            "status": "unknown",
+        }
+        delivery_record(context).setdefault("interactions", []).append(receipt)
         kind = "group" if scene.group_id else "private"
         values: dict[str, Any] = {
             "group_id": int(scene.group_id or 0),
@@ -909,17 +945,33 @@ class QQSendToolkit(BaseToolkit):
         methods = sorted(methods, key=lambda m: m[0] != known)
         for api, keys in methods:
             try:
-                await scene.bot.call_api(api, **{k: values[k] for k in keys})
-            except (ActionFailed, ApiNotAvailable, NotImplementedError) as exc:
+                response = await scene.bot.call_api(api, **{k: values[k] for k in keys})
+            except (ApiNotAvailable, NotImplementedError) as exc:
                 logger.debug(f"戳一戳接口 {api} 不可用: {type(exc).__name__}", MODULE)
                 continue
+            except ActionFailed as exc:
+                # OneBot 的 1404 表示接口不存在；业务拒绝不能换接口重复执行。
+                if str(getattr(exc, "info", {}).get("retcode")) == "1404":
+                    continue
+                response = False
             except Exception as exc:
                 logger.debug(f"戳一戳结果未知: {type(exc).__name__}", MODULE)
-                return ToolResult(
-                    output="戳一戳未确认完成，本轮不要再次执行。"
-                ).as_error(False, uncertain=True)
+                return ToolResult(output="戳一戳未收到确认，是否发出未知。").as_error(
+                    False, uncertain=True
+                )
+            if response is False:
+                receipt["status"] = "failed"
+                return ToolResult(output="协议端拒绝了戳一戳。").as_error(False)
+            receipt["status"] = "accepted"
             self._poke_methods[(scene.bot.self_id, kind)] = api
             scene.note(f"[戳了戳 {target}]")
-            return ToolResult(output="已戳了一下。")
+            return ToolResult(
+                output={
+                    "interaction": "poke",
+                    "status": "accepted",
+                    "reply_state": "open",
+                }
+            )
+        receipt["status"] = "failed"
         SendQuota.refund(scene.key, 1)
         return ToolResult(output="协议端不支持戳一戳。").as_error(False)

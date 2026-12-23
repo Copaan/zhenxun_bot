@@ -574,6 +574,7 @@ async def import_data(
     expected_revision: dict | None = None,
     strict_tables: bool = False,
     excluded_tables: set[str] | None = None,
+    supplement: bool = False,
     included_tables: set[str] | None = None,
     expected_sqlite_fingerprint: str | None = None,
     outcome: dict | None = None,
@@ -605,6 +606,8 @@ async def import_data(
     validate_origins(directory)
     if included_tables is not None:
         included_tables = set(included_tables)
+    if supplement and (included_tables is None or restore_mode != "empty"):
+        raise DataError("补充恢复必须指定表且只允许写入空表")
     excluded_tables = set(excluded_tables or ())
     if restore_mode in {"merge_upsert", "merge_skip"}:
         from .merge import import_merge
@@ -641,6 +644,7 @@ async def import_data(
         name: value["rows"]
         for name, value in exported.items()
         if name not in {_table_key(model) for model in models}
+        and (not supplement or name in included_tables)
     }
     unexpected = set(skipped) - (excluded_tables or set())
     if included_tables is not None:
@@ -662,10 +666,17 @@ async def import_data(
     dialect = client.capabilities.dialect
     async with guard.import_transaction(client, outcome=outcome) as db:
         actual_identity = await guard.require_same(db, expected_identity)
+        if supplement and not models and not before_commit:
+            report.update(database_identity=actual_identity, content_revision={})
+            return report
         schema = actual_identity.get("schema") if dialect == "postgres" else None
         names = {guard.model_key(model, schema) for model in models}
         keys = await guard.foreign_keys(db)
         await guard.lock_tables(db, models, keys)
+        if supplement:
+            for model in models:
+                if await guard.has_business_rows(db, *guard.model_key(model, schema)):
+                    raise DataError("补充目标已有数据：" + _table_key(model))
         report["database_identity"] = await guard.require_same(db, expected_identity)
         report["preserved_tables"] = sorted(
             f"{namespace}.{name}" if namespace and namespace != schema else name

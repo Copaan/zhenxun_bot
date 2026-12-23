@@ -105,6 +105,30 @@ def bind_source(context: RunContext, source: str, *, management_check=None) -> N
 class ReplyCapability(AbstractCapability):
     """无特权来源只提供插话工具；模型输出写入历史前先清理并过滤"""
 
+    async def get_tools(self, context: RunContext) -> list[Any]:
+        """只索引本轮执行端确认的函数，原生工具由模型协议提供。"""
+        if context.run.source == "interject" or context.state.get("_sticker_only"):
+            return []
+
+        def instructions(names: frozenset[str]) -> list[str]:
+            if not names:
+                return []
+            functions = sorted(
+                tool.name
+                for tool in context.run.bound_tools.values()
+                if tool.execution_side == "client" and tool.name in names
+            )
+            lines = [
+                "能力以本轮定义为准，不沿用历史判断。请求明确且条件满足就调用，"
+                "按回执说明结果。"
+            ]
+            index = "、".join(functions)
+            if index and len(index) <= 512:
+                lines.append("本轮函数：" + index)
+            return lines
+
+        return [_Resolved(ResolvedToolPayload(instruction_builders=[instructions]))]
+
     @staticmethod
     def _allowed(context, name: str) -> bool:
         if context.state.get("_sticker_only"):
@@ -128,9 +152,17 @@ class ReplyCapability(AbstractCapability):
         parts = response.content_parts
         text = "".join(p.text for p in parts if isinstance(p, TextPart))
         safe, _ = filter_model_reply(context, text)
-        response.content_parts = ([TextPart(text=safe)] if safe else []) + [
-            p for p in parts if not isinstance(p, TextPart)
-        ]
+        if safe == text:
+            return response
+        # 合并过滤后的正文放回首个文本位置，保留推理、正文与工具调用的回放顺序。
+        cleaned = []
+        for part in parts:
+            if not isinstance(part, TextPart):
+                cleaned.append(part)
+            elif safe:
+                cleaned.append(TextPart(text=safe))
+                safe = ""
+        response.content_parts = cleaned
         return response
 
 
@@ -149,6 +181,7 @@ def start_run(context: RunContext) -> str:
     """
     run_id = context.run.run_id
     context.state[RUN_ID_KEY] = run_id
+    context.state["_record_tool_call"] = _record_tool_call
     return run_id
 
 
@@ -226,8 +259,7 @@ async def record_run(
             "output": _shorten(
                 Safety.filter_output(str(result.output) if result else "")[0], 4000
             ),
-            "tools": context.run.operations.get("tool_calls", 0)
-            + await AIAgentCall.filter(run_id=run_id, decision="dsh").count(),
+            "tools": await AIAgentCall.filter(run_id=run_id).count(),
             "tokens": context.run.budget.get(
                 "tokens", result.usage.total_tokens if result else 0
             ),
@@ -292,6 +324,50 @@ def _shorten(value: Any, limit: int = 2000) -> str:
         else json.dumps(value, ensure_ascii=False, default=preview)
     )
     return ToolExecutor.limit_output(text, limit, strict=True)
+
+
+async def _record_tool_call(
+    context: RunContext,
+    name: str,
+    call_id: str | None,
+    arguments: dict[str, Any],
+    result: ToolResult,
+    duration: int,
+    *,
+    attempt_id: str,
+) -> None:
+    """使用执行器的最终回执记录一次调用；普通聊天不另存群消息和检索正文。"""
+    sensitive = name in context.state.get(AGENT_TOOLS_KEY, ())
+    preview = sensitive or context.run.source == "webui"
+    bridge = context.state.get("_dsh_chat_tools")
+    bridged = bridge and call_id in bridge.receipts
+    args = _shorten(arguments) if preview else ""
+    output = _shorten(result.output) if preview or result.status == "skipped" else ""
+    decision = "bridge" if bridged else "local"
+    if sensitive and result.status != "skipped":
+        decision = "auto"
+    if bridged:
+        from zhenxun.services.ai.run.dsh import DshRuntime
+
+        DshRuntime.tool_end(
+            context, call_id, result.status, result.is_error, output, args
+        )
+    call = AIAgentCall(
+        run_id=context.state.get(RUN_ID_KEY),
+        tool_call_id=call_id,
+        attempt_id=attempt_id,
+        session_id=context.session_id or "",
+        user_id=context.get_user_id() or context.state.get(USER_KEY) or "",
+        group_id=context.get_group_id(),
+        tool=name[:255],
+        arguments=args,
+        decision=decision,
+        result=output,
+        status=result.status,
+        is_error=result.is_error,
+        duration=duration,
+    )
+    await call.save()
 
 
 class _Resolved:
@@ -384,34 +460,41 @@ class AgentCapability(AbstractCapability):
             return ToolResult(output="Agent 授权或开关已变化，操作未执行。").as_error(
                 False
             )
-        call = AIAgentCall(
-            run_id=context.state.get(RUN_ID_KEY),
-            session_id=context.session_id or "",
-            user_id=context.get_user_id() or context.state.get(USER_KEY) or "",
-            group_id=context.get_group_id(),
-            tool=tool_name,
-            arguments=_shorten(arguments, 2000),
-            decision="auto",
-        )
+        if context.state.get("_record_tool_call"):
+            return await handler(arguments)
+
+        # 未绑定聊天运行的独立 Agent 仍需审计敏感工具。
         result: Any = None
         start = time.monotonic()
         try:
             result = await handler(arguments)
             return result
+        except asyncio.CancelledError:
+            metadata = getattr(context.call.current_tool, "metadata", {}) or {}
+            readonly = metadata.get("read_only") or (
+                metadata.get("replay") == "http"
+                and arguments.get("method", "GET") == "GET"
+            )
+            result = ToolResult.cancelled(not readonly)
+            raise
         except (ControlFlowExit, Exception) as e:
             result = ToolResult(output=f"{type(e).__name__}: {e}").as_error()
             raise
         finally:
-            if isinstance(result, ToolResult):
-                call.is_error = result.is_error
-                call.result = _shorten(result.output, 2000)
-            elif result is not None:
-                call.result = _shorten(result, 2000)
-            call.duration = int((time.monotonic() - start) * 1000)
             try:
-                await call.save()
+                await _record_tool_call(
+                    context,
+                    tool_name,
+                    context.call.tool_call_id,
+                    arguments,
+                    result
+                    if isinstance(result, ToolResult)
+                    else ToolResult(output=result),
+                    int((time.monotonic() - start) * 1000),
+                    attempt_id=uuid.uuid4().hex,
+                )
             except Exception as e:
-                logger.warning(f"保存 Agent 调用记录失败: {e}", MODULE)
+                logger.warning(f"保存 Agent 调用记录失败: {type(e).__name__}", MODULE)
 
 
 SUBAGENT_DEPTH_KEY = "_subagent_depth"
@@ -497,7 +580,7 @@ def _transfer(persona_id: int):
         ]
         child.run.operations = context.run.operations
         child.run.reply_control = context.run.reply_control
-        child.state[RUN_ID_KEY] = child.run.run_id
+        start_run(child)
         child.run.parent_run_id = context.run.run_id
         child.state["_parent_event_bus"] = context.run.event_bus
         child.run.root_session_id = context.run.root_session_id

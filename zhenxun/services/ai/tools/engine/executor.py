@@ -6,13 +6,16 @@ from contextlib import asynccontextmanager
 import hashlib
 import inspect
 import json
+import time
 from typing import Any
+from uuid import uuid4
 
 import json_repair
 
 from zhenxun.services.ai.capabilities.base import CombinedCapability
 from zhenxun.services.ai.core.exceptions import (
     ControlFlowExit,
+    RunInterrupted,
     ToolFatalError,
     ToolRetryError,
 )
@@ -80,7 +83,12 @@ class ToolExecutor:
                     "original_length": len(text),
                 }
                 if isinstance(value, dict):
-                    for field in ("status_code", "_tool_notice"):
+                    for field in (
+                        "is_error",
+                        "uncertain",
+                        "status_code",
+                        "_tool_notice",
+                    ):
                         if field in value and len(str(value[field])) <= 256:
                             summary[field] = value[field]
                 size = limit
@@ -93,7 +101,15 @@ class ToolExecutor:
                         return result
                     size -= max(1, (len(result) - limit + 1) // 2)
                 small = json.dumps(summary, ensure_ascii=False)
-                return small if len(small) <= limit else '{"truncated":true}'
+                if len(small) <= limit:
+                    return small
+                if isinstance(value, dict) and value.get("is_error") is True:
+                    return (
+                        '{"uncertain":true}'
+                        if value.get("uncertain")
+                        else '{"is_error":true}'
+                    )
+                return '{"truncated":true}'
         marker = f"\n...[结果过长，已截去中间 {len(text) - limit} 字]...\n"
         if strict:
             marker = "\n...[结果过长，已截去中间内容]...\n"
@@ -123,7 +139,7 @@ class ToolExecutor:
             tuple[ToolMessage, UsageInfo | None]: 工具消息与工具产生的用量
         """
         media_parts = []
-        final_content = "Success"
+        final_content = "工具未返回执行结果。"
         usage = None
 
         if isinstance(res_or_exc, BaseException):
@@ -143,11 +159,25 @@ class ToolExecutor:
                         texts.append(item.text)
                     else:
                         texts.append(str(item))
-                final_content = " ".join(texts) if texts else "Success"
+                final_content = " ".join(texts)
+                if not texts and not tool_res.is_error:
+                    final_content = "Success"
             elif isinstance(tool_res.output, str):
                 final_content = tool_res.output
             else:
-                final_content = dump_json_safely(tool_res.output, ensure_ascii=False)
+                output = tool_res.output
+                if tool_res.is_error:
+                    fields = output if isinstance(output, dict) else {"output": output}
+                    output = {
+                        **fields,
+                        "is_error": True,
+                        "uncertain": tool_res.uncertain,
+                    }
+                final_content = dump_json_safely(output, ensure_ascii=False)
+
+            # 普通 API 的工具消息没有单独的错误位，不能只转发原始载荷。
+            if tool_res.is_error and isinstance(tool_res.output, str | list):
+                final_content = tool_res.error_text(final_content)
 
             usage = getattr(tool_res, "usage", None)
 
@@ -181,50 +211,88 @@ class ToolExecutor:
         arguments: dict[str, Any],
         context: RunContext | None = None,
         tool_call_id: str | None = None,
+        *,
+        attempt_id: str | None = None,
     ):
         """生命周期上下文管理器：接管事件流的发送与异常包装样板代码"""
+        # 模型编号可能缺失或被复用。尝试编号只关联事件和审计，不参与防重放。
+        attempt_id = attempt_id or uuid4().hex
         ids = {
             "run_id": context.run.run_id if context else None,
             "parent_run_id": context.run.parent_run_id if context else None,
             "tool_call_id": tool_call_id,
+            "attempt_id": attempt_id,
         }
         if event_bus:
             await event_bus.emit(
                 ToolCallStartEvent(tool_name=tool_name, arguments=arguments, **ids)
             )
-        result_box: dict[str, Any] = {}
+        started_at = time.monotonic()
+        box: dict[str, Any] = {}
         try:
-            yield result_box
-        finally:
-            if event_bus and "result" in result_box:
-                res = result_box["result"]
-                await event_bus.emit(
-                    ToolCallEndEvent(
-                        tool_name=tool_name, result=res, is_error=res.is_error, **ids
-                    )
+            yield box
+        except (asyncio.CancelledError, ControlFlowExit, Exception) as exc:
+            uncertain = bool(box.get("writing"))
+            if isinstance(exc, asyncio.CancelledError):
+                box["result"] = ToolResult.cancelled(uncertain)
+            elif isinstance(exc, RunInterrupted) and exc.tool_feedback:
+                box["result"] = ToolResult(output=exc.tool_feedback).as_error(
+                    False, uncertain=uncertain
                 )
+            else:
+                box["result"] = ToolResult(
+                    output=exc.display_content
+                    if isinstance(exc, ToolFatalError)
+                    else "工具执行中断。",
+                    outcome=None if box.get("started") else "skipped",
+                ).as_error(False, uncertain=uncertain)
+            raise
+        finally:
+            if "result" in box:
+                result = box["result"]
+                duration = int((time.monotonic() - started_at) * 1000)
+                if event_bus:
+                    await event_bus.emit(
+                        ToolCallEndEvent(
+                            tool_name=tool_name,
+                            result=result,
+                            is_error=result.is_error,
+                            **ids,
+                        )
+                    )
+                if context and (record := context.state.get("_record_tool_call")):
+                    try:
+                        await record(
+                            context,
+                            tool_name,
+                            tool_call_id,
+                            arguments,
+                            result,
+                            duration,
+                            attempt_id=attempt_id,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"保存工具调用记录失败: {type(exc).__name__}")
 
     @staticmethod
     def _robust_parse_args(
         args_raw: str | dict[str, Any],
-    ) -> tuple[bool, dict[str, Any], str]:
-        """容错解析参数纯函数，返回 (是否成功, 解析后的字典, 原始字符串)"""
+    ) -> dict[str, Any] | None:
+        """容错解析工具参数，只返回参数对象，无法解析时返回 None。"""
         if isinstance(args_raw, dict):
-            return True, args_raw.copy(), json.dumps(args_raw, ensure_ascii=False)
+            return args_raw.copy()
         args_str = args_raw
         if not args_str.strip():
-            return True, {}, args_str
+            return {}
         try:
             parsed = json.loads(args_str)
-            if isinstance(parsed, dict):
-                return True, parsed, args_str
-            return False, {}, args_str
+            return parsed if isinstance(parsed, dict) else None
         except json.JSONDecodeError:
             pass
         try:
             parsed = ast.literal_eval(args_str)
             if isinstance(parsed, dict):
-                return True, parsed, args_str
+                return parsed
         except (ValueError, SyntaxError):
             try:
                 repaired_str = str(
@@ -232,13 +300,11 @@ class ToolExecutor:
                 )
                 parsed = json.loads(repaired_str)
                 if isinstance(parsed, dict):
-                    logger.debug(
-                        f"⚒️ 成功修复损坏的工具参数: {args_str} -> {repaired_str}"
-                    )
-                    return True, parsed, args_str
+                    logger.debug("已修复工具参数 JSON 格式。")
+                    return parsed
             except Exception:
                 pass
-        return False, {}, args_str
+        return None
 
     def _prepare_tool_context(
         self,
@@ -272,15 +338,13 @@ class ToolExecutor:
             return ValidatedToolCall(
                 call=tool_call,
                 args_valid=False,
-                validation_error=ToolRetryError("tool_call.tool_name 不能为空"),
+                validation_error=ToolRetryError("缺少工具名。"),
             )
 
         tool_name = tool_call.tool_name
-        parsed_successfully, arguments, arguments_str = self._robust_parse_args(
-            tool_call.args
-        )
+        arguments = self._robust_parse_args(tool_call.args)
 
-        if tool_call.args and not parsed_successfully:
+        if arguments is None:
             if context:
                 context.run.tool_retries[tool_name] = (
                     context.run.tool_retries.get(tool_name, 0) + 1
@@ -288,9 +352,7 @@ class ToolExecutor:
             return ValidatedToolCall(
                 call=tool_call,
                 args_valid=False,
-                validation_error=ToolRetryError(
-                    f"参数JSON解析失败，请检查 JSON 语法是否合法: {arguments_str}"
-                ),
+                validation_error=ToolRetryError("参数须为 JSON 对象。"),
             )
 
         executable = available_tools.get(tool_name)
@@ -298,7 +360,9 @@ class ToolExecutor:
             return ValidatedToolCall(
                 call=tool_call,
                 args_valid=False,
-                validation_error=ToolRetryError(f"Tool '{tool_name}' not found."),
+                validation_error=ValueError(
+                    f"工具 {tool_name[:80]} 不在本轮可用清单中。"
+                ),
             )
 
         try:
@@ -310,12 +374,19 @@ class ToolExecutor:
                 args_valid=True,
                 validated_args=arguments,
             )
-        except Exception as e:
+        except ToolRetryError as e:
             return ValidatedToolCall(
                 call=tool_call,
                 tool=executable,
                 args_valid=False,
                 validation_error=e,
+            )
+        except Exception as e:
+            logger.warning(f"工具 {tool_name} 参数校验异常: {type(e).__name__}")
+            return ValidatedToolCall(
+                call=tool_call,
+                tool=executable,
+                validation_error=ValueError("参数校验未完成。"),
             )
 
     @staticmethod
@@ -332,12 +403,52 @@ class ToolExecutor:
         context: RunContext | None = None,
         event_bus: EventBus | None = None,
     ) -> tuple[ToolCallPart, ToolResult]:
+        """执行本地调用并返回模型侧的结果。"""
+        async with self.tool_call_scope(validated, context, event_bus) as result:
+            return validated.call, result
+
+    @asynccontextmanager
+    async def tool_call_scope(
+        self,
+        validated: ValidatedToolCall,
+        context: RunContext | None,
+        event_bus: EventBus | None,
+        *,
+        attempt_id: str | None = None,
+    ):
+        """结果适配完成再发结束事件；不让适配器改写可复用的操作回执。"""
+        call = validated.call
+        arguments = (validated.validated_args or {}) if validated.args_valid else {}
+        async with self._tool_stream_scope(
+            event_bus,
+            call.tool_name,
+            arguments,
+            context,
+            call.id,
+            attempt_id=attempt_id,
+        ) as box:
+            _, result = await self._execute_checked(validated, context, event_bus, box)
+            result = result.model_copy()
+            if not box.get("started") and result.is_error and not result.outcome:
+                result.outcome = "skipped"
+            box["result"] = result
+            yield result
+
+    async def _execute_checked(
+        self,
+        validated: ValidatedToolCall,
+        context: RunContext | None,
+        event_bus: EventBus | None,
+        box: dict[str, Any],
+    ) -> tuple[ToolCallPart, ToolResult]:
         """执行当前授权的工具；根运行中的写操作串行且未知结果不得重放。"""
         from zhenxun.services.ai.utils.runtime import PermissionUtils
 
         tool = validated.tool
         if context is None or tool is None or not validated.args_valid:
-            return await self._execute_tool_call_unlocked(validated, context, event_bus)
+            return await self._execute_tool_call_unlocked(
+                validated, context, event_bus, box
+            )
         PermissionUtils.ensure_current(context)
         identity = tool.identity
         if (
@@ -353,7 +464,9 @@ class ToolExecutor:
                 output="本轮未获得有效确认，相关操作已中止。"
             ).as_error(False)
         if metadata.get("read_only") is True or metadata.get("delegates") is True:
-            return await self._execute_tool_call_unlocked(validated, context, event_bus)
+            return await self._execute_tool_call_unlocked(
+                validated, context, event_bus, box
+            )
         operations = context.run.operations
         lock = operations.setdefault("write_lock", asyncio.Lock())
         async with lock:
@@ -362,13 +475,16 @@ class ToolExecutor:
                 return validated.call, ToolResult(
                     output="该工具此前的操作结果未确认，本轮不再执行。"
                 ).as_error(False, uncertain=True)
-            return await self._execute_tool_call_unlocked(validated, context, event_bus)
+            return await self._execute_tool_call_unlocked(
+                validated, context, event_bus, box
+            )
 
     async def _execute_tool_call_unlocked(
         self,
         validated: ValidatedToolCall,
-        context: RunContext | None = None,
-        event_bus: EventBus | None = None,
+        context: RunContext | None,
+        event_bus: EventBus | None,
+        box: dict[str, Any],
     ) -> tuple[ToolCallPart, ToolResult]:
         """核心执行阶段。只接收已经通过 Validation 阶段的 ValidatedToolCall 载体。"""
         tool_name = validated.call.tool_name
@@ -376,16 +492,10 @@ class ToolExecutor:
             if isinstance(validated.validation_error, ControlFlowExit):
                 raise validated.validation_error
 
-            err_msg = getattr(
-                validated.validation_error, "message", str(validated.validation_error)
+            error = validated.validation_error
+            res = ToolResult(output=f"未执行：{error or '工具不可用。'}").as_error(
+                isinstance(error, ToolRetryError)
             )
-            res = ToolResult(output=f"执行被拦截或参数错误: {err_msg}").as_error()
-            if event_bus:
-                await event_bus.emit(
-                    ToolCallEndEvent(
-                        tool_name=tool_name, result=res, is_error=res.is_error
-                    )
-                )
             return validated.call, res
 
         executable = validated.tool
@@ -395,7 +505,6 @@ class ToolExecutor:
             context, validated.call.id, tool_name, executable, event_bus
         )
         combined_cap = self._get_combined_capability(executable, safe_context)
-        started = False
         metadata = getattr(executable, "metadata", None) or {}
         mutating = not (
             metadata.get("read_only") is True or metadata.get("delegates") is True
@@ -422,7 +531,6 @@ class ToolExecutor:
             signature += f":run:{safe_context.run.run_id}:call:{validated.call.id}"
 
         async def inner_handler(args_inner: dict) -> Any:
-            nonlocal started
             from zhenxun.services.ai.utils.runtime import PermissionUtils
 
             PermissionUtils.ensure_current(safe_context)
@@ -443,10 +551,23 @@ class ToolExecutor:
                 operations["reused_operations"] = (
                     operations.get("reused_operations", 0) + 1
                 )
-                return completed[signature].model_copy(
-                    update={"usage": None, "reused": True}
+                previous = completed[signature]
+                output = previous.output
+                # 复用回执没有新增投递，不改变答复段累计确认数。
+                if (
+                    metadata.get("reply_action")
+                    and isinstance(output, dict)
+                    and "accepted_count" in output
+                ):
+                    output = {
+                        **output,
+                        "previously_accepted_count": output["accepted_count"],
+                        "accepted_count": 0,
+                    }
+                return previous.model_copy(
+                    update={"usage": None, "reused": True, "output": output}
                 )
-            started = True
+            box.update(started=True, writing=mutating and not http_get)
             operations["tool_calls"] = operations.get("tool_calls", 0) + 1
             call = executable.execute(context=safe_context, **args_inner)
             if not (timeout := _tool_timeout(executable)):
@@ -454,49 +575,38 @@ class ToolExecutor:
             try:
                 return await asyncio.wait_for(call, timeout)
             except asyncio.TimeoutError:
-                return ToolResult(
-                    output=f"工具执行超时（{timeout} 秒），执行结果未确认。"
-                ).as_error(
+                return ToolResult(output=f"工具执行超时（{timeout} 秒）。").as_error(
                     metadata.get("read_only") is True,
                     uncertain=mutating and not http_get,
                 )
 
-        async with self._tool_stream_scope(
-            event_bus, tool_name, arguments, safe_context, validated.call.id
-        ) as box:
-            with set_run_context(safe_context):
-                try:
-                    result = await combined_cap.wrap_tool_execute(
-                        safe_context, tool_name, arguments, inner_handler
-                    )
-                    if not isinstance(result, ToolResult):
-                        result = ToolResult(output=result)
-                except BaseException as e:
-                    if isinstance(e, ControlFlowExit | asyncio.CancelledError):
-                        if started and mutating:
-                            operations.setdefault("uncertain_tools", set()).add(
-                                identity
-                            )
-                        raise e
-                    if started and mutating:
-                        operations.setdefault("uncertain_tools", set()).add(identity)
-                    safe_context.state.setdefault("_disabled_tools", set()).add(
-                        tool_name
-                    )
-                    logger.error(f"工具执行链未完成: {type(e).__name__}")
-                    result = ToolResult(
-                        output="工具执行结果无法确认，本轮不要重试，请用已有信息回答。"
-                    ).as_error(False, uncertain=started and mutating)
-            if mutating and result.uncertain:
-                operations.setdefault("uncertain_tools", set()).add(identity)
-                result.add_notice("外部操作结果未确认，本轮不要重发。")
-            elif mutating and started and not result.is_error:
-                operations.setdefault("completed_operations", {})[signature] = result
-            if result.reused:
-                result.add_notice("已复用本轮先前的结果，未再次执行。")
-            box["result"] = result
-
-        return validated.call, box["result"]
+        with set_run_context(safe_context):
+            try:
+                result = await combined_cap.wrap_tool_execute(
+                    safe_context, tool_name, arguments, inner_handler
+                )
+                if not isinstance(result, ToolResult):
+                    result = ToolResult(output=result)
+            except BaseException as e:
+                uncertain = bool(box.get("writing"))
+                if uncertain:
+                    operations.setdefault("uncertain_tools", set()).add(identity)
+                if isinstance(e, ControlFlowExit | asyncio.CancelledError):
+                    raise
+                safe_context.state.setdefault("_disabled_tools", set()).add(tool_name)
+                logger.error(f"工具执行链未完成: {type(e).__name__}")
+                result = ToolResult(output="工具执行中断。").as_error(
+                    False, uncertain=uncertain
+                )
+        if mutating and result.uncertain:
+            operations.setdefault("uncertain_tools", set()).add(identity)
+            result.is_retryable = False
+            result.add_notice("该工具本轮停用，后续调用将不执行，勿重发。")
+        elif mutating and box.get("started") and not result.is_error:
+            operations.setdefault("completed_operations", {})[signature] = result
+        if result.reused:
+            result.add_notice("已复用本轮先前的结果，未再次执行。")
+        return validated.call, result
 
     async def execute_tool_calls(
         self,
@@ -596,7 +706,17 @@ class ToolExecutor:
                 None,
             )
             if stop is not None:
-                results.update({i: stop for i in range(size) if i not in results})
+                for i, validated in enumerate(validated_calls):
+                    if i in results:
+                        continue
+                    call = validated.call
+                    async with self._tool_stream_scope(
+                        event_bus, call.tool_name, {}, context, call.id
+                    ) as box:
+                        box["result"] = ToolResult(
+                            output="本批调用已中止，后续工具未执行。", outcome="skipped"
+                        ).as_error(False)
+                    results[i] = stop
                 break
         return [results[i] for i in range(size)]
 

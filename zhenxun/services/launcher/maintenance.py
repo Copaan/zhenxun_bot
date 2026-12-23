@@ -1,6 +1,7 @@
 """launcher 在 worker 启动前串行执行的维护子进程（事务应用、更新、依赖同步）"""
 
 import asyncio
+from contextlib import contextmanager
 from functools import partial
 import json
 import os
@@ -8,12 +9,63 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from typing import Any
 import uuid
 
-from zhenxun.utils.atomic_json import read_json_locked, write_json_locked
+from zhenxun.utils.atomic_json import (
+    mutate_json_locked,
+    read_json_locked,
+    write_json_locked,
+)
 
 from .supervisor import launcher_log, launcher_supervisor
+
+_PREPARE_TIMEOUTS = {
+    "nonebot-apply": 1200,
+    "source-apply": 300,
+    "nonebot-resync": 300,
+    "verify-dependencies": 300,
+    "plugin-requirements": 1200,
+}
+
+
+class MaintenanceTimeout(TimeoutError):
+    code = "dependency_maintenance_timeout"
+
+
+def _claim_preparation(path: Path, startup_id: str, decision: str) -> bool:
+    """维护进程提交与 launcher 超时中止互斥，复用本轮维护回执。"""
+
+    def claim(record: dict) -> bool:
+        if record.get("startup_id") != startup_id or record.get("phase") != "preparing":
+            return False
+        record["phase"] = decision
+        return True
+
+    return mutate_json_locked(path, {}, claim, strict=True, write_if=bool)
+
+
+def protect_maintenance_commit() -> None:
+    """进入迁移或正式切换前，确认本轮尚未被 launcher 中止。"""
+    if os.getenv("ZHENXUN_MAINTENANCE_GUARDED") != "1":
+        return
+    path = Path(os.environ["ZHENXUN_MAINTENANCE_RESULT_PATH"])
+    startup_id = os.environ["ZHENXUN_MAINTENANCE_STARTUP_ID"]
+    if not _claim_preparation(path, startup_id, "committing"):
+        raise MaintenanceTimeout(MaintenanceTimeout.code)
+
+
+@contextmanager
+def maintenance_stage(label: str):
+    """记录维护阶段耗时，不输出安装命令、参数或用户配置。"""
+    started = time.monotonic()
+    launcher_log(f"{label}：开始")
+    try:
+        yield
+    finally:
+        outcome = "异常" if sys.exc_info()[0] else "结束"
+        launcher_log(f"{label}：{outcome}，耗时 {time.monotonic() - started:.1f} 秒")
 
 
 def execute(action: str) -> None:
@@ -67,7 +119,10 @@ def execute(action: str) -> None:
             _execute_action(action, result)
         result["completed"] = True
     except BaseException as error:
-        result["error_code"] = getattr(error, "code", type(error).__name__)
+        code = getattr(error, "code", type(error).__name__)
+        if action == "sync-core" and str(error).startswith("dependency_"):
+            code = str(error).split(":", 1)[0]
+        result["error_code"] = code
         result["details"] = getattr(error, "details", None)
         raise
     finally:
@@ -124,7 +179,17 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
     if launcher_supervisor.shutdown_deadline is not None:
         raise asyncio.CancelledError("maintenance_startup_interrupted")
     startup_id = uuid.uuid4().hex
+    started = time.monotonic()
+    next_notice = started + 30
+    label = {"nonebot-apply": "应用插件依赖", "source-apply": "部署插件源码"}.get(
+        action
+    )
+    if label:
+        launcher_log(f"{label}：启动维护进程")
     path = Path("data/runtime/launcher-maintenance-result-v1.json").resolve()
+    timeout = _PREPARE_TIMEOUTS.get(action)
+    if timeout:
+        write_json_locked(path, {"startup_id": startup_id, "phase": "preparing"})
     process = await launcher_supervisor.start_process(
         "maintenance",
         partial(
@@ -133,6 +198,7 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
             env={
                 **os.environ,
                 "ZHENXUN_MAINTENANCE_CHILD": "1",
+                "ZHENXUN_MAINTENANCE_GUARDED": "1" if timeout else "0",
                 "ZHENXUN_LAUNCHER_PID": str(os.getpid()),
                 "ZHENXUN_MAINTENANCE_STARTUP_ID": startup_id,
                 "ZHENXUN_MAINTENANCE_RESULT_PATH": str(path),
@@ -146,6 +212,26 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
         while process.poll() is None:
             if launcher_supervisor.shutdown_deadline is not None:
                 raise asyncio.CancelledError("maintenance_interrupted")
+            now = time.monotonic()
+            if timeout and now - started >= timeout:
+                try:
+                    abort = _claim_preparation(path, startup_id, "timed_out")
+                except (OSError, RuntimeError, ValueError):
+                    abort = False
+                if abort:
+                    launcher_log(
+                        f"{label or action}：准备超过 {timeout} 秒，停止维护进程"
+                    )
+                    raise MaintenanceTimeout(MaintenanceTimeout.code)
+                launcher_log(
+                    f"{label or action}：已超时，无法确认可安全中止，等待事务收尾"
+                )
+                timeout = None
+            if now >= next_notice:
+                launcher_log(
+                    f"{label or action}：等待维护进程，已耗时 {now - started:.0f} 秒"
+                )
+                next_notice = now + 30
             await asyncio.sleep(0.1)
         result = read_json_locked(path, {})
         if (
@@ -154,7 +240,7 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
             or not result.get("completed")
         ):
             if (
-                action == "verify-dependencies"
+                action in {"verify-dependencies", "sync-core", "plugin-requirements"}
                 and result.get("startup_id") == startup_id
             ):
                 from zhenxun.services.nonebot_store.dependencies import (
@@ -166,6 +252,11 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
                     details=result.get("details"),
                 )
             raise RuntimeError("maintenance_failed")
+        if label:
+            outcome = "已应用，等待启动验证" if result.get("value") else "未应用"
+            launcher_log(
+                f"{label}：{outcome}，耗时 {time.monotonic() - started:.1f} 秒"
+            )
         return bool(result.get("value"))
     finally:
         await launcher_supervisor.stop_process(process, allow_force=True)

@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING
+
+from zhenxun.services.ai.utils.doc_parse import IMAGE_TYPES
 
 if TYPE_CHECKING:
     import numpy as np
@@ -138,7 +141,14 @@ class _Index:
             for i, vector in enumerate(images):
                 if self.has_image[i]:
                     self.image_vectors[i] = vector
-        self._build_bm25([str(r[3] or "").split() for r in rows])
+        words = [str(r[3] or "").split() for r in rows]
+        # 独立图片的名称常比识图描述准确；不把文档标题重复计入每张插图。
+        for i, image in enumerate(self.images):
+            if image and (title := self.doc_titles.get(self.doc_ids[i])):
+                path = Path(title)
+                if path.suffix.lower() in IMAGE_TYPES:
+                    words[i].extend(tokenize(path.stem))
+        self._build_bm25(words)
 
     def _build_bm25(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
         """构建 CSR 倒排的 BM25 权重"""
@@ -218,14 +228,14 @@ class _Index:
             bm25 = bm25 / bm25.max()
         return cosine, bm25
 
-    def search_candidates(
+    def _rank(
         self,
         query: np.ndarray | None,
         words: list[str],
         k: int,
         automatic: bool = False,
-    ) -> list[tuple[int, float, float]]:
-        """检索并返回候选行的原始余弦分与原始 BM25 分，供跨库统一归一化融合
+    ) -> list[tuple[int, float, float, float]]:
+        """单库与跨库检索共用同一套候选过滤和排序
 
         参数:
             query: 归一化查询向量，为空时只用全文检索
@@ -234,7 +244,7 @@ class _Index:
             automatic: 是否启用自动召回过滤阈值
 
         返回:
-            list[tuple[int, float, float]]: (行号, 余弦分, 原始 BM25 分)
+            list[tuple[int, float, float, float]]: 行号、余弦分、原始 BM25 分、融合分
         """
         import numpy as np
 
@@ -245,12 +255,33 @@ class _Index:
         norm_bm25 = raw_bm25 / raw_bm25.max() if raw_bm25.max() > 0 else raw_bm25
         score = cosine + BM25_WEIGHT * norm_bm25
         if automatic:
-            score = np.where((self.coverage(words) >= 0.5) | (cosine >= 0.65), score, 0)
+            relevant = (self.coverage(words) >= 0.5) | (cosine >= 0.65)
+        else:
+            # 仅排除无词项命中且近乎正交的候选。按维度估算随机余弦量级，
+            # 低维模型也不提高到自动注入的强匹配门槛。
+            noise = min(0.1, 2 / max(self.dim, 1) ** 0.5)
+            relevant = (raw_bm25 > 0) | (cosine > noise)
+        score = np.where(relevant, score, 0)
         k = min(k, n)
         top = np.argpartition(-score, k - 1)[:k]
         top = top[np.argsort(-score[top])]
         return [
-            (int(i), float(cosine[i]), float(raw_bm25[i])) for i in top if score[i] > 0
+            (int(i), float(cosine[i]), float(raw_bm25[i]), float(score[i]))
+            for i in top
+            if score[i] > 0
+        ]
+
+    def search_candidates(
+        self,
+        query: np.ndarray | None,
+        words: list[str],
+        k: int,
+        automatic: bool = False,
+    ) -> list[tuple[int, float, float]]:
+        """返回候选行的原始分，供跨库统一归一化。"""
+        return [
+            (i, cosine, bm25)
+            for i, cosine, bm25, _ in self._rank(query, words, k, automatic)
         ]
 
     def coverage(self, words: list[str]) -> np.ndarray:
@@ -300,16 +331,4 @@ class _Index:
         异常:
             ValueError: 查询向量维度与索引不一致
         """
-        import numpy as np
-
-        n = len(self.ids)
-        if not n:
-            return []
-        cosine, bm25 = self.scores(query, words)
-        score = cosine + BM25_WEIGHT * bm25
-        if automatic:
-            score = np.where((self.coverage(words) >= 0.5) | (cosine >= 0.65), score, 0)
-        k = min(k, n)
-        top = np.argpartition(-score, k - 1)[:k]
-        top = top[np.argsort(-score[top])]
-        return [(int(i), float(score[i])) for i in top if score[i] > 0]
+        return [(i, score) for i, _, _, score in self._rank(query, words, k, automatic)]

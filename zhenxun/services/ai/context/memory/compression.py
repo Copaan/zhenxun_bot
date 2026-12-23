@@ -228,18 +228,14 @@ class ToolPrunerReducer(BaseMemoryReducer):
             part_changed = False
             for p in msg.content:
                 if isinstance(p, ToolReturnPart):
-                    old_len = len(str(p.output))
-                    new_p = model_copy(
-                        p,
-                        update={
-                            "output": f"[数据过载自动截断 - 原长度: {old_len} 字符]"
-                        },
-                    )
-                    new_content.append(new_p)
-                    part_changed = True
-                    changed = True
-                else:
-                    new_content.append(p)
+                    output = str(p.output)
+                    # 短回执里的编号和操作结果是后续追问的依据。
+                    if len(output) > 128:
+                        notice = f"[较早的工具结果已省略，原长 {len(output)} 字符]"
+                        p = model_copy(p, update={"output": notice})
+                        part_changed = True
+                        changed = True
+                new_content.append(p)
 
             if part_changed:
                 new_msg = model_copy(

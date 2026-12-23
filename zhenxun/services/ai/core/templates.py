@@ -3,6 +3,15 @@ import re
 import secrets
 
 _TAG_LIKE = re.compile(r"<(?=\s*/?\s*[^\W\d])")
+_GROUP_BACKGROUND = re.compile(
+    r"^你上次发言之后群里的新消息：\s*<(group_chat-[0-9a-f]{8})>.*?</\1>\s*",
+    re.S,
+)
+
+
+def strip_group_background(text: str) -> str:
+    """仅剥离带成对标记的群聊背景，保留其后的用户正文。"""
+    return _GROUP_BACKGROUND.sub("", text, count=1)
 
 
 def wrap_untrusted(

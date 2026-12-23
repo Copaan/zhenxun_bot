@@ -3,7 +3,7 @@
 import asyncio
 from collections import deque
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 import time
 from typing import Any, ClassVar
@@ -13,7 +13,8 @@ from nonebot.adapters import Event
 from nonebot_plugin_alconna import At, Other, Reply, Text, UniMessage
 
 from zhenxun.configs.config import BotConfig
-from zhenxun.services.ai.core.templates import wrap_untrusted
+from zhenxun.services.ai.core.engine.token_counter import token_counter
+from zhenxun.services.ai.core.templates import strip_group_background, wrap_untrusted
 
 AI_SEND: ContextVar[bool] = ContextVar("ai_chat_send", default=False)
 
@@ -76,7 +77,6 @@ class BackgroundSnapshot:
     sequences: tuple[int, ...]
     text: str | None
     truncated: bool = False
-    latest_only: bool = False
 
 
 def source_message_id(event: Event) -> str | None:
@@ -158,10 +158,6 @@ _NAME_TABLE = str.maketrans({"(": "（", ")": "）", "#": "＃", ":": "："})
 _INLINE_CQ = re.compile(r"(?:\[|&#91;)CQ:(image|record|video|file)(?:,|&#44;)", re.I)
 _CQ_BOUNDARY = re.compile(r"[\[\]]|&#9[13];")
 _INLINE_MEDIA = re.compile(r"(?:base64://|data:[\w.+/-]+;base64,)", re.I)
-_BACKGROUND = re.compile(
-    r"^你上次发言之后群里的新消息：\s*<(group_chat-[0-9a-f]{8})>.*?</\1>\s*",
-    re.S,
-)
 
 
 def media_summary(text: str) -> str:
@@ -186,7 +182,7 @@ def media_summary(text: str) -> str:
 
 def history_text(text: str) -> str:
     """去掉旧 DSH 历史中已渲染的群背景，保留原始输入。"""
-    return media_summary(_BACKGROUND.sub("", text, count=1))
+    return media_summary(strip_group_background(text))
 
 
 def summarize(message: UniMessage) -> str:
@@ -214,16 +210,24 @@ def summarize(message: UniMessage) -> str:
     return "".join(parts).strip()
 
 
+class _GroupLines(deque[ChatLine]):
+    """群缓冲只额外保留最近两页容量的撤回编号，不保留撤回正文。"""
+
+    def __init__(self, size: int):
+        super().__init__(maxlen=size)
+        self.recalled: deque[str] = deque(maxlen=2 * size)
+
+
 class ChatBuffer:
     """每个群最近消息的内存环形缓冲（含 Bot 自己的发言）"""
 
-    _lines: ClassVar[dict[tuple[str, str], deque[ChatLine]]] = {}
+    _lines: ClassVar[dict[tuple[str, str], _GroupLines]] = {}
     _cursors: ClassVar[dict[tuple[str, str], int]] = {}
     _sequence: ClassVar[int] = 0
-    _confirmed: ClassVar[dict[tuple[str, str], set[int]]] = {}
     _epochs: ClassVar[dict[tuple[str, str], int]] = {}
     _evicted: ClassVar[dict[tuple[str, str], int]] = {}
     MAX_LINES = 50
+    BACKGROUND_TOKENS = 3000
 
     @classmethod
     def record(cls, bot_id: str, group_id: str, line: ChatLine) -> bool:
@@ -238,8 +242,10 @@ class ChatBuffer:
             return False
         key = (bot_id, group_id)
         if key not in cls._lines:
-            cls._lines[key] = deque(maxlen=cls.MAX_LINES)
+            cls._lines[key] = _GroupLines(cls.MAX_LINES)
         if line.message_id:
+            if line.message_id in cls._lines[key].recalled:
+                return False
             for row in reversed(cls._lines[key]):
                 if row.message_id == line.message_id:
                     line.sequence = row.sequence
@@ -365,7 +371,6 @@ class ChatBuffer:
         key = (bot_id, group_id)
         cls._sequence += 1
         cls._epochs[key] = cls._cursors[key] = cls._sequence
-        cls._confirmed.pop(key, None)
         from ._proactive import Proactive
 
         Proactive.reset_background(bot_id, group_id)
@@ -426,11 +431,65 @@ class ChatBuffer:
 
     @classmethod
     def withdraw(cls, bot: str, group: str, message_id: str) -> None:
-        """根据平台撤回通知移除对应消息的背景资格。"""
-        for line in reversed(cls._lines.get((bot, group), ())):
+        """撤回也可能指向已经离开缓冲、仍在本轮历史页里的消息。"""
+        key = (bot, group)
+        if key not in cls._lines:
+            cls._lines[key] = _GroupLines(cls.MAX_LINES)
+        rows = cls._lines[key]
+        rows.recalled.append(message_id)
+        for line in reversed(rows):
             if line.message_id == message_id:
                 line.withdrawn = True
                 return
+
+    @classmethod
+    def withdrawn_ids(cls, bot: str, group: str) -> frozenset[str]:
+        """用于历史页失效与协议、存档结果过滤。"""
+        rows = cls._lines.get((bot, group))
+        if rows is None:
+            return frozenset()
+        return frozenset(rows.recalled).union(
+            row.message_id for row in rows if row.withdrawn and row.message_id
+        )
+
+    @classmethod
+    def fit_background(
+        cls, lines: list[ChatLine], prefix: str = "", *, budget: int = BACKGROUND_TOKENS
+    ) -> tuple[list[ChatLine], str | None, bool]:
+        """从最近的消息向前取连续背景；仅当最新一条也放不下时节选正文。"""
+        if not lines or budget <= 0:
+            return [], None, bool(lines)
+
+        def render(rows: list[ChatLine]) -> str:
+            return prefix + wrap_untrusted(cls._format(rows), "group_chat")
+
+        # 先试完整窗口，超过预算时只保留能放下的最新一段，仍按发言顺序展示。
+        text = render(lines)
+        if token_counter._count_text(text) <= budget:
+            return lines, text, False
+        low, high = 0, len(lines)
+        best = None
+        while low + 1 < high:
+            mid = (low + high) // 2
+            candidate = render(lines[-mid:])
+            if token_counter._count_text(candidate) <= budget:
+                low, best = mid, candidate
+            else:
+                high = mid
+        if best:
+            return lines[-low:], best, True
+
+        last = lines[-1]
+        low, high = 0, len(last.text) // 2
+        while low + 1 < high:
+            mid = (low + high) // 2
+            excerpt = last.text[:mid] + "…[中间省略]…" + last.text[-mid:]
+            candidate = render([replace(last, text=excerpt)])
+            if token_counter._count_text(candidate) <= budget:
+                low, best = mid, candidate
+            else:
+                high = mid
+        return lines[-1:] if best else [], best, True
 
     @classmethod
     def background(
@@ -462,9 +521,7 @@ class ChatBuffer:
         ][-size:]
         if size <= 0 or not lines:
             return None
-        return "群里最近的聊天记录：\n" + wrap_untrusted(
-            cls._format(lines), "group_chat"
-        )
+        return cls.fit_background(lines, "群里最近的聊天记录：\n")[1]
 
     @classmethod
     def anchor(
@@ -505,15 +562,16 @@ class ChatBuffer:
         size: int,
         run_id: str,
         revision: int,
-        excluded: frozenset[int] = frozenset(),
         *,
+        after: int = 0,
+        exclude: int | None = None,
         recent_since: float | None = None,
+        budget: int = BACKGROUND_TOKENS,
     ) -> BackgroundSnapshot:
-        """按锚点读取未消费背景；插话只取时间窗口内最靠近锚点的一段。"""
+        """读取锚点之前最近的未消费背景，插话额外限制时间窗口。"""
         key = (bot_id, group_id)
-        since = cls._cursors.get(key, 0)
+        since = max(after, cls._cursors.get(key, 0))
         buffered = list(cls._lines.get(key, ()))
-        confirmed = cls._confirmed.get(key, set())
         lines = [
             line
             for line in buffered
@@ -521,19 +579,13 @@ class ChatBuffer:
             and not line.cancelled_input
             and not line.withdrawn
             and since < line.sequence < anchor
-            and line.sequence not in confirmed
-            and line.sequence not in excluded
+            and line.sequence != exclude
+            and (recent_since is None or line.at >= recent_since)
         ]
-        if recent_since is None:
-            selected = lines[: max(0, size)]
-        else:
-            recent = [line for line in lines if line.at >= recent_since]
-            selected = recent[-size:] if size > 0 else []
-        text = (
-            "你上次发言之后群里的新消息：\n"
-            + wrap_untrusted(cls._format(selected), "group_chat")
-            if selected
-            else None
+        selected, text, clipped = cls.fit_background(
+            lines[-size:] if size > 0 else [],
+            "你上次发言之后群里的新消息：\n",
+            budget=budget,
         )
         return BackgroundSnapshot(
             uuid.uuid4().hex,
@@ -544,13 +596,12 @@ class ChatBuffer:
             anchor,
             tuple(line.sequence for line in selected),
             text,
-            len(selected) < len(lines) or cls._evicted.get(key, 0) > since,
-            recent_since is not None,
+            clipped or len(selected) < len(lines) or cls._evicted.get(key, 0) > since,
         )
 
     @classmethod
     def confirm(cls, snapshot: BackgroundSnapshot, run_id: str, revision: int) -> bool:
-        """仅有效结算后推进游标；插话截止到触发点，普通对话保留未消费区段。"""
+        """有效结算后推进至触发点，被窗口淘汰的旧话题不再补入下一轮。"""
         key = snapshot.key
         if (
             snapshot.run_id != run_id
@@ -558,26 +609,7 @@ class ChatBuffer:
             or snapshot.epoch != cls._epochs.get(key, 0)
         ):
             return False
-        confirmed = cls._confirmed.setdefault(key, set())
-        confirmed.update((*snapshot.sequences, snapshot.anchor))
-        cursor = cls._cursors.get(key, 0)
-        if snapshot.latest_only:
-            cursor = max(cursor, snapshot.anchor)
-        lines = cls._lines.get(key, ())
-        for line in lines:
-            if line.sequence <= cursor:
-                continue
-            if (
-                not line.is_ai
-                and not line.cancelled_input
-                and not line.withdrawn
-                and line.sequence not in confirmed
-            ):
-                break
-            cursor = line.sequence
-        cls._cursors[key] = cursor
-        live = {line.sequence for line in lines}
-        cls._confirmed[key] = {seq for seq in confirmed if seq > cursor and seq in live}
+        cls._cursors[key] = max(cls._cursors.get(key, 0), snapshot.anchor)
         return True
 
 

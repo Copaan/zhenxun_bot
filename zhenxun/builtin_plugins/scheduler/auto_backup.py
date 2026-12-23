@@ -12,6 +12,7 @@ from nonebot_plugin_apscheduler import scheduler
 
 from zhenxun.configs.config import Config
 from zhenxun.services.log import logger
+from zhenxun.services.migration.paths import io_path, is_link, local_state
 
 Config.add_plugin_config(
     "_backup",
@@ -48,41 +49,18 @@ Config.add_plugin_config(
 _BACKUP_LOCK = asyncio.Lock()
 
 
-def _is_link(path: Path) -> bool:
-    """判断单个路径是否为符号链接或 Windows 重解析点。"""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    return bool(
-        stat.S_ISLNK(info.st_mode)
-        or getattr(info, "st_file_attributes", 0)
-        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024)
-    )
-
-
 def _check_links(path: Path, *, stop_at: Path | None = None) -> None:
     """拒绝路径及已有父目录中的符号链接和重解析点。"""
     current = path
     while True:
         if stop_at is not None and current == stop_at:
             break
-        if _is_link(current):
+        if is_link(current):
             raise ValueError(f"backup_link_not_allowed:{current}")
         parent = current.parent
         if parent == current:
             break
         current = parent
-
-
-def _excluded_runtime_dirs(root: Path) -> tuple[Path, ...]:
-    """返回可重建或仅含运行期锁/租约文件的子目录，备份时自动跳过。"""
-    resolved = root.resolve()
-    return (
-        resolved / "data" / "ai" / "dsh" / "sdk-install",
-        resolved / "data" / "runtime" / "instance",
-        resolved / "data" / "runtime" / "nonebot-site-packages",
-    )
 
 
 def _backup_paths(value: str, root: Path) -> tuple[Path, Path]:
@@ -151,7 +129,7 @@ def _copy_backup(
     target: Path,
     stop: threading.Event,
     *,
-    excluded: tuple[Path, ...] = (),
+    instance_root: Path | None = None,
     skipped_links: list[str] | None = None,
     source_stop: Path | None = None,
     target_stop: Path | None = None,
@@ -166,13 +144,15 @@ def _copy_backup(
         with os.scandir(source) as entries:
             for entry in entries:
                 child = Path(entry.path)
-                if any(child == skip for skip in excluded):
+                if instance_root and local_state(
+                    child.relative_to(instance_root).as_posix()
+                ):
                     continue
                 try:
                     child_info = child.lstat()
                 except FileNotFoundError:
                     continue
-                if _is_link(child) or not (
+                if is_link(child) or not (
                     stat.S_ISDIR(child_info.st_mode) or stat.S_ISREG(child_info.st_mode)
                 ):
                     if skipped_links is not None:
@@ -184,7 +164,7 @@ def _copy_backup(
                     child,
                     target / entry.name,
                     stop,
-                    excluded=excluded,
+                    instance_root=instance_root,
                     skipped_links=skipped_links,
                     source_stop=source,
                     target_stop=target,
@@ -216,7 +196,7 @@ def _copy_backup(
 def _remove_backup(path: Path, *, stop_at: Path | None = None) -> None:
     _check_links(path, stop_at=stop_at)
     if path.is_dir():
-        shutil.rmtree(path)
+        shutil.rmtree(io_path(path))
     else:
         path.unlink(missing_ok=True)
 
@@ -246,13 +226,13 @@ def _backup_one(
     skipped_links: list[str] = []
     try:
         _copy_backup(
-            source,
-            stage,
+            io_path(source),
+            io_path(stage),
             stop,
-            excluded=_excluded_runtime_dirs(base_root),
+            instance_root=io_path(source_stop) if source_stop else None,
             skipped_links=skipped_links,
-            source_stop=source_stop,
-            target_stop=target_stop,
+            source_stop=io_path(source_stop) if source_stop else None,
+            target_stop=io_path(target_stop),
         )
         if skipped_links:
             preview = ", ".join(skipped_links[:5])
@@ -290,9 +270,15 @@ def _run_backup(values: list[str], root: Path, stop: threading.Event) -> dict:
     """顺序执行各来源并汇总成功、跳过、失败和清理状态。"""
     counts: Counter = Counter()
     selected: list[tuple[Path, Path]] = []
+    resolved = root.resolve()
     for value in values:
         try:
             source, target = _backup_paths(value, root)
+            if source.is_relative_to(resolved) and local_state(
+                source.relative_to(resolved).as_posix()
+            ):
+                counts["excluded"] += 1
+                continue
             if not source.exists():
                 counts["missing"] += 1
                 continue

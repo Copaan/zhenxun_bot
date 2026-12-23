@@ -14,6 +14,7 @@ from zhenxun.utils.restart_state import (
     read_restart_state,
 )
 
+from .maintenance import MaintenanceTimeout, maintenance_stage
 from .maintenance import run as run_maintenance
 from .supervisor import launcher_log
 
@@ -71,22 +72,26 @@ class PluginTransactions:
             self.restart_markers = {}
 
         parent = mutation_owner()
-        if (
-            not parent
-            and nonebot_runtime.environment_resync_required()
-            and await run_maintenance("nonebot-resync")
-        ):
-            launcher_log("解释器或核心依赖已变化，依赖层将按当前环境重新同步")
+        if not parent and nonebot_runtime.environment_resync_required():
+            try:
+                if await run_maintenance("nonebot-resync"):
+                    launcher_log("解释器或核心依赖已变化，依赖层将按当前环境重新同步")
+            except MaintenanceTimeout:
+                launcher_log("依赖环境检查超时，保留当前依赖层")
         source_before = source_store.pending_transaction()
         dependencies_ready = source_store.prepare_dependency_transaction()
         nonebot_before = nonebot_storage.pending_transaction()
         nonebot_applied = False
-        if dependencies_ready and nonebot_storage.pending_transaction():
-            nonebot_applied = await run_maintenance("nonebot-apply")
+        if dependencies_ready and nonebot_before:
+            try:
+                nonebot_applied = await run_maintenance("nonebot-apply")
+            except MaintenanceTimeout:
+                nonebot_runtime.fail_timed_out_build(nonebot_before)
         nonebot_after = nonebot_storage.pending_transaction()
         nonebot_failed = bool(
             nonebot_before
-            and nonebot_before.get("state") == "pending_restart"
+            and nonebot_before.get("state")
+            in {"pending_restart", "building", "migration_blocked"}
             and nonebot_after
             and nonebot_after.get("state")
             in {"failed", "migration_blocked", "recovery_required"}
@@ -97,14 +102,18 @@ class PluginTransactions:
                 or "dependency_layer_build_failed",
                 (nonebot_after or {}).get("error_details"),
             )
-        source_applied = (
-            await run_maintenance("source-apply")
-            if dependencies_ready
+        if (
+            dependencies_ready
             and not nonebot_failed
             and not nonebot_runtime.recovery_required()
             and source_before
-            else False
-        )
+        ):
+            try:
+                await run_maintenance("source-apply")
+            except MaintenanceTimeout as error:
+                source_store.fail_pending_transaction(
+                    error.code, expected_revision=source_before["revision"]
+                )
         source_after = source_store.pending_transaction()
         source_failed = bool(
             source_before
@@ -112,17 +121,12 @@ class PluginTransactions:
             and source_after
             and source_after.get("state") == "failed"
         )
-        if source_applied:
-            launcher_log("真寻插件源码事务已应用，等待 worker 启动验证")
         if source_failed and nonebot_applied:
             rolled_back = nonebot_runtime.rollback_for_launcher()
-            nonebot_applied = False
             launcher_log(
                 "真寻插件源码事务应用失败；依赖回滚"
                 + ("已确认" if rolled_back else "待处理")
             )
-        if nonebot_applied:
-            launcher_log("NoneBot 插件依赖层已构建，等待 worker 启动验证")
         recovery = nonebot_runtime.recovery_required()
         self.source_pending = source_store.pending_transaction()
         self.verify_source = bool(
@@ -156,14 +160,14 @@ class PluginTransactions:
         if not ready:
             launcher_log("managed plugin worker failed, rolling back transaction")
             return [{"code": "worker_health_check_failed"}]
-        nonebot_ok, nonebot_result = (
-            nonebot_runtime.startup_verification()
-            if self.verify_nonebot
-            else (True, {})
-        )
-        source_ok, source_result = (
-            source_store.startup_verification() if self.verify_source else (True, {})
-        )
+        nonebot_ok, nonebot_result = True, {}
+        source_ok, source_result = True, {}
+        if self.verify_nonebot:
+            with maintenance_stage("验证插件依赖层"):
+                nonebot_ok, nonebot_result = nonebot_runtime.startup_verification()
+        if self.verify_source:
+            with maintenance_stage("验证插件模块"):
+                source_ok, source_result = source_store.startup_verification()
         if nonebot_ok and source_ok:
             child = nonebot_storage.pending_transaction() or {}
             if child.get("parent_operation_id") and nonebot_result.get("failed"):
@@ -253,4 +257,4 @@ class PluginTransactions:
         if self.verify_source:
             source_store.finalize_pending_transaction()
             self.settle_source_restart_markers()
-        launcher_log("managed plugin transaction passed startup verification")
+        launcher_log("插件事务提交完成，插件运行状态请查看启动摘要")

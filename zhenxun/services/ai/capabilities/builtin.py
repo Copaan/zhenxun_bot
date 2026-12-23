@@ -55,15 +55,16 @@ class StuckDetectionCapability(AbstractCapability):
         if count >= 5:
             context.state.setdefault("_disabled_tools", set()).add(tool_name)
             return ToolResult(
-                output=(
-                    "这个工具的相同调用已重复多次，本轮停止调用，" "请用已有信息回答。"
-                )
+                output="相同调用已重复多次，该工具本轮停用。", outcome="skipped"
             ).as_error(False)
         result = await handler(arguments)
-        if count >= 3 and isinstance(result, ToolResult):
-            result.add_notice(
-                f"[提醒] 相同调用已重复 {count} 次，" "请停止重复并总结现有结果。"
-            )
+        if (
+            count >= 3
+            and isinstance(result, ToolResult)
+            and not result.is_error
+            and not result.reused
+        ):
+            result.add_notice(f"相同参数已调用 {count} 次，请使用已有结果。")
         return result
 
 
@@ -136,9 +137,9 @@ class ToolRetryAndReflectionCapability(AbstractCapability):
 
         disabled = context.state.setdefault("_disabled_tools", set())
         if tool_name in disabled:
-            return ToolResult(
-                output="该工具本轮暂不可用，请根据已有信息直接回复。"
-            ).as_error(False)
+            return ToolResult(output="该工具本轮已停用。", outcome="skipped").as_error(
+                False
+            )
         try:
             result = await handler(arguments)
         except Exception as error:
@@ -146,7 +147,7 @@ class ToolRetryAndReflectionCapability(AbstractCapability):
                 _get_tool_meta(context.call.current_tool, "read_only", False)
             ) and not isinstance(error, PermissionError)
             result = ToolResult(
-                output=f"工具执行失败（{type(error).__name__}），未确认完成。"
+                output=f"调用异常（{type(error).__name__}）。"
             ).as_error(
                 readonly,
                 uncertain=not readonly and not isinstance(error, PermissionError),
@@ -157,9 +158,15 @@ class ToolRetryAndReflectionCapability(AbstractCapability):
             return result
         failures = context.run.tool_retries.get(tool_name, 0) + 1
         context.run.tool_retries[tool_name] = failures
-        if not result.is_retryable or failures > context.run.tool_max_retries:
+        if (
+            result.uncertain
+            or not result.is_retryable
+            or failures > context.run.tool_max_retries
+        ):
             disabled.add(tool_name)
-            result.add_notice("该工具本轮停用，本轮不再重试。请如实说明未完成的部分。")
+            # 未确认的写操作由执行器在登记防重放时统一提示。
+            if not result.uncertain:
+                result.add_notice("该工具本轮停用，后续调用将不执行。")
             result.is_retryable = False
         return result
 
@@ -190,19 +197,10 @@ class ReflexionCapability(AbstractCapability):
     async def wrap_tool_execute(self, context, tool_name, arguments, handler):
         try:
             return await handler(arguments)
-        except Exception as error:
+        except (ToolRetryError, ModelRetry) as error:
             from zhenxun.services.ai.tools.models import ToolResult
 
-            if isinstance(error, ToolRetryError | ModelRetry):
-                error_msg = getattr(error, "message", str(error))
-                feedback_prompt = self._PROMPT_TEMPLATES["default_retry"].format(
-                    error_msg=error_msg
-                )
-                context.run.add_system_prompt(feedback_prompt)
-                return ToolResult(
-                    output=f"执行失败：{error_msg}",
-                ).as_error()
-            raise error.with_traceback(None) from None
+            return ToolResult(output=error.message).as_error()
 
     def _extract_error_info(
         self, e: Exception, current_response_text: str

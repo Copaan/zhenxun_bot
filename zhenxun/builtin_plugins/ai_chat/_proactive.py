@@ -19,7 +19,6 @@ from tortoise.timezone import localtime
 from zhenxun.configs.config import BotConfig, Config
 from zhenxun.models.ai_agent_run import AIAgentRun
 from zhenxun.models.ai_chat_group import AIChatGroup
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.log import logger
 from zhenxun.utils.platform import PlatformUtils
 from zhenxun.utils.pydantic_compat import model_validate
@@ -747,7 +746,8 @@ class Proactive:
             since=claim.since,
             through=claim.anchor,
         )
-        if not rows:
+        rows, chat, _ = ChatBuffer.fit_background(rows)
+        if not chat:
             return None
         if not claim.trigger:
             claim.trigger = rows[-1]
@@ -759,7 +759,7 @@ class Proactive:
         claim.watching = targets
         prompt = LISTEN_PROMPT.format(
             name=BotConfig.self_nickname or "Bot",
-            chat=wrap_untrusted(ChatBuffer._format(rows), "group_chat"),
+            chat=chat,
         )
 
         def select(result):

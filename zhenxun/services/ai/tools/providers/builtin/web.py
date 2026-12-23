@@ -1,10 +1,12 @@
+import asyncio
 from itertools import count
+import re
 from typing import Any
 from urllib.parse import quote
 
 from zhenxun.services.ai.config import get_llm_config
 from zhenxun.services.ai.config.presets import detect_preset
-from zhenxun.services.ai.core.exceptions import LLMException
+from zhenxun.services.ai.core.exceptions import LLMException, ResponseParseException
 from zhenxun.services.ai.core.stream_events import UserCustomEvent
 from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
@@ -26,6 +28,8 @@ _FETCH = ("deepseek", "kimi", "jina")
 """提供网页读取的搜索服务，其余服务读取网页时使用 Jina Reader"""
 _SNIPPET_LIMIT = 500
 _FETCH_LIMIT = 8000
+_PAGE_CACHE_CHARS = 1_000_000
+"""单轮网页正文缓存总字符上限，不跨会话保留"""
 _ROTATION = count()
 """多个密钥轮换使用的起始序号"""
 _KEY_ERRORS = {401, 402, 403, 429, 432, 433}
@@ -35,11 +39,19 @@ SEARCH_HINT = "__search_hint__"
 
 _WEB_GUIDANCE = (
     "## 联网搜索\n"
-    "遇到时效性问题（新闻、版本、价格、赛事）或拿不准的事实，先搜索再回答，"
-    "搜不到再如实说明；日常闲聊和已知常识无需搜索，回答用自己的话概括。"
+    "用联网搜索核实公开事实和近期信息，不用公网搜索代替群记录或内部资料。"
 )
 _FETCH_GUIDANCE = "对方给出网页链接并询问内容时，优先读取链接正文。"
 _NO_FETCH_GUIDANCE = "当前仅能查看搜索摘要，无法直接抓取完整网页正文。"
+
+
+def dsh_native_guidance(can_fetch: bool) -> str:
+    """原生搜索只返回摘要，网页读取能力以实际桥接清单为准。"""
+    return (
+        _WEB_GUIDANCE
+        + "本轮使用原生 web_search。"
+        + ("" if can_fetch else _NO_FETCH_GUIDANCE)
+    )
 
 
 def _web_instructions(names: frozenset[str]) -> list[str]:
@@ -73,6 +85,11 @@ def _search_service(
     if vendor == "jina":
         return vendor, [], None
     return None
+
+
+def _fetch_only(service: tuple[str, list[str], str | None] | None) -> bool:
+    """无密钥的 Jina 仅提供 Reader，不能替代原生搜索。"""
+    return service is not None and service[0] == "jina" and not service[1]
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -117,16 +134,47 @@ async def _request(
             if key:
                 headers["Authorization"] = f"Bearer {key}"
             response = await client.request(method, url, json=json, headers=headers)
-            if response.status_code < 400:
-                return response.json()
-            error = LLMException(
-                f"HTTP {response.status_code}: {_clip(response.text, 300)}"
+            if 200 <= response.status_code < 300:
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    raise ResponseParseException("联网服务未返回有效 JSON。") from exc
+            reason = (
+                "联网服务暂不可用"
+                if response.status_code >= 500
+                else "联网请求未获接受"
             )
+            error = LLMException(f"{reason}（HTTP {response.status_code}）。")
             if response.status_code not in _KEY_ERRORS:
                 break
             if len(keys) > 1:
                 logger.warning(f"搜索接口密钥不可用，换下一个密钥: {error}")
     raise error or LLMException("搜索接口请求失败")
+
+
+def _response_object(data: Any) -> dict:
+    """排除 HTTP 成功但业务失败的响应，不向模型转发服务端错误正文。"""
+    if not isinstance(data, dict):
+        raise ResponseParseException("联网服务响应结构无效。")
+    if (
+        data.get("error")
+        or data.get("success") is False
+        or str(data.get("code", 0)) not in {"0", "200"}
+    ):
+        raise LLMException("联网服务返回错误，无法核实结果。")
+    return data
+
+
+def _search_rows(data: Any, *path: str) -> list[dict]:
+    """只有服务明确返回空列表时，才表示查询成功但没有匹配结果。"""
+    for key in path:
+        data = _response_object(data).get(key)
+    if not isinstance(data, list) or any(
+        not isinstance(row, dict) or not (row.get("url") or row.get("link"))
+        for row in data
+    ):
+        raise ResponseParseException("搜索结果结构无效，无法核实结果。")
+    return data
 
 
 async def search_web(query: str, count: int | None = None) -> str:
@@ -156,7 +204,7 @@ async def search_web(query: str, count: int | None = None) -> str:
                 r.get("summary") or r.get("snippet"),
                 r.get("date"),
             )
-            for r in data.get("results") or []
+            for r in data["results"]
         ]
     elif vendor == "kimi":
         data = await _request(
@@ -167,7 +215,7 @@ async def search_web(query: str, count: int | None = None) -> str:
         )
         items = [
             (r.get("title"), r.get("url"), r.get("snippet"), r.get("date"))
-            for r in data.get("search_results") or []
+            for r in _search_rows(data, "search_results")
         ]
     elif vendor == "glm":
         data = await _request(
@@ -183,7 +231,7 @@ async def search_web(query: str, count: int | None = None) -> str:
         )
         items = [
             (r.get("title"), r.get("link"), r.get("content"), r.get("publish_date"))
-            for r in data.get("search_result") or []
+            for r in _search_rows(data, "search_result")
         ]
     elif vendor == "jina":
         if not keys:
@@ -196,7 +244,7 @@ async def search_web(query: str, count: int | None = None) -> str:
                 r.get("description") or r.get("content"),
                 r.get("date"),
             )
-            for r in (data.get("data") or [])[:count]
+            for r in _search_rows(data, "data")[:count]
         ]
     elif vendor == "tavily":
         data = await _request(
@@ -207,7 +255,7 @@ async def search_web(query: str, count: int | None = None) -> str:
         )
         items = [
             (r.get("title"), r.get("url"), r.get("content"), r.get("published_date"))
-            for r in data.get("results") or []
+            for r in _search_rows(data, "results")
         ]
     else:
         data = await _request(
@@ -216,7 +264,7 @@ async def search_web(query: str, count: int | None = None) -> str:
             keys,
             {"query": query, "count": count, "summary": False},
         )
-        pages = ((data.get("data") or {}).get("webPages") or {}).get("value") or []
+        pages = _search_rows(data, "data", "webPages", "value")
         items = [
             (
                 r.get("name") or r.get("title"),
@@ -229,15 +277,8 @@ async def search_web(query: str, count: int | None = None) -> str:
     return _format_results(items)
 
 
-async def fetch_web(url: str) -> str:
-    """通过搜索服务读取网页正文，网页由服务端抓取
-
-    参数:
-        url: 网页地址
-
-    返回:
-        str: 网页标题与正文 (Markdown)
-    """
+async def _read_page(url: str) -> tuple[str, str]:
+    """通过搜索服务读取网页，分别返回标题和未经截断的正文。"""
     if not url.startswith(("http://", "https://")):
         raise LLMException("只能读取 http/https 网页")
     service = _search_service()
@@ -257,14 +298,84 @@ async def fetch_web(url: str) -> str:
             keys,
             {"url": url},
         )
+        data = _response_object(data)
         title, content = data.get("title"), data.get("markdown")
     else:
-        data = (await _request("GET", f"https://r.jina.ai/{url}", keys)).get("data")
-        data = data or {}
+        response = await _request("GET", f"https://r.jina.ai/{url}", keys)
+        data = _response_object(response).get("data")
+        if not isinstance(data, dict):
+            raise ResponseParseException("网页响应结构无效，无法核实内容。")
         title, content = data.get("title"), data.get("content")
-    if not content:
+    if not isinstance(content, str):
+        raise ResponseParseException("网页正文响应结构无效，无法核实内容。")
+    return _clip(title or url, 200), content.strip()
+
+
+async def _cached_page(context: RunContext, url: str) -> tuple[str, str]:
+    """同轮内合并同一网址的并发读取，按获取顺序淘汰旧正文。"""
+    pages = context.state.setdefault("_web_pages", {})
+    locks = context.state.setdefault("_web_page_locks", {})
+    async with locks.setdefault(url, asyncio.Lock()):
+        if url in pages:
+            return pages[url]
+        page = await _read_page(url)
+        size = len(page[1])
+        if 0 < size <= _PAGE_CACHE_CHARS:
+            used = sum(len(p[1]) for p in pages.values())
+            while pages and used + size > _PAGE_CACHE_CHARS:
+                used -= len(pages.pop(next(iter(pages)))[1])
+            pages[url] = page
+        return page
+
+
+async def fetch_web(
+    url: str,
+    keyword: str = "",
+    offset: int = 0,
+    *,
+    context: RunContext | None = None,
+) -> str:
+    """从正文字符偏移处续读或定位原文关键词，预留标题、页码与工具标签空间。"""
+    if offset < 0:
+        raise LLMException("offset 必须是非负字符位置。")
+    if context is None:
+        title, content = await _read_page(url)
+    else:
+        title, content = await _cached_page(context, url)
+    total = len(content)
+    if not total:
         return "网页没有可读取的正文。"
-    return f"# {title or url}\n\n{_clip(content, _FETCH_LIMIT)}"
+    if offset >= total:
+        return f"正文共 {total} 字符，offset={offset} 已到达或超过末尾。"
+
+    limit = context.tool_output_limit if context else 0
+    head = f"# {title}\n\n"
+    size = _FETCH_LIMIT
+    if limit:
+        # 按最长页码预留空间，不能让执行器二次截断导致续读时跳字。
+        marker = (
+            f"正文共 {total} 字符，当前 [{total}, {total})。"
+            f"续读用 offset={total}。\n"
+        )
+        room = limit - len(wrap_untrusted("", "web_page")) - len(marker)
+        if room < 12:
+            return "本轮剩余空间不足，未展示网页。"
+        head = f"# {_clip(title, room // 3)}\n\n"
+        size = min(size, room - len(head))
+    start = offset
+    keyword = keyword.strip()
+    if keyword:
+        if len(keyword) > size:
+            return "关键词超出可展示范围，请用更短的原文片段。"
+        match = re.compile(re.escape(keyword), re.IGNORECASE).search(content, offset)
+        if not match:
+            return f"正文共 {total} 字符，从 offset={offset} 到末尾未找到该关键词。"
+        start = max(offset, match.start() - min(size // 4, size - len(keyword)))
+    end = min(start + size, total)
+    if start or end < total:
+        head += f"正文共 {total} 字符，当前 [{start}, {end})。"
+        head += f"续读用 offset={end}。\n" if end < total else "已到末尾。\n"
+    return head + content[start:end]
 
 
 class WebSearchToolkit(BaseToolkit):
@@ -272,13 +383,15 @@ class WebSearchToolkit(BaseToolkit):
 
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
         payload = await super().resolve(context)
+        if _fetch_only(_search_service()):
+            payload.tools = [t for t in payload.tools if t.name == "web_fetch"]
         payload.instruction_builders.append(_web_instructions)
         return payload
 
     @tool(name="web_search", rules=ToolOptions(metadata={"read_only": True}))
     async def web_search(self, context: RunContext, query: str) -> ToolResult:
         """
-        搜索互联网，返回相关网页的标题、链接与摘要。
+        搜索公开网页，返回标题、链接与摘要。
 
         Args:
             query: 搜索关键词，写具体名称加要查的内容；外文作品可用原文。
@@ -291,29 +404,45 @@ class WebSearchToolkit(BaseToolkit):
         try:
             output = wrap_untrusted(await search_web(query), "search_results")
             return ToolResult(output=output)
-        except Exception as e:
+        except LLMException as e:
             logger.warning(f"联网搜索失败: {e}")
-            return ToolResult(output=f"搜索失败: {e}").as_error()
+            return ToolResult(output=f"搜索失败: {e}").as_error(
+                not isinstance(e, ResponseParseException)
+            )
+        except Exception as e:
+            logger.warning(f"联网搜索失败: {type(e).__name__}")
+            return ToolResult(output="搜索请求未完成，无法核实结果。").as_error()
 
     @tool(name="web_fetch", rules=ToolOptions(metadata={"read_only": True}))
-    async def web_fetch(self, url: str) -> ToolResult:
+    async def web_fetch(
+        self, context: RunContext, url: str, keyword: str = "", offset: int = 0
+    ) -> ToolResult:
         """
-        读取网页正文 (Markdown)，用于查看搜索结果或用户给出的链接的完整内容。
+        读取指定网页正文。长文可按章节名或原文短词定位，也可按返回的位置续读。
 
         Args:
             url: 网页地址，以 http:// 或 https:// 开头。
+            keyword: 从 offset 起定位首个匹配的原文片段，忽略大小写，续读时留空。
+            offset: 正文起始字符位置，从 0 开始。
         """
         try:
-            return ToolResult(output=wrap_untrusted(await fetch_web(url), "web_page"))
-        except Exception as e:
+            text = await fetch_web(url, keyword, offset, context=context)
+            return ToolResult(output=wrap_untrusted(text, "web_page"))
+        except LLMException as e:
             logger.warning(f"读取网页失败: {e}")
-            return ToolResult(output=f"读取失败: {e}").as_error()
+            return ToolResult(output=f"读取失败: {e}").as_error(
+                not isinstance(e, ResponseParseException)
+            )
+        except Exception as e:
+            logger.warning(f"读取网页失败: {type(e).__name__}")
+            return ToolResult(output="网页请求未完成，无法核实正文。").as_error()
 
 
 def web_tools(model: str | None = None) -> list[Any]:
     """按 AI.web_search 配置为模型选择联网搜索工具
 
-    auto 时模型的全部线路都支持原生网页搜索则用原生搜索，否则用搜索服务工具箱；
+    auto 时官方 DeepSeek Responses 线路优先用可用的搜索服务；
+    其他情况在全部线路都支持原生网页搜索时优先原生搜索；
     不能混用内置工具与函数工具的 Gemini 线路按不支持原生搜索处理；
     native 只用原生搜索；api 只用搜索服务；off 不提供。
 
@@ -343,6 +472,15 @@ def web_tools(model: str | None = None) -> list[Any]:
     if mode == "native" and not any(support):
         return []
     if mode == "native" or (support and all(support)):
+        if mode == "auto" and all(
+            r.protocol == "openai_responses"
+            and detect_preset(r.base_url) == "deepseek"
+            and r.profile.tools
+            for r in routes
+        ):
+            service = _search_service()
+            if service and not _fetch_only(service):
+                return [WebSearchToolkit()]
         tools: list[Any] = [Native.web_search()]
         if routes and all(
             (detect_preset(r.base_url) == "deepseek" or r.protocol == "gemini")
@@ -372,8 +510,12 @@ def dsh_search_source(allowed: bool, execution_mode: str) -> str:
     mode = get_llm_config().web_search.mode
     if not allowed or mode == "off":
         return "off"
-    if mode in {"api", "auto"} and _search_service() is not None:
-        return "api"
+    if mode in {"api", "auto"}:
+        service = _search_service()
+        if service and not (
+            mode == "auto" and execution_mode == "chat" and _fetch_only(service)
+        ):
+            return "api"
     if execution_mode == "chat" and mode in {"auto", "native"}:
         return "native"
     return "off"
@@ -398,12 +540,13 @@ class WebTools:
 
         model = context.run.current_model if context else None
         if context and context.state.get("_dsh_binding"):
-            use_api = (
-                context.state.get("_dsh_search_source") == "api"
-                and get_llm_config().web_search.mode in {"api", "auto"}
-                and _search_service() is not None
+            source = context.state.get("_dsh_search_source")
+            mode = get_llm_config().web_search.mode
+            service = _search_service() if mode in {"api", "auto"} else None
+            reader = source == "native" and mode == "auto" and _fetch_only(service)
+            tools = (
+                [WebSearchToolkit()] if service and (source == "api" or reader) else []
             )
-            tools = [WebSearchToolkit()] if use_api else []
         else:
             tools = web_tools(model or self.model)
         payload = await resolve_tools(tools, context)

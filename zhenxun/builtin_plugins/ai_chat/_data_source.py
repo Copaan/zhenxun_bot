@@ -14,10 +14,10 @@ from zhenxun.models.ai_persona import AIPersona
 from zhenxun.models.ai_token_usage import AITokenUsage
 from zhenxun.models.user_console import UserConsole
 from zhenxun.services.ai.context.memory.engine import chat_backend
+from zhenxun.services.ai.core.engine.token_counter import token_counter
 from zhenxun.services.ai.core.exceptions import LLMException, RunInterrupted
 from zhenxun.services.ai.core.messages import LLMMessage, TextPart
 from zhenxun.services.ai.core.models import CancellationToken
-from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.flow.agent.agent import Agent
 from zhenxun.services.ai.llm.client import request_timeout
 from zhenxun.services.ai.message_builder import MessageBuilder
@@ -724,14 +724,12 @@ class AIChatManager:
         if not isinstance(anchor, int):
             return prompt
         snapshots = context.state.setdefault("_background_snapshots", {})
-        excluded = frozenset(
-            seq
-            for snapshot in snapshots.values()
-            for seq in (*snapshot.sequences, snapshot.anchor)
-        )
         claim = context.state.get("_interjection")
-        if claim and claim.earlier:
-            excluded = excluded | {claim.earlier.sequence}
+        used = context.state.get("_topic_tokens", 0) + sum(
+            token_counter._count_text(item.text + "\n\n")
+            for item in snapshots.values()
+            if item.text
+        )
         snapshot = ChatBuffer.snapshot(
             bot.self_id,
             group_id,
@@ -739,8 +737,10 @@ class AIChatManager:
             int(Config.get_config(MODULE, "CONTEXT_SIZE") or 0),
             context.run.run_id,
             context.run.root_revision or 0,
-            excluded,
+            after=max((item.anchor for item in snapshots.values()), default=0),
+            exclude=claim.earlier.sequence if claim and claim.earlier else None,
             recent_since=claim.since if claim else None,
+            budget=ChatBuffer.BACKGROUND_TOKENS - used - 1,
         )
         snapshots[snapshot.claim] = snapshot
         if claim:
@@ -1048,8 +1048,12 @@ class AIChatManager:
             ]
         parts = [TextPart(text=head), *parts]
         if topic:
-            selected = wrap_untrusted(ChatBuffer._format([topic]), "group_chat")
-            parts.append(TextPart(text=f"\n供判断的较早发言（仅作语境）：\n{selected}"))
+            _, selected, _ = ChatBuffer.fit_background(
+                [topic], "\n供判断的较早发言（仅作语境）：\n"
+            )
+            if selected:
+                parts.append(TextPart(text=selected))
+                context.state["_topic_tokens"] = token_counter._count_text(selected)
         prompt = LLMMessage.user(parts)
         prompt.metadata = {"chat_input_anchor": context.state.get("_input_anchor")}
         agent = cls.get_agent(persona)

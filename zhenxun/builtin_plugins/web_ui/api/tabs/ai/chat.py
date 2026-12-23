@@ -421,6 +421,9 @@ async def agent_run_detail(run_id: str) -> Result:
                 {
                     "id": call.id,
                     "tool": call.tool,
+                    "tool_call_id": call.tool_call_id,
+                    "attempt_id": call.attempt_id,
+                    "status": call.status,
                     "arguments": call.arguments,
                     "decision": call.decision,
                     "approver": call.approver,

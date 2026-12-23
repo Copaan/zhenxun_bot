@@ -1,6 +1,7 @@
 """在当前 DSH 运行内解析真寻工具、复核权限并结算重复回调。"""
 
 import asyncio
+from collections.abc import Iterable
 import hashlib
 import json
 import re
@@ -11,7 +12,7 @@ from zhenxun.services.ai.capabilities.builtin import default_capabilities
 from zhenxun.services.ai.core.messages import ImagePart, TextPart, ToolCallPart
 from zhenxun.services.ai.run.context import set_run_context
 from zhenxun.services.ai.tools.engine.executor import ToolExecutor
-from zhenxun.services.ai.tools.models import ToolReminder
+from zhenxun.services.ai.tools.models import ToolReminder, ToolResult
 from zhenxun.services.ai.utils.runtime import PermissionUtils
 
 AGENT_TOOLS_KEY = "_agent_tools"
@@ -26,6 +27,8 @@ TEXT_LIMIT = 16000
 """单个桥接文本块的字符上限"""
 EXECUTOR_TOOL_NAMES = {"run_code", "ask_user_question"}
 """执行端保留或自带的工具名，同名工具不桥接"""
+HINT_LIMIT = 8192
+"""本轮工具说明和召回资料共享的字节上限"""
 
 
 def _tool_text(value) -> str:
@@ -87,7 +90,10 @@ class ChatToolBridge:
         self.definitions = []
         self.builders = []
         self.confirmed = None
-        self.hint_budget = 8192
+        self.hint_budget = HINT_LIMIT
+        self.instruction_bytes = 0
+        self._data_key = None
+        self._data: list[str] = []
         self.reminders = []
         self.tool_data: dict[str, ToolReminder] = {}
         self.reply_actions = {}
@@ -144,6 +150,7 @@ class ChatToolBridge:
             """返回当前执行端工具清单使用的名称。"""
             return aliases.get(name, name)
 
+        tools.sort(key=lambda t: exposed(t.name))
         self.original_names = {exposed(t.name): t.name for t in tools}
         self.identities = {exposed(t.name): t.identity for t in tools}
         self.reply_actions = {
@@ -159,11 +166,19 @@ class ChatToolBridge:
         ]
         for definition in self.definitions:
             definition["name"] = exposed(definition["name"])
+            if native and definition.get("description"):
+                definition["description"] = self._alias(definition["description"])
         if self.context.prepare_chat_reminders:
             for identity, build in payload.tool_reminders.items():
                 if identity in self.identities.values() and (text := await build()):
                     self.tool_data[identity] = text
         self.builders = payload.instruction_builders
+        preview = self._instructions(
+            payload.injected_prompts,
+            self.context.state.get("_dsh_search_source") == "native",
+        )
+        self.instruction_bytes = len(preview.encode())
+        self.context.state["_available_tool_names"] = set()
         binding = self.context.state["_dsh_binding"]
         if not (binding.get("native") and binding.get("inherited")):
             self.reminders = list(dict.fromkeys(payload.reminders))
@@ -178,13 +193,37 @@ class ChatToolBridge:
                 "characters": sum(map(len, self.reminders)),
                 "temporary": True,
             },
-            "tools": sorted(self.identities),
+            "tools": [],
             "sources": [
                 s
                 for s in payload.injection_sources
                 if s.get("source") != "filtered_tool_instructions"
             ],
         }
+
+    def _alias(self, text: str) -> str:
+        """只转换独立的函数名，中文紧邻函数名也能正确识别。"""
+        if self.original_names.get("zx_send_message") == "send_message":
+            return re.sub(r"\bsend_message\b", "zx_send_message", text, flags=re.ASCII)
+        return text
+
+    def _instructions(self, hints: Iterable[str], native_search: bool) -> str:
+        """只保留完整的静态说明，原生搜索不授予本地工具调用权。"""
+        lines = []
+        if native_search:
+            from zhenxun.services.ai.tools.providers.builtin.web import (
+                dsh_native_guidance,
+            )
+
+            names = self.context.state.get("_available_tool_names", ())
+            hints = [dsh_native_guidance("web_fetch" in names), *hints]
+        size = 0
+        for hint in dict.fromkeys(map(self._alias, hints)):
+            cost = len(hint.encode()) + bool(lines)
+            if size + cost <= self.hint_budget:
+                size += cost
+                lines.append(hint)
+        return "\n".join(lines)
 
     def confirm(self, schemas: dict, native_search: bool) -> str:
         """按守卫确认的桥接定义生成本轮说明，不将同名原生工具当作真寻工具。"""
@@ -197,7 +236,7 @@ class ChatToolBridge:
             raise PermissionError
         names = frozenset(schemas)
         configured = self.context.state.get("_dsh_search_source", "off")
-        if native_search and configured != "native":
+        if native_search and (configured != "native" or "web_search" in names):
             raise PermissionError
         receipt = (names, native_search)
         if self.confirmed is not None and self.confirmed != receipt:
@@ -206,9 +245,7 @@ class ChatToolBridge:
             self.context.state.get("_disabled_tools", ())
         )
         self.context.state["_available_tool_names"] = set(originals)
-        hints = [hint for build in self.builders for hint in build(originals)]
-        if "zx_send_message" in names:
-            hints = [re.sub(r"\bsend_message\b", "zx_send_message", h) for h in hints]
+        hints = (hint for build in self.builders for hint in build(originals))
         source = (
             "native"
             if native_search
@@ -223,18 +260,12 @@ class ChatToolBridge:
             bridge_schemas={n: schema_digest(schemas[n]) for n in sorted(names)},
             search_source=source,
         )
-        # 只附完整提示，不截断工具名或参数说明。
-        lines = []
-        size = 0
-        for hint in dict.fromkeys(hints):
-            cost = len(hint.encode()) + bool(lines)
-            if size + cost <= self.hint_budget:
-                size += cost
-                lines.append(hint)
-        text = "\n".join(lines)
-        self.context.state["_injections"]["system"].update(
-            count=int(bool(text)), characters=len(text)
+        text = self._instructions(hints, native_search)
+        injections = self.context.state["_injections"]
+        injections["tools"] = sorted(
+            n for n in names if self.original_names[n] in originals
         )
+        injections["system"].update(count=int(bool(text)), characters=len(text))
         return text
 
     def permits(self, name: str, identity: str) -> bool:
@@ -248,12 +279,20 @@ class ChatToolBridge:
     def confirmed_data(self, instructions: str) -> list[str]:
         """返回可放入本轮用户输入的已确认工具数据。"""
         remaining = self.hint_budget - len(instructions.encode())
+        if self.confirmed is None:
+            return []
+        disabled = frozenset(self.context.state.get("_disabled_tools", ()))
+        key = (remaining, disabled)
+        # 同轮重传沿用已展示的正文及其随机隔离标签，不跨运行复用。
+        if self._data_key == key:
+            return list(self._data)
         data = []
         for name, identity in sorted(
             self.identities.items(), key=lambda item: item[0] != "send_sticker"
         ):
-            if not self.permits(name, identity) or self.original_names[name] in (
-                self.context.state.get("_disabled_tools", ())
+            if (
+                not self.permits(name, identity)
+                or self.original_names[name] in disabled
             ):
                 continue
             reminder = self.tool_data.get(identity)
@@ -263,7 +302,12 @@ class ChatToolBridge:
                 if cost <= remaining:
                     data.append(text)
                     remaining -= cost
-        return data
+        self._data_key, self._data = key, data
+        self.context.state["_injections"]["reminders"].update(
+            count=len(self.reminders) + len(data),
+            characters=sum(map(len, self.reminders)) + sum(map(len, data)),
+        )
+        return list(data)
 
     async def call(self, turn, call_id: str, name: str, arguments: dict) -> dict:
         """复核本轮授权后执行一次桥接工具调用，同一调用编号只执行一次
@@ -325,76 +369,99 @@ class ChatToolBridge:
                         ],
                     },
                 )
+                from .dsh import DshRuntime
+
+                attempt_id = DshRuntime.tool_start(context, call_id, original, "")
                 executor = ToolExecutor()
                 call = ToolCallPart(id=call_id, tool_name=original, args=arguments)
                 checked = await executor.validate_tool_call(call, tools, context)
                 tool_context = context.clone_for_tool_call(call_id, original)
                 tool_context.capabilities = self.capability.capabilities
-                _, result = await executor.execute_tool_call(
-                    checked, tool_context, context.run.event_bus
-                )
-                out = (
-                    result.output
-                    if isinstance(result.output, list)
-                    else [result.output]
-                )
-                blocks = []
-                image_bytes = 0
-                failed = result.is_error
-                for item in out:
-                    if isinstance(item, ImagePart):
-                        from .dsh import content_blocks
-                        from .dsh_desktop import DshUnavailable
+                async with executor.tool_call_scope(
+                    checked, tool_context, context.run.event_bus, attempt_id=attempt_id
+                ) as result:
+                    response = await self._response(result)
+                    context.state.setdefault(
+                        "_available_tool_names", set()
+                    ).difference_update(context.state.get("_disabled_tools", ()))
+                    self.receipts[call_id] = digest, response
+                    return response
 
-                        try:
-                            image = (await content_blocks([item], transport="desktop"))[
-                                0
-                            ]
-                        except DshUnavailable as exc:
-                            failed = True
-                            blocks.append({"type": "text", "text": str(exc)})
-                            continue
-                        if image.get("type") != "image":
-                            blocks.append(image)
-                            continue
-                        image_bytes += len(image["data"])
-                        if image_bytes > IMAGE_LIMIT:
-                            blocks.append(
-                                {"type": "text", "text": "图片结果过大，未返回图片。"}
-                            )
-                            continue
-                        blocks.append(image)
-                    else:
-                        blocks.append({"type": "text", "text": _tool_text(item)})
-                response = {"blocks": blocks, "error": failed}
-                size = sum(
-                    len(b.get("data", "")) + len(b.get("text", "").encode())
-                    for b in blocks
-                )
-                if self.result_bytes + size > RESULT_LIMIT:
-                    response = {
-                        "blocks": [
-                            {
-                                "type": "text",
-                                "text": "工具结果过大，不要重复执行。",
-                            }
-                        ],
-                        "error": True,
+    async def _response(self, result: ToolResult) -> dict:
+        """转换桥接结果，将实际受限或遗漏的附件反映到最终事件。"""
+        out = result.output if isinstance(result.output, list) else [result.output]
+        blocks = []
+        image_bytes = 0
+        failed = result.is_error
+        omitted = []
+        for item in out:
+            if isinstance(item, ImagePart):
+                from .dsh import content_blocks
+                from .dsh_desktop import DshUnavailable
+
+                try:
+                    image = (await content_blocks([item], transport="desktop"))[0]
+                except DshUnavailable as exc:
+                    failed = True
+                    blocks.append({"type": "text", "text": str(exc)})
+                    continue
+                if image.get("type") != "image":
+                    omitted.append(image["text"])
+                    blocks.append(image)
+                    continue
+                image_bytes += len(image["data"])
+                if image_bytes > IMAGE_LIMIT:
+                    omitted.append("图片结果过大，未返回图片。")
+                    blocks.append(
+                        {"type": "text", "text": "图片结果过大，未返回图片。"}
+                    )
+                    continue
+                blocks.append(image)
+            else:
+                blocks.append({"type": "text", "text": _tool_text(item)})
+        if result.is_error and isinstance(result.output, str | list):
+            for block in blocks:
+                if block["type"] == "text":
+                    block["text"] = result.error_text(block["text"])
+                    break
+        response = {
+            "blocks": blocks,
+            "error": failed or bool(omitted and len(omitted) == len(blocks)),
+        }
+        size = sum(
+            len(b.get("data", "")) + len(b.get("text", "").encode()) for b in blocks
+        )
+        if self.result_bytes + size > RESULT_LIMIT:
+            response = {
+                "blocks": [
+                    {
+                        "type": "text",
+                        "text": "工具结果过大，不要重复执行。",
                     }
-                else:
-                    self.result_bytes += size
-                if result.reused:
-                    response["reused"] = True
-                if result.uncertain or any(
-                    row.get("uncertain")
-                    for row in context.run.operations.get("deliveries", {}).values()
-                ):
-                    response["uncertain"] = True
-                context.state.setdefault(
-                    "_available_tool_names", set()
-                ).difference_update(context.state.get("_disabled_tools", ()))
-                self.receipts[call_id] = digest, response
-                return response
+                ],
+                "error": True,
+            }
+        else:
+            self.result_bytes += size
+        if response["error"] and not result.is_error:
+            result.as_error(False)
+            result.outcome = None
+            result.output = "\n".join(
+                b["text"] for b in response["blocks"] if b["type"] == "text"
+            )
+        elif omitted and not result.is_error:
+            result.outcome = "partial"
+            result.add_notice("；".join(dict.fromkeys(omitted)))
+        if result.status not in {"completed", "failed"}:
+            response["status"] = result.status
+        if result.reused:
+            response["reused"] = True
+        if result.uncertain or any(
+            row.get("uncertain")
+            for row in self.context.run.operations.get("deliveries", {}).values()
+        ):
+            response["uncertain"] = True
+        return response
 
 
 def bridge_lease(turn) -> dict | None:

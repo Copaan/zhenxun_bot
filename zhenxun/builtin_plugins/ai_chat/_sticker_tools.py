@@ -8,6 +8,7 @@ from nonebot_plugin_alconna import Segment
 from pydantic import BaseModel, Field
 
 from zhenxun.configs.config import Config
+from zhenxun.models.ai_sticker import AISticker
 from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.ai.tools.core.decorators import tool
@@ -59,30 +60,27 @@ def _sticker_instructions(names: frozenset[str], hint: str, only: bool) -> list[
     if "send_sticker" in names:
         source = "本轮候选"
         if "find_stickers" in names:
-            source += "或本轮 find_stickers(query=关键词) 的搜索结果"
+            source += "或本轮 find_stickers 搜索结果"
         lines.append(
-            f"想发表情时，只从{source}选一张。发送标记：[表情:#id]，"
-            "把 id 换成对应的数字，不要加反引号，也不要带备注文字或空格。"
-            "候选列表仅供你内部选用，不要在回复里提及、评价、感叹表情库或候选列表，"
-            "也不要照抄聊天记录或念出表情编号与备注。"
+            f"只从{source}选一张。发送标记：[表情:#id]，id 换成数字，"
+            "不加反引号、空格或备注。不要提及、评价候选列表或念出编号和备注。"
         )
         if only:
             lines.append("斗图只输出一个发送标记或 [SILENT]，不要文字和收藏提示。")
         else:
             lines.append(
-                "把标记放在回复末尾，系统会先发文字再单独发图，无需再调用发送工具。"
-                "没有合适的就不发。" + hint
+                "标记放在回复末尾，自动先文后图，不重复调用工具。没有合适的就不发。"
+                + hint
             )
             if {"send_message", "finish_reply"} <= names:
                 lines.append(
-                    "确需分步时，先 send_message(messages=[正文], purpose=progress)，"
-                    "再 send_sticker(sticker_id=编号)，最后 finish_reply。"
+                    "分步：send_message(messages=[正文], purpose=progress) → "
+                    "send_sticker(sticker_id=编号) → finish_reply。"
                     "禁止在 purpose=final 后补图。"
                 )
     if "collect_sticker" in names:
         lines.append(
-            "用户要求收藏时才调用 collect_sticker，依据本次返回区分新增、已有和失败。"
-            "备注只用于入库，没收到成功结果不能宣称已经收藏。"
+            "仅应用户要求调用 collect_sticker，按回执区分新增、已有或失败，不报备注。"
         )
     return ["## 表情包\n" + "\n".join(lines)] if lines else []
 
@@ -101,9 +99,8 @@ async def _candidate_data(context: RunContext) -> ToolReminder | None:
         return None
 
     def block(items: list[tuple[int, str, str]]) -> str:
-        return (
-            "内部可选表情（禁止在正文提及或评价此列表，需要时仅按协议在末尾配图）："
-            + wrap_untrusted("；".join(item[2] for item in items), "stickers")
+        return "本轮候选表情（仅供选择，勿复述）：" + wrap_untrusted(
+            "；".join(item[2] for item in items), "stickers"
         )
 
     def render(budget: int | None) -> str | None:
@@ -195,10 +192,8 @@ class StickerToolkit(BaseToolkit):
     @tool(
         name="collect_sticker",
         description=(
-            f"把图片或表情收藏进你的表情库，同一条消息每次最多 {MAX_IMAGES} 张，"
-            "超出时按原编号分批。message_id 为空时取当前消息（或它引用的消息）"
-            "里的图片；images 每项对应一张图片：index 是第几张（从 1 开始），"
-            "remark 用几个字写表情的意思，tags 是关键词，usage 写适合在什么场合用。"
+            f"收藏图片或表情。每次同一消息最多 {MAX_IMAGES} 张，超出按原编号分批。"
+            "message_id 留空取当前或引用消息；images 每项对应一张图。"
         ),
     )
     async def collect_sticker(
@@ -226,7 +221,7 @@ class StickerToolkit(BaseToolkit):
         if isinstance(picked, str):
             return ToolResult(output=picked).as_error()
         by_index = {note.index: note for note in notes}
-        lines, succeeded = [], False
+        lines, succeeded = [], 0
         for index, segment in picked:
             line, status = await self._collect_one(
                 scene, segment, by_index[index], owner, len(picked) > 1
@@ -235,8 +230,11 @@ class StickerToolkit(BaseToolkit):
                 lines.append(line)
                 break
             lines.append(f"第 {index} 张：{line}" if len(picked) > 1 else line)
-            succeeded |= status in {"created", "existing"}
-        result = ToolResult(output="\n".join(lines))
+            succeeded += status in {"created", "existing"}
+        result = ToolResult(
+            output="\n".join(lines),
+            outcome="partial" if 0 < succeeded < len(picked) else None,
+        )
         if succeeded:
             context.state["_sticker_collected"] = reply_completion(context).epoch
         return result if succeeded else result.as_error(False)
@@ -303,12 +301,14 @@ class StickerToolkit(BaseToolkit):
     @tool(
         name="find_stickers",
         rules=ToolOptions(metadata={"read_only": True}),
-        description="按关键词搜索表情库（备注、标签、适用场合），为空时列出最常用的。",
+        description="按想表达的情绪、动作或态度搜索表情，关键词留空时列出常用表情。",
     )
     async def find_stickers(self, context: RunContext, query: str = "") -> ToolResult:
         stickers = await Stickers.search(query)
         if not stickers:
-            return ToolResult(output="没有找到合适的表情。")
+            if not query.strip() or not await AISticker.all().exists():
+                return ToolResult(output="表情库为空，本轮无需再搜索。")
+            return ToolResult(output="没有匹配该关键词的表情。")
         lines = [Stickers.describe(s) for s in stickers]
         text = wrap_untrusted("\n".join(lines), "stickers")
         limit = context.tool_output_limit
@@ -365,20 +365,23 @@ class StickerToolkit(BaseToolkit):
     async def send_sticker(
         self, context: RunContext, sticker_id: int, reply_to: str = ""
     ) -> ToolResult:
+        from ._reply import delivery_record
+
         scene = Scene.of(context)
         if scene is None:
             return ToolResult(output="当前不在会话中。").as_error()
         quote = await scene.quote_id(reply_to, context)
         if isinstance(quote, ToolResult):
             return quote
+        record = delivery_record(context)
+        before = len(record["entries"])
         if reason := await send_marked(context, sticker_id, reply_to=quote):
-            from ._reply import delivery_record
-
             return ToolResult(output=reason).as_error(
-                "不在本轮" in reason,
-                uncertain=delivery_record(context)["uncertain"],
+                "不在本轮" in reason, uncertain=record["uncertain"]
             )
-        return ToolResult(output="已发送。")
+        return reply_completion(context).progress(
+            context, len(record["entries"]) - before, media="表情"
+        )
 
     @tool(
         name="delete_stickers",

@@ -727,7 +727,7 @@ class Stickers:
             return "本轮已发表情，不要重复发送。"
         sticker = await AISticker.get_or_none(id=sticker_id, md5=expected)
         if sticker is None:
-            return "没有这个表情。"
+            return f"表情 #{sticker_id} 已失效，未发送。"
         try:
             data = await asyncio.to_thread(cls.path(sticker).read_bytes)
         except OSError:

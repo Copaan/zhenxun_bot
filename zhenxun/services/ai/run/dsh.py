@@ -980,6 +980,7 @@ class DshRuntime:
         if settings.transport != binding.get("transport", "desktop"):
             raise DshUnavailable("DSH 连接方式已切换，请重新发送消息。")
         info = context.run.operations.setdefault("dsh", {})
+        info["transport"] = settings.transport
         if info.setdefault("submission", "not_submitted") != "not_submitted":
             raise DshUnavailable("本轮输入可能已提交，未重复启动。")
         agent = binding["mode"] == "agent"
@@ -1508,6 +1509,58 @@ class DshRuntime:
             turn.stage(model=selected)
 
     @staticmethod
+    def tool_start(context, call_id: str, name: str, arguments: str) -> str:
+        """桥接回调和宿主事件可先后到达，同一编号只登记一次。"""
+        tools = context.run.operations.setdefault("dsh_tools", {})
+        if call_id in tools:
+            return tools[call_id]["attempt_id"]
+        attempt_id = uuid.uuid4().hex
+        tools[call_id] = {"name": name, "status": "running", "attempt_id": attempt_id}
+        if callback := context.state.get("_dsh_event"):
+            callback(
+                {
+                    "type": "tool_start",
+                    "run_id": context.run.run_id,
+                    "tool_call_id": call_id,
+                    "attempt_id": attempt_id,
+                    "name": name,
+                    "arguments": arguments,
+                }
+            )
+        return attempt_id
+
+    @staticmethod
+    def tool_end(
+        context,
+        call_id: str,
+        status: str,
+        failed: bool,
+        output: str,
+        arguments: str | None = None,
+    ) -> None:
+        """桥接优先采用本地操作回执，不用宿主的二值结果覆盖。"""
+        entry = context.run.operations["dsh_tools"][call_id]
+        if entry["status"] not in {"running", "unknown"} or entry.get("settled"):
+            return
+        entry.update(status=status, settled=True)
+        if callback := context.state.get("_dsh_event"):
+            callback(
+                {
+                    "type": "tool_end",
+                    "run_id": context.run.run_id,
+                    "tool_call_id": call_id,
+                    "attempt_id": entry["attempt_id"],
+                    "name": entry["name"],
+                    "status": status,
+                    "is_error": failed,
+                    "result": output,
+                    "uncertain": status == "unknown",
+                    "reused": status == "reused",
+                    **({"arguments": arguments} if arguments is not None else {}),
+                }
+            )
+
+    @staticmethod
     def consume(
         turn: _Turn, event: dict, *, message_id: str | None = None
     ) -> str | None:
@@ -1611,52 +1664,43 @@ class DshRuntime:
                 )
         if kind == "tool/call":
             call_id = str(data.get("callId") or "")
-            arguments = json.dumps(data.get("arguments"), ensure_ascii=False)[:2000]
-            tools[call_id] = {"name": data.get("name"), "status": "running"}
-            turn.calls[call_id] = {
-                "name": str(data.get("name") or ""),
-                "arguments": arguments,
-                "started": time.monotonic(),
-            }
-            if callback:
-                callback(
-                    {
-                        "type": "tool_start",
-                        "run_id": turn.context.run.run_id,
-                        "tool_call_id": call_id,
-                        "name": data.get("name"),
-                        "arguments": arguments,
-                    }
+            if call_id and call_id not in tools:
+                name = str(data.get("name") or "")
+                bridge = turn.context.state.get("_dsh_chat_tools")
+                aliases = getattr(bridge, "original_names", {})
+                # 桥接参数须通过本地校验后才能展示。
+                arguments = (
+                    ""
+                    if name in aliases
+                    else json.dumps(data.get("arguments"), ensure_ascii=False)[:2000]
                 )
+                name = aliases.get(name, name)
+                turn.calls[call_id] = {
+                    "name": name,
+                    "arguments": arguments,
+                    "started": time.monotonic(),
+                }
+                DshRuntime.tool_start(turn.context, call_id, name, arguments)
         elif kind == "tool/result":
             turn.has_actions = True
             message = data.get("message") or {}
             call_id = str(message.get("toolCallId") or "")
-            if call_id in tools:
+            if call_id in turn.calls and not tools[call_id].get("settled"):
                 failed = bool(message.get("isError"))
                 output = "\n".join(
                     p.get("text", "")
                     for p in message.get("content", [])
                     if p.get("type") == "text"
                 )[:2000]
-                tools[call_id]["status"] = "failed" if failed else "completed"
-                if call := turn.calls.get(call_id):
-                    call.update(
-                        result=output,
-                        is_error=failed,
-                        duration=int((time.monotonic() - call["started"]) * 1000),
-                    )
-                if callback:
-                    callback(
-                        {
-                            "type": "tool_end",
-                            "run_id": turn.context.run.run_id,
-                            "tool_call_id": call_id,
-                            "name": tools[call_id]["name"],
-                            "is_error": failed,
-                            "result": output,
-                        }
-                    )
+                status = "failed" if failed else "completed"
+                call = turn.calls[call_id]
+                call.update(
+                    result=output,
+                    is_error=failed,
+                    status=status,
+                    duration=int((time.monotonic() - call["started"]) * 1000),
+                )
+                DshRuntime.tool_end(turn.context, call_id, status, failed, output)
         if kind in {"request/header", "step/start", "llm/retry-started"}:
             turn.request_time = event.get("time")
         if kind in {"assistant/message", "assistant/attempt"}:
@@ -1788,10 +1832,9 @@ class DshRuntime:
         turn.usage.completion_tokens += output
         turn.usage.total_tokens += amount("totalTokens") or prompt + output
         turn.context.run.budget["tokens"] = turn.usage.total_tokens
-        if "cacheReadTokens" in counts:
-            turn.context.run.budget["reported_cache_read"] = (
-                turn.usage.prompt_cache_hit_tokens
-            )
+        read = counts.get("cacheReadTokens")
+        if type(read) is int and read >= 0:
+            turn.context.run.record_cache(cached, prompt)
         ModelStats.add_counts(*turn.settlements[key], 0, 0, 0, prompt, output)
 
     @staticmethod
@@ -1809,9 +1852,15 @@ class DshRuntime:
         context = turn.context
         bridge = context.state.get("_dsh_chat_tools")
         bridged = bridge.receipts if bridge else {}
+        for call_id, call in turn.calls.items():
+            if "status" not in call:
+                DshRuntime.tool_end(context, call_id, "unknown", True, "执行结果未确认")
         records = [
             AIAgentCall(
                 run_id=context.run.run_id,
+                tool_call_id=call_id,
+                attempt_id=context.run.operations["dsh_tools"][call_id]["attempt_id"],
+                status=call.get("status", "unknown"),
                 session_id=context.session_id or "",
                 user_id=context.get_user_id() or context.state.get("_agent_user") or "",
                 group_id=context.get_group_id(),

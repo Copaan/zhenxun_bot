@@ -412,6 +412,8 @@ class PluginHost:
         """记录已加载与手动卸载的插件模块，供 launcher 启动验证读取，
         并记录手动卸载的插件及各插件的被动技能与可调度任务，供下次启动判断是否跳过加载
         """
+        from zhenxun.services.startup_load import startup_load_planner as planner
+
         for plugin in list(_plugins.values()):
             if plugin.parent_plugin is None:
                 try:
@@ -423,10 +425,21 @@ class PluginHost:
             | set(self.parked)
         )
         duties = {name: self.duties[name] for name in modules if name in self.duties}
+        # 导入成功不代表启动钩子成功；保留模块登记供卸载和回滚校验。
+        startup_errors = {
+            entry.module_name: entry.startup_error
+            for entry in planner.entries.values()
+            if entry.startup_error
+        }
         try:
             write_json_locked(
                 LOADED_PLUGINS_INDEX,
-                {"modules": modules, "duties": duties, "parked": sorted(self.parked)},
+                {
+                    "modules": modules,
+                    "duties": duties,
+                    "parked": sorted(self.parked),
+                    "startup_errors": startup_errors,
+                },
             )
         except OSError as error:
             logger.warning(f"已加载插件索引写入失败: {type(error).__name__}")

@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 from threading import Event
-import time
 from typing import Any
 from uuid import uuid4
 
@@ -176,6 +175,8 @@ def stage_environment_resync() -> bool:
     from packaging.requirements import Requirement
     from packaging.version import InvalidVersion, Version
 
+    from zhenxun.services.launcher.maintenance import protect_maintenance_commit
+
     from .environment import capture_environment
     from .policy import ORM_PACKAGES, retained_conflicts
     from .storage import defer_transaction, draft_transaction
@@ -210,6 +211,7 @@ def stage_environment_resync() -> bool:
         ):
             target["packages"].pop(name)
             dropped.append(name)
+    protect_maintenance_commit()
     if not dropped and recorded.get("python", current["python"]) == current["python"]:
         manifest["environment"] = current
         save_manifest(manifest)
@@ -321,7 +323,7 @@ def _scan_native_extensions(root: Path) -> list[str]:
     return [
         str(path.relative_to(root)).replace("\\", "/")
         for path in root.rglob("*")
-        if path.is_file() and path.suffix.casefold() in _NATIVE_SUFFIXES
+        if path.suffix.casefold() in _NATIVE_SUFFIXES and path.is_file()
     ]
 
 
@@ -336,7 +338,9 @@ def layer_digest(root: Path) -> str:
             if source.is_file():
                 continue
         digest.update(str(path.relative_to(root)).replace("\\", "/").encode())
-        digest.update(path.read_bytes())
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -516,72 +520,22 @@ def _run_installer(
     environment: dict[str, str],
     cancel_requested: Callable[[], bool] | None,
 ) -> subprocess.CompletedProcess:
-    """Wait for an installer and its owned descendants before releasing staging."""
-    import psutil
+    """运行正式安装或卸载，向依赖层事务返回统一的阶段错误。"""
+    from zhenxun.services.installer_network import run_dependency_tool
 
-    from zhenxun.utils.process_tree import kill_tree, verified_descendants
+    from .dependencies import DependencyAnalysisError
 
-    process = subprocess.Popen(
-        command,
-        cwd=str(INSTANCE_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=environment,
-    )
-    owned: dict[int, psutil.Process] = {}
     try:
-        parent = psutil.Process(process.pid)
-        owned[parent.pid] = parent
-    except psutil.NoSuchProcess:
-        parent = None
-    deadline = time.monotonic() + 900
-    finished = False
-    try:
-        while True:
-            if parent is not None:
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    owned.update(
-                        (child.pid, child) for child in verified_descendants(parent)
-                    )
-            if cancel_requested and cancel_requested():
-                raise LayerBuildError("dependency_operation_interrupted")
-            if time.monotonic() >= deadline:
-                raise LayerBuildError("dependency_layer_build_timeout")
-            try:
-                stdout, stderr = process.communicate(timeout=0.2)
-                finished = True
-                return subprocess.CompletedProcess(
-                    command, process.returncode, stdout, stderr
-                )
-            except subprocess.TimeoutExpired:
-                continue
-    finally:
-        unexpected_children = []
-        if finished:
-            _, unexpected_children = psutil.wait_procs(list(owned.values()), timeout=5)
-        alive = kill_tree(list(owned.values()))
-        if process.poll() is None:
-            process.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=5)
-        for pipe in (process.stdout, process.stderr):
-            if pipe is not None:
-                pipe.close()
-        if alive or unexpected_children:
-            if finished and process.returncode == 0:
-                from zhenxun.services.log import logger
-
-                logger.warning(
-                    "依赖工具主进程已完成，但仍有子进程残留，已尽力清理",
-                    "NoneBotStore",
-                )
-            elif alive:
-                raise LayerBuildError("dependency_tool_cleanup_unconfirmed")
-            else:
-                raise LayerBuildError("dependency_tool_child_incomplete")
+        return run_dependency_tool(
+            command,
+            stage="dependency_layer_build",
+            cwd=INSTANCE_ROOT,
+            env=environment,
+            timeout=900,
+            cancel_requested=cancel_requested,
+        )
+    except DependencyAnalysisError as error:
+        raise LayerBuildError(error.code, details=error.details) from None
 
 
 def _build_generation(
@@ -590,11 +544,13 @@ def _build_generation(
     from zhenxun.services.installer_network import (
         UV_BINARY_POLICY_VERSION,
         installer_environment,
+        installer_failure_code,
         resolver_configuration_error,
         uv_binary_options,
         uv_command,
         uv_version,
     )
+    from zhenxun.services.launcher.maintenance import maintenance_stage
 
     packages = transaction.get("target_manifest", {}).get("packages", {})
     if not isinstance(packages, dict):
@@ -637,8 +593,10 @@ def _build_generation(
         raise LayerBuildError("generation_already_exists")
 
     with _staging_directory(generation) as staging:
-        for files in reused.values():
-            _link_files(files, staging)
+        if reused:
+            with maintenance_stage(f"复用 {len(reused)} 个依赖包"):
+                for files in reused.values():
+                    _link_files(files, staging)
         if requested:
             requirements = staging.parent / f"generation-{generation}.requirements.txt"
             requirements.write_text("\n".join(requested) + "\n", encoding="utf-8")
@@ -661,9 +619,10 @@ def _build_generation(
                 )
             )
             try:
-                completed = _run_installer(
-                    command, installer_environment(), cancel_requested
-                )
+                with maintenance_stage(f"安装 {len(requested)} 个依赖包"):
+                    completed = _run_installer(
+                        command, installer_environment(), cancel_requested
+                    )
             finally:
                 _discard_staging(requirements)
             if completed.returncode:
@@ -677,7 +636,7 @@ def _build_generation(
                         ),
                     )
                 raise LayerBuildError(
-                    "dependency_layer_build_failed",
+                    installer_failure_code(detail) or "dependency_layer_build_failed",
                     detail,
                     details={
                         "stage": "dependency_build",
@@ -687,16 +646,21 @@ def _build_generation(
                 )
         from .environment import capture_environment, validate_candidate
 
-        snapshot = capture_environment(
-            manifest=transaction["target_manifest"], candidate_path=staging
-        )
-        validate_candidate(staging, transaction, snapshot=snapshot, migrate_trials=True)
-        native_files = _scan_native_extensions(staging)
+        with maintenance_stage("检查候选依赖环境"):
+            snapshot = capture_environment(
+                manifest=transaction["target_manifest"], candidate_path=staging
+            )
+            validate_candidate(
+                staging, transaction, snapshot=snapshot, migrate_trials=True
+            )
+            native_files = _scan_native_extensions(staging)
         (staging / ".zhenxun-generation.json").write_text(
             json.dumps({"native_extensions": native_files}, indent=2), encoding="utf-8"
         )
-        digest = layer_digest(staging)
-        staging.replace(final_path)
+        with maintenance_stage("计算依赖层完整性摘要"):
+            digest = layer_digest(staging)
+        with maintenance_stage("发布候选依赖目录"):
+            staging.replace(final_path)
     return {
         "generation": generation,
         "path": final_path,
@@ -888,7 +852,11 @@ def record_manual_operations(transaction: dict, mode: str, status: str) -> None:
         identity = operation["operation_id"]
         previous = (operation_status(identity) or {}).get("result") or {}
         previous.pop("cleanup_error", None)
-        if applied or details:
+        if isinstance(details, dict):
+            previous["diagnostic"] = safe_process_error(
+                str(details.get("diagnostic") or "")
+            )
+        elif applied or details:
             previous["diagnostic"] = "；".join(map(str, details))
         previous["load_failed"] = operation.get("module_name") in load_failures
         previous["base_uninstalled"] = transaction.get("base_uninstalled", [])
@@ -1005,6 +973,13 @@ def reconcile_operation(value: dict[str, Any]) -> bool:
         )
         value["result"]["transaction_state"] = state
         value["result"]["base_uninstalled"] = transaction.get("base_uninstalled", [])
+        if state in {"failed", "recovery_required"} and transaction.get("error_code"):
+            value["result"]["reason"] = transaction["error_code"]
+            details = transaction.get("error_details")
+            if isinstance(details, dict) and details.get("diagnostic"):
+                value["result"]["diagnostic"] = safe_process_error(
+                    str(details["diagnostic"])
+                )
         if state == "migration_blocked":
             value["result"].update(
                 reason="external_database_manual_migration_required",
@@ -1019,6 +994,27 @@ def reconcile_operation(value: dict[str, Any]) -> bool:
     return False
 
 
+@transaction_lock()
+def fail_timed_out_build(expected: dict[str, Any]) -> None:
+    """维护进程停止后，仅结算本轮尚未进入正式切换的依赖构建。"""
+    current = pending_transaction()
+    if not current or current.get("revision") != expected.get("revision"):
+        raise LayerBuildError("dependency_transaction_changed")
+    if current.get("state") not in {"pending_restart", "building", "migration_blocked"}:
+        return
+    manifest = load_manifest()
+    unchanged = not manifest.get("pending_verification") and manifest.get(
+        "active_generation"
+    ) == (current.get("base_manifest") or {}).get("active_generation")
+    current.update(
+        state="failed" if unchanged else "recovery_required",
+        rollback_confirmed=unchanged,
+        error_code="dependency_maintenance_timeout",
+        error_details={"stage": "dependency_build"},
+    )
+    write_json(PENDING_FILE, current)
+
+
 def apply_pending_transaction() -> bool:
     """launcher 停止旧 worker 后构建并提交待应用的依赖层
 
@@ -1029,6 +1025,11 @@ def apply_pending_transaction() -> bool:
         bool: 是否已提交并等待启动验证
     """
     import psutil
+
+    from zhenxun.services.launcher.maintenance import (
+        maintenance_stage,
+        protect_maintenance_commit,
+    )
 
     with transaction_lock():
         transaction = pending_transaction()
@@ -1065,6 +1066,7 @@ def apply_pending_transaction() -> bool:
     if transaction is None:
         return False
     if transaction.get("state") in {"committed", "cleanup_pending", "settling"}:
+        protect_maintenance_commit()
         finalize_pending_transaction()
         return False
     if transaction.get("state") not in {
@@ -1079,6 +1081,7 @@ def apply_pending_transaction() -> bool:
         if build is None and transaction.get("prepared_for_migration"):
             raise LayerBuildError("migration_prepared_candidate_changed")
         build = build or build_generation(transaction)
+        protect_maintenance_commit()
         if transaction.get("database_migration_possible"):
             transaction["generation"] = int(build["generation"])
             transaction["generation_digest"] = str(build["digest"])
@@ -1086,7 +1089,8 @@ def apply_pending_transaction() -> bool:
                 build.get("native_extensions") or []
             )
             write_json(PENDING_FILE, transaction)
-            migration_result, diagnostic = _run_orm_migration("apply")
+            with maintenance_stage("迁移插件数据库"):
+                migration_result, diagnostic = _run_orm_migration("apply")
             with transaction_lock():
                 updated = pending_transaction()
                 if (
@@ -1117,7 +1121,8 @@ def apply_pending_transaction() -> bool:
                 write_json(PENDING_FILE, transaction)
                 return False
             migrated = True
-        commit_generation(transaction, build, verify_on_start=True)
+        with maintenance_stage("切换活动依赖层"):
+            commit_generation(transaction, build, verify_on_start=True)
     except Exception as error:
         transaction["state"] = "failed"
         transaction["rollback_confirmed"] = not migrated and load_manifest().get(
@@ -1253,7 +1258,7 @@ def missing_config_key(error: BaseException) -> str | None:
 _PROBE_MARKER = "ZX_CONFIG_PROBE "
 
 
-def probe_plugin_import(module_name: str, layer: Path) -> dict[str, Any] | None:
+async def probe_plugin_import(module_name: str, layer: Path) -> dict[str, Any] | None:
     """在独立子进程中按正式启动的配置试导入候选依赖层里的插件，返回导入失败说明
 
     超时或子进程异常时不作判断，交由重启后的启动验证处理。
@@ -1265,24 +1270,27 @@ def probe_plugin_import(module_name: str, layer: Path) -> dict[str, Any] | None:
     返回:
         dict[str, Any] | None: 导入失败说明，格式同启动状态中的加载失败项
     """
+    from .dependencies import DependencyAnalysisError, _dependency_process
+
     code = (
         "import sys;"
         "from zhenxun.services.nonebot_store.runtime import _probe_config_main;"
         "_probe_config_main(sys.argv[1], sys.argv[2])"
     )
     try:
-        completed = subprocess.run(
+        completed = await _dependency_process(
             [sys.executable, "-c", code, module_name, str(layer)],
-            cwd=str(INSTANCE_ROOT),
+            stage="plugin_import",
+            cwd=INSTANCE_ROOT,
             env={**os.environ, "PYTHONPATH": subprocess_pythonpath()},
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=120,
-            check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except DependencyAnalysisError as error:
+        if error.code == "dependency_tool_cleanup_unconfirmed":
+            raise
+        _log.warning("插件试导入未完成，交由启动验证处理：%s", error.code)
+        return None
+    except OSError:
         return None
     for line in reversed((completed.stdout or "").splitlines()):
         if line.startswith(_PROBE_MARKER):

@@ -22,6 +22,7 @@ from zhenxun.configs.config import Config
 from zhenxun.models.ai_chat_message import AIChatMessage
 from zhenxun.models.ai_memory import AIMemory
 from zhenxun.models.ai_memory_cursor import AIMemoryCursor
+from zhenxun.services.ai.core.templates import strip_group_background
 from zhenxun.services.ai.run.context import RunContext
 from zhenxun.services.log import logger
 from zhenxun.services.platform_identity import scoped_group_id, scoped_user_id
@@ -186,9 +187,16 @@ def _message_text(role: str, content: Any, background: bool = False) -> str:
             if isinstance(p, dict)
             and p.get("type") not in {"thought", "tool-call", "tool-return"}
         ]
-        if role == "user" and background and len(parts) > 1:
+        if (
+            role == "user"
+            and background
+            and len(parts) > 1
+            and parts[0].startswith("群聊背景：")
+        ):
             parts = parts[1:]
         text = "".join(parts)
+    if role == "user" and background:
+        text = strip_group_background(text)
     if role == "assistant":
         return parse_silent(text) or ""
     return clean_output(text).strip()

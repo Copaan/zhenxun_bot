@@ -45,6 +45,7 @@ class ToolCallStartEvent(AgentStreamEvent):
     run_id: str | None = None
     parent_run_id: str | None = None
     tool_call_id: str | None = None
+    attempt_id: str | None = None
 
 
 class ToolCallEndEvent(AgentStreamEvent):
@@ -59,6 +60,7 @@ class ToolCallEndEvent(AgentStreamEvent):
     run_id: str | None = None
     parent_run_id: str | None = None
     tool_call_id: str | None = None
+    attempt_id: str | None = None
 
 
 class UserCustomEvent(AgentStreamEvent):

@@ -308,7 +308,7 @@ class SkillToolkit(BaseToolkit):
             (s for s in Skills.available(self.allowed) if s.name == name.strip()), None
         )
         if skill is None:
-            return ToolResult(output=f"没有技能 {name}。").as_error(False)
+            return ToolResult(output="未执行：请使用本轮可用的技能名。").as_error()
         _, body = _parse(
             await asyncio.to_thread((skill.path / SKILL_FILE).read_text, "utf-8")
         )

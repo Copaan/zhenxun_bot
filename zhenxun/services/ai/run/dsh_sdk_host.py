@@ -22,7 +22,7 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 23
+SDK_CONNECTION_REVISION = 24
 VISION_ALIAS = "deepseek-v4-flash-vision-exp"
 
 

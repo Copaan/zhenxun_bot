@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 import hashlib
 import importlib.util
@@ -24,7 +24,8 @@ _INDEX_PATH = Path("data/runtime/startup-load-index-v1.json")
 _INDEX_VERSION = 5
 _CORE_BUILTINS = {"hooks", "init", "nonebot_store", "web_ui"}
 _NATIVE_HOOK_CONCURRENCY = 4
-_NATIVE_HOOK_TIMEOUT = 30.0
+_NATIVE_HOOK_TIMEOUT = 45.0
+_NATIVE_HOOK_LAG_ALLOWANCE = 15.0
 _LAZY_STARTUP_HOOKS = {
     ("nonebot_plugin_htmlrender", "init"),
 }
@@ -112,6 +113,7 @@ class PlannedPlugin:
     phase: str = "runtime_load"
     reasons: set[str] = field(default_factory=set)
     status: str = "pending"
+    startup_error: str = ""
     duration_ms: float | None = None
     source_digest: str = ""
     """源码文件路径与状态的摘要"""
@@ -132,6 +134,28 @@ class NativeHook:
     owner: str
     func: Callable[..., Any]
     hook_type: str
+
+
+async def _wait_native_hook(call: Awaitable[Any]) -> None:
+    """按钩子独立计时，有限补偿事件循环被同步工作占用的时间。"""
+    task = asyncio.ensure_future(call)
+    loop = asyncio.get_running_loop()
+    remaining = _NATIVE_HOOK_TIMEOUT
+    deadline = loop.time() + remaining + _NATIVE_HOOK_LAG_ALLOWANCE
+    try:
+        while not task.done():
+            started = loop.time()
+            interval = min(1.0, remaining, deadline - started)
+            if interval <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait({task}, timeout=interval)
+            # 正常的网络、文件等待计入预算，只豁免定时器本身晚唤醒的部分。
+            remaining -= interval
+        task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 class StartupLoadPlanner:
@@ -555,7 +579,7 @@ class StartupLoadPlanner:
                         if is_coroutine_callable(hook.func)
                         else run_sync(hook.func)()
                     )
-                    await asyncio.wait_for(call, timeout=_NATIVE_HOOK_TIMEOUT)
+                    await _wait_native_hook(call)
                     if hook.owner in self.failed_plugins:
                         state = "failed"
                         error_code = "plugin_lifecycle_failed"
@@ -637,6 +661,7 @@ class StartupLoadPlanner:
         entry = self.entries.get(plugin_id)
         if entry is not None:
             entry.status = "failed"
+            entry.startup_error = error_code
         startup_coordinator.record_error(
             "runtime",
             error_code,
@@ -665,6 +690,7 @@ class StartupLoadPlanner:
             self.failed_plugins.discard(owner)
             if entry := self.entries.get(owner):
                 entry.status = "loaded"
+                entry.startup_error = ""
         self.failed_plugins.difference_update(module_names)
         startup_coordinator.clear_plugin_failures(owners)
 

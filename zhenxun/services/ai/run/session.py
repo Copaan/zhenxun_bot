@@ -197,7 +197,16 @@ class AgentSessionManager:
             "preparation": context.state.get("_preparation"),
             "configuration": context.state.get("_configuration"),
             "injections": context.state.get("_injections"),
-            "reported_cache_read_tokens": context.run.budget.get("reported_cache_read"),
+            "reported_cache_read_tokens": (
+                context.run.cache_read
+                if context.run.parent_run_id
+                else context.run.budget.get("reported_cache_read")
+            ),
+            "reported_cache_input_tokens": (
+                context.run.cache_input
+                if context.run.parent_run_id
+                else context.run.budget.get("reported_cache_input")
+            ),
             "background": context.state.get("_background_receipt"),
         }
 

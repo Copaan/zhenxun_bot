@@ -67,9 +67,9 @@ class LLMSummaryConfig(BaseModel):
 
     enable: bool = True
     """是否开启大模型对话总结以压缩上下文"""
-    trigger_threshold: float = Field(default=0.8, ge=0)
+    trigger_threshold: float = Field(default=0.7, ge=0)
     """触发压缩的 Token 阈值。<=1.0 为比例，>1.0 为绝对 Token 数"""
-    max_history_turns: int = Field(default=0, ge=0)
+    max_history_turns: int = Field(default=40, ge=0)
     """触发压缩的最大历史对话轮数。设为 0 表示不限制轮数（仅受 Token 阈值控制）。"""
     summarization_model: str | None = None
     """指定用于执行总结任务的大模型名称，为空则使用全局默认"""
@@ -79,18 +79,18 @@ class LLMSummaryConfig(BaseModel):
         "寒暄、刷屏和重复内容不用保留。"
     )
     """指导大模型进行总结的系统提示词"""
-    keep_recent_turns: int = Field(default=3, ge=0)
+    keep_recent_turns: int = Field(default=5, ge=0)
     """在总结之外，强制原样保留的最近对话轮数"""
 
 
 class ToolPruningConfig(BaseModel):
     """工具结果修剪策略配置"""
 
-    enable: bool = False
+    enable: bool = True
     """是否开启长工具输出结果的自动修剪"""
     trigger_threshold: float = Field(default=0.6, ge=0)
     """触发修剪的工具纯 Token 阈值。<=1.0 为比例，>1.0 为绝对 Token 数"""
-    max_history_turns: int = Field(default=15, ge=0)
+    max_history_turns: int = Field(default=8, ge=0)
     """触发修剪的最大工具消息轮数。设为 0 表示不限制轮数。"""
     keep_recent_turns: int = Field(default=3, ge=0)
     """修剪时强制原样保留的最新的工具消息轮数，确保当下反思不受影响"""
@@ -246,7 +246,8 @@ class WebSearchSettings(BaseModel):
     """联网搜索设置"""
 
     mode: str = "off"
-    """off: 关闭（默认）；auto: 模型支持原生联网时用原生，否则用搜索接口；
+    """off: 关闭（默认）；auto: 官方 DeepSeek Responses 优先使用可用搜索接口，
+    其他本地线路优先使用支持的原生联网；
     native: 只用原生联网；api: 只用搜索接口"""
     provider: str | None = None
     """搜索接口：deepseek / kimi / glm / jina / tavily / bocha"""

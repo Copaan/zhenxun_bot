@@ -21,7 +21,7 @@ from zhenxun.services.ai.utils.logger import log_tool as logger
 from zhenxun.services.ai.utils.utils import wrap_to_async
 from zhenxun.utils.pydantic_compat import model_dump, model_validate
 
-from .schema import _parse_docstring, build_schema_hint, build_tool_model
+from .schema import _parse_docstring, build_tool_model, validation_hint
 
 
 class BaseTool:
@@ -92,23 +92,6 @@ class BaseTool:
         )
         self.settings = settings or getattr(self, "settings", ToolOptions())
 
-    async def _handle_validation_error(self, e: ValidationError, kwargs: dict) -> None:
-        """将 Pydantic 参数校验失败转化为 ToolRetryError"""
-        error_msgs = []
-        for err in e.errors():
-            loc = ".".join(str(x) for x in err["loc"]) or "root"
-            msg = err.get("msg", "")
-            ctx = err.get("ctx", {})
-            ctx_str = f" (期望要求: {ctx})" if ctx else ""
-            error_msgs.append(f"参数字段 `{loc}`: {msg}{ctx_str}")
-
-        err_msg = "\n".join(error_msgs)
-        schema_hint = build_schema_hint(self._param_model)
-        raise ToolRetryError(
-            f"参数验证未通过，请严格根据以下错误信息修正参数后重试：\n{err_msg}\n"
-            f"（附：你刚才传入的非法参数为 {kwargs}）{schema_hint}"
-        )
-
     async def get_definition(
         self, context: RunContext | None = None
     ) -> ToolDefinition | None:
@@ -154,7 +137,9 @@ class BaseTool:
                 validated_model = model_validate(self._param_model, kwargs)
                 return model_dump(validated_model, exclude_unset=True)
             except ValidationError as e:
-                await self._handle_validation_error(e, kwargs)
+                raise ToolRetryError(
+                    validation_hint(e.errors(include_input=False), self._base_schema)
+                ) from None
         return kwargs
 
     async def execute(

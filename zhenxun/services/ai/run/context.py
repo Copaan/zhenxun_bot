@@ -166,6 +166,17 @@ class AgentRunContext(Generic[AgentDepsT]):
     """动态提示词字典（保持插入顺序并去重）。
     仅在 HTTP 请求前 JIT 渲染，不会污染持久化的上下文对话历史。"""
 
+    cache_read: int | None = None
+    cache_input: int | None = None
+
+    def record_cache(self, cached: int, prompt: int) -> None:
+        """本运行单独计量，根任务通过共享预算汇总已上报的请求。"""
+        self.cache_read = (self.cache_read or 0) + cached
+        self.cache_input = (self.cache_input or 0) + prompt
+        budget = self.budget
+        budget["reported_cache_read"] = budget.get("reported_cache_read", 0) + cached
+        budget["reported_cache_input"] = budget.get("reported_cache_input", 0) + prompt
+
     def add_system_prompt(self, prompt: str, key: str | None = None) -> None:
         """动态追加临时系统提示词到大模型上下文中（实时生效且不污染历史）。"""
         dict_key = key or prompt

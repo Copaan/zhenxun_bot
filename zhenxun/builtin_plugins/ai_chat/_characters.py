@@ -555,8 +555,12 @@ class CharacterToolkit(BaseToolkit):
                 f"共 {len(located[0])} 张，本次只处理前 {MAX_IMAGES} 张，"
                 f"其余请用 indexes 从 {MAX_IMAGES + 1} 到 {len(located[0])} 分批选择。"
             )
-        result = ToolResult(output="\n".join(lines))
-        return result if any(ok for _, ok in results) else result.as_error(False)
+        succeeded = sum(ok for _, ok in results)
+        result = ToolResult(
+            output="\n".join(lines),
+            outcome="partial" if 0 < succeeded < len(results) else None,
+        )
+        return result if succeeded else result.as_error(False)
 
     @staticmethod
     async def _recognize_one(segment, bot=None) -> tuple[str, bool]:

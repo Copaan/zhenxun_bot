@@ -318,18 +318,50 @@ async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
                 **{k: v for k, v in plugin.items() if k != "resolution_inputs"},
                 "version": pins[key],
             }
+    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
+
     base = deepcopy(load_manifest())
-    base.update(
-        plugins=plugins, packages={}, manual_requirements={}, plugin_requirements={}
-    )
+    supplement = any(root.get("supplement") for root in roots.values())
+    if supplement:
+        for key, plugin in plugins.items():
+            existing = base["plugins"].get(key)
+            if existing and any(
+                existing.get(field) != plugin.get(field)
+                for field in ("version", "module_name", "project_link")
+            ):
+                raise DependencyAnalysisError(
+                    "dependency_explicit_version_conflict",
+                    details=[f"{key} 已在当前实例安装其他版本"],
+                )
+            base["plugins"].setdefault(key, plugin)
+        manual = {**manual, **base.get("manual_requirements", {})}
+    else:
+        base.update(
+            plugins=plugins, packages={}, manual_requirements={}, plugin_requirements={}
+        )
     plan = await preview_manual_dependencies(
         values, "install", manifest=base, restore=True, preferences=preferences
     )
-    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
     from zhenxun.services.nonebot_store.environment import capture_environment
     from zhenxun.services.nonebot_store.policy import ORM_PACKAGES
 
     current = capture_environment().versions
+    if supplement:
+        changes = [
+            item["name"] for item in plan["changes"] if item.get("from") is not None
+        ]
+        for plugin in plugins.values():
+            name = canonicalize_name(plugin["project_link"])
+            if name in current and current[name] != str(plugin["version"]):
+                changes.append(name)
+        if changes:
+            raise DependencyAnalysisError(
+                "dependency_explicit_version_conflict",
+                details=[
+                    "补充恢复不能替换现有依赖：" + "、".join(sorted(set(changes)))
+                ],
+            )
+        plan["added_packages"] = [item["name"] for item in plan["changes"]]
     changes = [
         f"{name} 已安装 {current[name]}，备份需要 {item['version']}，只能在控制台变更"
         for name, item in plan["target_manifest"]["packages"].items()
@@ -449,6 +481,7 @@ def _fallback_or_raise(error) -> None:
     尝试降级方案，环境与网络故障保持失败"""
     if error.code not in {
         "dependency_resolution_failed",
+        "third_party_dependency_conflict",
         "registry_version_not_on_pypi",
         "orm_dependency_console_required",
         "dependency_explicit_version_conflict",
@@ -614,11 +647,13 @@ def _saved_dependents(saved: dict, roots: dict) -> tuple[dict[str, set[str]], st
     graph: dict[str, set[str]] = {}
     active: dict[str, set[str]] = {}
     complete = True
-    pending = [
-        (None, raw, frozenset({""}))
-        for root in roots.values()
-        for raw in _root_requirements(root, root["version"] if root["plugin"] else None)
-    ]
+    pending = []
+    for root in roots.values():
+        inputs = root["requirements"] or [root["name"]]
+        if root["plugin"]:
+            inputs = [root["name"], *(root["plugin"].get("resolution_inputs") or [])]
+        for raw in inputs:
+            pending.append((None, raw, frozenset({""})))
     while pending:
         owner, raw, contexts = pending.pop()
         try:
@@ -683,12 +718,63 @@ def _implied(roots: dict, graph: dict[str, set[str]]) -> dict[str, str]:
     }
 
 
+def plugin_associations(saved: dict, tables: dict, selected: set[str]) -> dict:
+    """以模型全限定名识别所属插件，静态包依赖只用于提示，不推断表归属。"""
+    plugins = saved["plugins"]
+    roots = _roots(saved)
+    graph, metadata = _saved_dependents(saved, roots)
+    by_module: dict[str, list[str]] = {}
+    for key, plugin in plugins.items():
+        if module := plugin.get("module_name"):
+            by_module.setdefault(module, []).append(key)
+    ownership: dict[str, list[str]] = {}
+    for name in sorted(selected):
+        module = str(tables[name].get("model", "")).rpartition(".")[0]
+        while module:
+            if matches := by_module.get(module):
+                if len(matches) == 1:
+                    ownership.setdefault(matches[0], []).append(name)
+                break
+            module = module.rpartition(".")[0]
+    result = {}
+    for key, root in roots.items():
+        module = (plugins.get(key) or {}).get("module_name")
+        owned = ownership.get(key, [])
+        direct = graph.get(root["name"], set())
+        owners = set()
+        queue = list(direct)
+        while queue:
+            name = queue.pop()
+            if name not in owners:
+                owners.add(name)
+                queue.extend(graph.get(name, ()))
+        dependents = sorted(
+            other
+            for other in plugins
+            if other != key and roots[other]["name"] in owners
+        )
+        result[key] = {
+            "module": module,
+            "package": root["name"],
+            "tables": owned,
+            "rows": {name: tables[name]["rows"] for name in owned},
+            "dependents": dependents,
+            "direct_dependents": [k for k in dependents if roots[k]["name"] in direct],
+            "metadata": metadata,
+        }
+    return result
+
+
 async def stage_restore(
     saved: dict,
     skip_failed: bool = False,
     files: Path | None = None,
     *,
     parent_operation_id: str | None = None,
+    omitted: dict[str, str] | None = None,
+    on_failure: Callable[[str, str], None] | None = None,
+    choices=None,
+    progress=None,
 ) -> dict:
     """把备份中的依赖解析为当前环境可用的版本，写入待应用的依赖层事务
 
@@ -714,12 +800,22 @@ async def stage_restore(
         FORBIDDEN_LAYER_PACKAGES,
         DependencyAnalysisError,
         prebuild_packages,
+        safe_process_error,
     )
     from zhenxun.services.nonebot_store.manual import stage_plan
     from zhenxun.services.nonebot_store.storage import pending_transaction
 
-    roots = _roots(saved)
-    roots.update(_implicit_roots(saved, files, roots))
+    supplement = choices and choices.supplement
+    roots = {} if supplement and not choices.dependencies else _roots(saved)
+    implicit = {} if supplement else _implicit_roots(saved, files, roots)
+    roots.update(implicit)
+    if supplement:
+        if choices.dependencies - roots.keys():
+            raise RuntimeError("原备份中无法定位补充依赖，请在插件商店手动处理")
+        roots = {
+            key: {**roots[key], "supplement": True}
+            for key in sorted(choices.dependencies)
+        }
     tools = {
         key
         for key, root in roots.items()
@@ -734,13 +830,16 @@ async def stage_restore(
         "skipped_plugins": [],
         "skipped_requirements": [],
         "skip_reasons": {},
+        "manual_only": [],
         "unsupported_requirements": sorted(
             tools | set(saved.get("unsupported_requirements") or {})
         ),
     }
+    if supplement:
+        report["unsupported_requirements"] = sorted(tools)
     for key in tools:
         roots.pop(key)
-    for name in sorted(_foreign_core(saved)):
+    for name in sorted(_foreign_core(saved) if not supplement else ()):
         report["platform_only"][name] = "本体依赖，不适用于当前平台"
     for key, root in list(roots.items()):
         applicable = [raw for raw in root["requirements"] if _applies(raw)]
@@ -754,15 +853,27 @@ async def stage_restore(
     def skip(key: str, reason: str) -> None:
         root = roots.get(key, {})
         url = root.get("url")
-        if not skip_failed and root.get("kind") not in _IMPLIED_KINDS:
+        if key in implicit or (url and not root["requirements"]):
+            report["manual_only"].append(key)
+        if on_failure:
+            reason = safe_process_error(reason)
+            if supplement or root.get("kind") not in _IMPLIED_KINDS:
+                on_failure(key, reason)
+        elif not skip_failed and root.get("kind") not in _IMPLIED_KINDS:
             raise DependencyAnalysisError(
                 "dependency_restore_failed", details=[f"{key}：{reason}"]
             )
         kind = "skipped_plugins" if key in saved["plugins"] else "skipped_requirements"
         report[kind].append(key)
-        report["skip_reasons"][key] = reason + (f"；原安装地址 {url}" if url else "")
+        report["skip_reasons"][key] = reason + (
+            f"；原安装地址 {url}" if url and not on_failure else ""
+        )
 
     for key, root in list(roots.items()):
+        if omitted and key in omitted:
+            skip(key, omitted[key])
+            roots.pop(key)
+            continue
         if root.get("url") and not root["requirements"]:
             skip(
                 key,
@@ -784,11 +895,16 @@ async def stage_restore(
     pins = {key: root["version"] for key, root in roots.items()}
     plan, singles = None, {}
     if roots:
+        if progress:
+            progress("联合解析", 0, len(roots))
         try:
             plan = await _plan(roots, pins, preferences)
         except DependencyAnalysisError as error:
             _fallback_or_raise(error)
-            for key, root in list(roots.items()):
+            total = len(roots)
+            for index, (key, root) in enumerate(list(roots.items()), 1):
+                if progress:
+                    progress(key, index, total)
                 pins[key], reason, singles[key] = await _choose(root, key, preferences)
                 if reason:
                     skip(key, reason)
@@ -799,10 +915,13 @@ async def stage_restore(
                 else None
             )
     while plan and plan["source_build_required"]:
+        if progress:
+            progress("预构建源码包", 0, None)
         failed = await prebuild_packages(
             {
                 name: str(value["version"])
                 for name, value in plan["target_manifest"]["packages"].items()
+                if not supplement or name in plan["added_packages"]
             }
         )
         if not failed:
@@ -838,16 +957,17 @@ async def stage_restore(
         for key, root in roots.items()
         if root["version"] and pins[key] != root["version"]
     }
-    if plan:
+    if plan and not (choices and choices.pending):
         target = plan["target_manifest"]
-        target["plugin_requirements"] = _declared_files(files, packages)
+        if not supplement:
+            target["plugin_requirements"] = _declared_files(files, packages)
         declared = {
             canonicalize_name(Requirement(raw).name)
             for values in target["plugin_requirements"].values()
             for raw in values
         }
         for root in roots.values():
-            if root["kind"] == "plugin" and root["name"] in declared:
+            if not supplement and root["kind"] == "plugin" and root["name"] in declared:
                 target["manual_requirements"].pop(root["name"], None)
         report["staged"] = stage_plan(
             plan,

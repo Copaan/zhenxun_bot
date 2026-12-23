@@ -23,6 +23,8 @@ from zhenxun.utils.atomic_json import (
     write_json_locked,
 )
 
+from .paths import io_path
+
 ROOT = mutation.INSTANCE_ROOT / "data/runtime/restore"
 REQUEST = ROOT / "request.json"
 TERMINAL = frozenset({"done", "done_partial", "rolled_back", "failed", "canceled"})
@@ -138,6 +140,11 @@ def reserve(operation_id: str, inputs: dict, values: dict) -> tuple[dict, bool]:
             return historical, True
         if current and current.get("state") not in TERMINAL:
             raise RuntimeError("migration_operation_in_progress")
+        if (
+            values.get("supplement")
+            and (current or {}).get("operation_id") != values["supplement"]["parent"]
+        ):
+            raise RuntimeError("恢复记录已更新，请刷新后重新选择")
         if owner:
             raise AtomicJsonRecordError("migration_owner_unsettled")
         if mutation.runtime_mutation_coordinator.status():
@@ -294,6 +301,26 @@ def save_terminal(record: dict, **changes: Any) -> dict:
     return record
 
 
+def progress_writer(record: dict, stage: str):
+    """按时间节流存储当前处理项，避免每个文件或数据行都重写任务记录。"""
+    from time import monotonic
+
+    last = None
+
+    def update(item: str, index: int, total: int | None = None):
+        nonlocal last
+        now = monotonic()
+        if last is not None and now - last < 0.75:
+            return
+        last = now
+        progress = {"stage": stage, "item": item, "index": index, "total": total}
+        if stage == "importing":
+            progress.update(table=item, rows=index)
+        save(record, progress=progress)
+
+    return update
+
+
 def cancellation_requested(record: dict) -> bool:
     value = read_json_locked(
         task_path(record["operation_id"]) / "cancel.json", None, strict=True
@@ -364,11 +391,13 @@ class Files:
     """按任务记录文件覆盖证据，只有目标仍属于本事务时才允许回退"""
 
     def __init__(self, root: Path, directory: Path):
-        self.root = root.resolve()
-        self.directory = directory
+        self.root = io_path(root.resolve())
+        self.directory = io_path(directory)
         self.record = directory / "files.json"
 
     def target(self, relative: str) -> Path:
+        if ".." in Path(relative).parts or Path(relative).anchor:
+            raise RuntimeError("migration_file_outside_instance")
         path = (self.root / relative).resolve()
         if not path.is_relative_to(self.root) or path == self.root:
             raise RuntimeError("migration_file_outside_instance")
@@ -389,13 +418,15 @@ class Files:
         if not self.record.exists():
             write_json_locked(self.record, {"version": 2, "files": {}})
 
-    def write(self, relative: str, source: Path) -> None:
+    def write(self, relative: str, source: Path, *, create_only: bool = False) -> None:
         target = self.target(relative)
         record = read_json_locked(self.record, None, strict=True)
         if not isinstance(record, dict) or record.get("version") != 2:
             raise AtomicJsonRecordError("migration_file_journal_missing")
         entry = record["files"].get(relative)
         before = self.digest(target)
+        if create_only and before is not None:
+            raise RuntimeError("补充恢复目标已存在：" + relative)
         if entry and before != entry["after"]:
             raise RuntimeError("migration_file_target_changed:" + relative)
         if not entry:
@@ -409,11 +440,18 @@ class Files:
         entry["planned"] = self.digest(source)
         record["files"][relative] = entry
         write_json_locked(self.record, record)
-        self._replace(source, target, before)
+        self._replace(source, target, before, create_only=create_only)
         entry["after"] = entry.pop("planned")
         write_json_locked(self.record, record)
 
-    def _replace(self, source: Path | None, target: Path, expected: str | None) -> None:
+    def _replace(
+        self,
+        source: Path | None,
+        target: Path,
+        expected: str | None,
+        *,
+        create_only: bool = False,
+    ) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         if self.digest(target) != expected:
             raise RuntimeError("migration_file_target_changed:" + target.name)
@@ -428,7 +466,14 @@ class Files:
                 os.fsync(output.fileno())
             if self.digest(target) != expected:
                 raise RuntimeError("migration_file_target_changed:" + target.name)
-            os.replace(temporary, target)
+            if create_only:
+                # 不替换复核与落盘之间由其他进程新建的目标。
+                if os.name == "nt":
+                    os.rename(temporary, target)
+                else:
+                    os.link(temporary, target)
+            else:
+                os.replace(temporary, target)
         finally:
             Path(temporary).unlink(missing_ok=True)
 

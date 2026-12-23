@@ -45,6 +45,7 @@ _MEMBER_FIELDS = {
     "age": "年龄",
     "area": "地区",
 }
+MEMBER_QUERY_FAILED = "成员资料查询失败，无法确认身份或在群状态，原因未知。"
 _MEMBER_SKIP = {
     "group_id",
     "user_id",
@@ -109,20 +110,17 @@ def format_lines(lines: list[ChatLine]) -> str:
     )
 
 
-def _merge(lines: list[ChatLine], count: int, before: ChatLine | None) -> list:
+def _merge(lines: list[ChatLine], count: int, before: str | None) -> list[ChatLine]:
     """按消息 id 去重、按时间排序后取锚点之前的最后 count 条"""
     seen: set[str] = set()
     result = []
     for line in sorted(lines, key=lambda x: x.at):
+        if before and line.message_id == before:
+            break
         if line.message_id:
             if line.message_id in seen:
                 continue
             seen.add(line.message_id)
-        if before and (
-            line.at > before.at
-            or (before.message_id and line.message_id == before.message_id)
-        ):
-            continue
         result.append(line)
     return result[-count:]
 
@@ -167,8 +165,6 @@ class GroupHistory:
         返回:
             list[ChatLine] | None: 聊天记录
         """
-        if not _v11(bot) or not group_id.isdigit():
-            return None
         params: dict[str, Any] = {"group_id": int(group_id), "count": count}
         if before:
             if not (before := _message_id(bot, before)):
@@ -187,31 +183,47 @@ class GroupHistory:
             cls.from_onebot(bot.self_id, item)
             for item in messages
             if isinstance(item, dict)
+            and str(item.get("group_id", group_id)) == group_id
         ]
-        return [line for line in lines if not before or line.message_id != before][
-            -count:
-        ]
+        return _merge(lines, count, before)
 
     @classmethod
-    async def from_records(cls, bot: Bot, group_id: str, limit: int) -> list:
+    async def from_records(
+        cls, bot: Bot, group_id: str, limit: int, before: str | None = None
+    ) -> list[ChatLine] | None:
         """读取 chat_history 表中本群最近的记录
 
         参数:
             bot: Bot
             group_id: 群号
             limit: 条数
+            before: 先在本群定位锚点，连同锚点读取以便合并未落库消息
 
         返回:
-            list[ChatLine]: 按写入顺序排列的聊天记录
+            list[ChatLine] | None: 按写入顺序排列的聊天记录，查询失败返回 None
         """
         try:
-            rows = (
-                await ChatHistory.session_rows(
-                    PlatformUtils.get_storage_bot_id(bot),
-                    group_id,
-                    PlatformUtils.get_platform_scope(bot),
+            query = ChatHistory.session_rows(
+                PlatformUtils.get_storage_bot_id(bot),
+                group_id,
+                PlatformUtils.get_platform_scope(bot),
+            )
+            if before:
+                anchor = await (
+                    query.filter(message_id=before)
+                    .order_by("-id")
+                    .limit(1)
+                    .values_list("id", flat=True)
                 )
-                .order_by("-id")
+                if anchor:
+                    query = query.filter(id__lte=anchor[0])
+                elif not any(
+                    row.message_id == before
+                    for row in ChatBuffer._lines.get((bot.self_id, group_id), ())
+                ):
+                    return []
+            rows = (
+                await query.order_by("-id")
                 .limit(limit)
                 .only(
                     "id",
@@ -225,7 +237,7 @@ class GroupHistory:
             )[::-1]
         except Exception as e:
             logger.debug(f"读取聊天记录失败: {e}", MODULE)
-            return []
+            return None
         names = await get_member_names(
             {row.user_id for row in rows if not row.is_bot}, group_id
         )
@@ -256,35 +268,124 @@ class GroupHistory:
 
     @classmethod
     async def read(
-        cls, bot: Bot, group_id: str, count: int, before: str | None = None
-    ) -> list[ChatLine]:
-        """读取群聊天记录
-
-        参数:
-            bot: Bot
-            group_id: 群号
-            count: 条数
-            before: 从这条消息往前读，为空时读最新的
-
-        返回:
-            list[ChatLine]: 按时间正序的聊天记录
-        """
-        count = max(1, min(count, HISTORY_MAX))
-        if before and not (before := _message_id(bot, before)):
-            return []
-        lines = await cls.from_protocol(bot, group_id, count, before)
-        if lines:
-            return lines
-        buffered = list(ChatBuffer._lines.get((bot.self_id, group_id), ()))
-        records = await cls.from_records(bot, group_id, count + HISTORY_MAX)
-        anchor = None
-        if before:
-            anchor = next(
-                (x for x in [*buffered, *records] if x.message_id == before), None
+        cls,
+        context: RunContext,
+        bot: Bot,
+        group_id: str,
+        count: int,
+        before: str | None,
+    ) -> list[ChatLine] | None:
+        """同一输入段的不同筛选共享最近两页，追加输入或群记录变化后重读。"""
+        group = (bot.self_id, group_id)
+        pages = context.state.setdefault("_history_pages", {})
+        async with context.state.setdefault("_history_lock", asyncio.Lock()):
+            buffered = ChatBuffer._lines.get(group)
+            key = (
+                context.run.run_id,
+                group,
+                getattr(context.run.reply_control, "epoch", 0),
+                ChatBuffer.boundary(*group),
+                buffered[-1].sequence if buffered else 0,
+                ChatBuffer.withdrawn_ids(*group),
+                before,
             )
-            if anchor is None:
-                return []
-        return _merge([*records, *buffered], count, anchor)
+            # 协议可能把锚点算进条数，按请求页长复用，不按去重后的条数。
+            size, lines = pages.get(key, (0, []))
+            if size < count:
+                protocol = _v11(bot) is not None and group_id.isdigit()
+                fetch = cls.from_protocol if protocol else cls._local_page
+                lines = await fetch(bot, group_id, count, before)
+                if lines:
+                    pages[key] = (count, lines)
+                    if len(pages) > 2:
+                        pages.pop(next(iter(pages)))
+                elif protocol:
+                    # 协议失败时回退，但不把失败或空页固定在本轮。
+                    local = await cls._local_page(bot, group_id, count, before)
+                    if local is not None:
+                        lines = local
+            if lines is None:
+                return None
+            withdrawn = ChatBuffer.withdrawn_ids(*group)
+            return [x for x in lines if x.message_id not in withdrawn][-count:]
+
+    @classmethod
+    async def _local_page(
+        cls, bot: Bot, group_id: str, count: int, before: str | None
+    ) -> list[ChatLine] | None:
+        """协议端没有记录时回退到本群存档和缓冲。"""
+        records = await cls.from_records(bot, group_id, count + HISTORY_MAX, before)
+        lines = [*(records or []), *ChatBuffer._lines.get((bot.self_id, group_id), ())]
+        if before and not any(x.message_id == before for x in lines):
+            return None if records is None else []
+        page = _merge(lines, count, before)
+        return page if page or records is not None else None
+
+    @classmethod
+    async def search(
+        cls,
+        context: RunContext,
+        bot: Bot,
+        group_id: str,
+        count: int,
+        before: str | None,
+        keyword: str,
+        sender: str,
+    ) -> str | None:
+        """最多检查两页，说明实际覆盖范围，不把局部未命中当成全群没有。"""
+        keyword = keyword.casefold()
+        sender_name = sender.casefold()
+
+        def matches_sender(line: ChatLine) -> bool:
+            return (
+                not sender
+                or sender in (line.user_id, line.qq)
+                or (not sender.isdigit() and sender_name in line.name.casefold())
+            )
+
+        def select(lines: list[ChatLine]) -> tuple[int, list[ChatLine]]:
+            selected = [line for line in lines if matches_sender(line)]
+            hits = [line for line in selected if keyword in line.text.casefold()]
+            return len(selected), hits
+
+        lines = await cls.read(context, bot, group_id, HISTORY_MAX, before)
+        if lines is None:
+            return None
+        if not lines:
+            return ""
+        sender_count, hits = select(lines)
+        incomplete = False
+        # 协议可能回传锚点或重复消息，页长不足不能证明已到底。
+        if len(hits) < count and (anchor := lines[0].message_id):
+            older = await cls.read(context, bot, group_id, HISTORY_MAX, anchor)
+            incomplete = older is None
+            # 等待下一页时，第一页的消息也可能已被撤回。
+            withdrawn = ChatBuffer.withdrawn_ids(bot.self_id, group_id)
+            lines = _merge(
+                [x for x in (older or []) + lines if x.message_id not in withdrawn],
+                2 * HISTORY_MAX,
+                None,
+            )
+            sender_count, hits = select(lines)
+        scope = f"已检查本群 {len(lines)} 条记录"
+        if lines and lines[0].message_id and lines[-1].message_id:
+            scope += f"（从 #{lines[0].message_id} 到 #{lines[-1].message_id}）"
+        if incomplete:
+            scope += "，更早一页读取失败"
+        if sender:
+            scope += f"，其中指定发送者 {sender_count} 条"
+        if not hits:
+            return wrap_untrusted(scope + "，范围内未找到匹配内容。", "group_chat")
+        scope += f"，匹配 {len(hits)} 条"
+        if len(hits) > count:
+            scope += f"，仅列最近 {count} 条"
+        elif sender and len(hits) == sender_count:
+            scope += "，已列全该范围内此人的发言，换词不会增加其发言"
+        else:
+            scope += "，已列全匹配原文"
+        return wrap_untrusted(
+            scope + "：\n" + format_lines(hits[-count:]), "group_chat"
+        )
 
     @classmethod
     async def find(cls, bot: Bot, group_id: str, message_id: str) -> Any:
@@ -301,21 +402,18 @@ class GroupHistory:
         for line in ChatBuffer._lines.get((bot.self_id, group_id), ()):
             if line.message_id == message_id:
                 return line
-        try:
-            return await ChatHistory.message_by_id(
-                PlatformUtils.get_storage_bot_id(bot),
-                group_id,
-                PlatformUtils.get_platform_scope(bot),
-                message_id,
-            )
-        except Exception:
-            return None
+        return await ChatHistory.message_by_id(
+            PlatformUtils.get_storage_bot_id(bot),
+            group_id,
+            PlatformUtils.get_platform_scope(bot),
+            message_id,
+        )
 
     @classmethod
     async def message(
         cls, bot: Bot, group_id: str, message_id: str
-    ) -> tuple[str, str, float, UniMessage] | None:
-        """读取本群一条消息的完整内容，不属于本群时返回 None
+    ) -> tuple[str, str, float, UniMessage] | ToolResult:
+        """读取本群消息，区分查询无结果与读取失败
 
         参数:
             bot: Bot
@@ -323,25 +421,53 @@ class GroupHistory:
             message_id: 消息 id
 
         返回:
-            tuple | None: 发送者名字, 发送者 id, 时间, 消息
+            tuple | ToolResult: 发送者名字、发送者 id、时间、消息，或查询回执
         """
         message_id = _message_id(bot, message_id) or ""
         if not message_id:
-            return None
-        local = await cls.find(bot, group_id, message_id)
+            return ToolResult(output="无效的消息编号。").as_error()
+        missing = ToolResult(
+            output=f"本群未查到消息 #{message_id}，原因未知。"
+            "其他内容不能代替原文，请用户提供原消息。"
+        )
+        group = (bot.self_id, group_id)
+        try:
+            local = await cls.find(bot, group_id, message_id)
+        except Exception:
+            local = None
+            missing = ToolResult(
+                output=f"消息 #{message_id} 的存档读取失败。"
+            ).as_error()
+        if message_id in ChatBuffer.withdrawn_ids(*group):
+            return ToolResult(output=f"消息 #{message_id} 已撤回，无法读取。")
         if _v11(bot):
             try:
                 data = await bot.call_api("get_msg", message_id=int(message_id))
             except Exception as e:
                 logger.debug(f"读取消息 {message_id} 失败: {e}", MODULE)
                 data = None
+                missing = ToolResult(
+                    output=f"协议端未能读取消息 #{message_id}，本群也没有可用存档。"
+                    "其他编号不能代替原文。"
+                ).as_error()
+            if message_id in ChatBuffer.withdrawn_ids(*group):
+                return ToolResult(output=f"消息 #{message_id} 已撤回，无法读取。")
             if isinstance(data, dict):
                 owner = data.get("group_id")
-                if (str(owner) == group_id) if owner else local is not None:
+                if owner and str(owner) != group_id:
+                    return missing.as_error()
+                if str(data.get("message_id", message_id)) != message_id:
+                    return missing.as_error()
+                if data.get("message"):
+                    if not owner and local is None:
+                        return missing.as_error()
                     line = cls.from_onebot(bot.self_id, data)
                     message = MessageUtils.from_onebot(data.get("message"))
                     return line.name, line.user_id, line.at, message
-                return None
+                if owner and not missing.is_error:
+                    missing.output = f"消息 #{message_id} 没有可读取的内容。"
+            elif data is not None:
+                missing = ToolResult(output="协议端返回的消息格式异常。").as_error()
         if isinstance(local, ChatHistory):
             name = (await get_member_names([local.user_id], group_id)).get(
                 local.user_id
@@ -359,10 +485,31 @@ class GroupHistory:
             )
         if isinstance(local, ChatLine):
             return local.name, local.user_id, local.at, UniMessage(local.text)
-        return None
+        return missing
+
+    @staticmethod
+    async def protocol_member(bot: Bot, group_id: str, user_id: str) -> dict | None:
+        """查询 OneBot 群成员，接口不可用或回包不匹配时不能断言成员不存在。"""
+        try:
+            info = await bot.call_api(
+                "get_group_member_info",
+                group_id=int(group_id),
+                user_id=int(user_id),
+                no_cache=True,
+            )
+        except Exception as exc:
+            logger.debug(f"查询群成员资料失败: {type(exc).__name__}", MODULE)
+            return None
+        if (
+            not isinstance(info, dict)
+            or str(info.get("user_id")) != user_id
+            or str(info.get("group_id", group_id)) != group_id
+        ):
+            return None
+        return info
 
     @classmethod
-    async def member(cls, bot: Bot, group_id: str, user_id: str) -> list[str]:
+    async def member(cls, bot: Bot, group_id: str, user_id: str) -> list[str] | None:
         """用本地记录整理群成员资料，用于不能查询成员资料的平台（如 QQ 官方）
 
         参数:
@@ -371,7 +518,7 @@ class GroupHistory:
             user_id: 用户 id
 
         返回:
-            list[str]: 资料，没有任何记录时为空
+            list[str] | None: 资料，没有任何记录时为空，读取失败且无缓冲时为 None
         """
         buffered = [
             line
@@ -392,7 +539,9 @@ class GroupHistory:
             last = await query.order_by("-id").first()
         except Exception as e:
             logger.debug(f"读取群成员记录失败: {e}", MODULE, session=user_id)
-            member, count, last = None, 0, None
+            if not buffered:
+                return None
+            member, count, last = None, None, None
         if not (member or count or buffered):
             return []
         name = (member.user_name if member else "") or (
@@ -411,7 +560,9 @@ class GroupHistory:
         if last_at is not None:
             lines.append(f"最后发言：{_format_time(last_at)}")
         lines += [
-            f"已记录的发言：{max(count, len(buffered))} 条",
+            f"已记录的发言：{max(count, len(buffered))} 条"
+            if count is not None
+            else f"存档读取失败，仅缓冲中有 {len(buffered)} 条发言。",
             "（当前平台不提供成员资料，以上来自本地记录）",
         ]
         return lines
@@ -513,12 +664,13 @@ async def locate_images(
     if bot is None:
         return "当前不在会话中。"
     candidates: list[tuple[UniMessage, str | None]] = []
+    missing = "这条消息里没有图片。"
     if message_id:
         if not group_id:
             return "私聊中只能处理当前消息里的图片。"
         found = await GroupHistory.message(bot, group_id, message_id)
-        if found is None:
-            return "当前群里没有找到这条消息。"
+        if isinstance(found, ToolResult):
+            return found.output
         candidates.append((found[3], found[1]))
     elif event := context.get_event():
         message = UniMessage.of(event.get_message(), bot)
@@ -544,12 +696,14 @@ async def locate_images(
             replied = next((s for s in candidates[0][0] if isinstance(s, Reply)), None)
             if replied and group_id:
                 found = await GroupHistory.message(bot, group_id, str(replied.id))
-                if found:
+                if isinstance(found, ToolResult):
+                    missing = found.output
+                else:
                     candidates.append((found[3], found[1]))
     for message, owner in candidates:
         if segments := _find_images(message):
             return segments, owner
-    return "这条消息里没有图片。"
+    return missing
 
 
 def pick_images(
@@ -580,31 +734,10 @@ def pick_images(
 class QQToolkit(BaseToolkit):
     """AI 聊天的 QQ 群工具：聊天记录、消息详情、活跃成员、成员资料、等待新消息"""
 
-    @staticmethod
-    def _instructions(names: frozenset[str]) -> list[str]:
-        """按本轮实际可用的群工具生成操作说明。"""
-        lines = []
-        if "get_group_history" in names:
-            lines.append(
-                "缺少前文时用 get_group_history 往前翻，before_id 可填 #消息编号。"
-            )
-        if "get_message_detail" in names:
-            lines.append(
-                "查看图片、合并转发等详情用 get_message_detail，# 后是消息编号。"
-            )
-        if "get_active_members" in names:
-            lines.append("用 get_active_members 查看近期发言抽样，不代表全群完整统计。")
-        if "get_group_member_info" in names:
-            lines.append("用 get_group_member_info 查可用的成员资料。")
-        if "wait_for_messages" in names:
-            lines.append("对方话未说完可用 wait_for_messages 稍等。")
-        return ["## QQ 群工具\n" + "".join(lines)] if lines else []
-
     async def resolve(self, context: RunContext | None = None) -> ResolvedToolPayload:
         if context is None or not context.get_group_id() or context.get_bot() is None:
             return ResolvedToolPayload()
         payload = await super().resolve(context)
-        payload.instruction_builders.append(self._instructions)
         if not _v11(context.get_bot()):
             member = next(
                 (t for t in payload.tools if t.name == "get_group_member_info"), None
@@ -620,34 +753,54 @@ class QQToolkit(BaseToolkit):
         name="get_group_history",
         rules=ToolOptions(metadata={"read_only": True}),
         description=(
-            "读取当前群的聊天记录（含你自己的发言），按时间正序，每条带消息 id。"
-            "count 最多 50；before_id 为空读最新的，填消息 id 时读这条之前的。"
+            "查本群发言原文。已知谁说的优先用 sender（昵称或完整用户号），"
+            "否则用 keyword 原文短词。筛查最近两页，最多返回 count 条（上限 50）。"
+            "同一范围原文足够就直接作答；需要更早记录时用 before_id 翻页。"
         ),
     )
     async def get_group_history(
-        self, context: RunContext, count: int = 30, before_id: str = ""
+        self,
+        context: RunContext,
+        count: int = 30,
+        before_id: str = "",
+        keyword: str = "",
+        sender: str = "",
     ) -> ToolResult:
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
-        if before_id and not _message_id(bot, before_id):
+        before = _message_id(bot, before_id)
+        if before_id and not before:
             return ToolResult(
                 output="无效的消息编号，请填写群记录里的消息 id。"
             ).as_error()
-        lines = await GroupHistory.read(bot, group_id, count, before_id or None)
-        if not lines:
-            return ToolResult(
-                output="没有找到这条消息之前的记录。"
-                if before_id
+        keyword, sender = keyword.strip(), sender.strip()
+        count = max(1, min(count, HISTORY_MAX))
+        if keyword or sender:
+            output = await GroupHistory.search(
+                context, bot, group_id, count, before, keyword, sender
+            )
+        else:
+            lines = await GroupHistory.read(context, bot, group_id, count, before)
+            output = None if lines is None else ""
+            if lines:
+                output = wrap_untrusted(format_lines(lines), "group_chat")
+        if output is None:
+            return ToolResult(output="群历史读取失败，无法核实记录。").as_error(False)
+        if not output:
+            output = (
+                "没有找到这条消息之前的记录。"
+                if before
                 else "暂时没有这个群的聊天记录。"
             )
-        return ToolResult(output=wrap_untrusted(format_lines(lines), "group_chat"))
+        return ToolResult(output=output)
 
     @tool(
         name="get_message_detail",
         rules=ToolOptions(metadata={"read_only": True}),
         description=(
-            "查看当前群一条消息的完整内容，包括图片、表情、合并转发和引用的消息。"
+            "按指定编号查本群消息原文、图片、表情、合并转发和引用。"
+            "发言人后的 #编号 是该条消息本身，不是引用。"
         ),
     )
     async def get_message_detail(
@@ -656,16 +809,16 @@ class QQToolkit(BaseToolkit):
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
-        message_id = _message_id(bot, message_id) or ""
-        if not message_id:
-            return ToolResult(output="无效的消息编号。").as_error()
         found = await GroupHistory.message(bot, group_id, message_id)
-        if found is None:
-            return ToolResult(output="当前群里没有找到这条消息。").as_error()
+        if isinstance(found, ToolResult):
+            return found
         name, user_id, at, message = found
+        message_id = _message_id(bot, message_id)
         parts = await MessageBuilder.unimsg_to_llm_parts(message)
         text = "".join(p.text for p in parts if isinstance(p, TextPart))
         media = [p for p in parts if not isinstance(p, TextPart)]
+        if not text.strip() and not media:
+            return ToolResult(output=f"消息 #{message_id} 没有可读取的内容。")
         header = f"消息 #{message_id}，{name}({user_id}) 发于 {_format_time(at)}："
         return ToolResult(
             output=[
@@ -678,8 +831,7 @@ class QQToolkit(BaseToolkit):
         name="get_active_members",
         rules=ToolOptions(metadata={"read_only": True}),
         description=(
-            "从最近 500 条记录和缓冲中统计近 minutes 分钟（最多 1440）的发言，"
-            "最多列前 20 人。"
+            "本群近 minutes 分钟（最多 1440）发言前 20 人，仅抽样最近 500 条和缓冲。"
         ),
     )
     async def get_active_members(
@@ -692,14 +844,22 @@ class QQToolkit(BaseToolkit):
         since = time.time() - minutes * 60
         buffered = list(ChatBuffer._lines.get((bot.self_id, group_id), ()))
         records = await GroupHistory.from_records(bot, group_id, 500)
+        if records is None and not buffered:
+            return ToolResult(output="群历史读取失败，无法统计发言。").as_error(False)
+        withdrawn = ChatBuffer.withdrawn_ids(bot.self_id, group_id)
         stats: dict[str, list] = {}
-        for line in _merge([*records, *buffered], 10**6, None):
-            if line.is_bot or line.at < since:
+        for line in _merge([*(records or []), *buffered], 10**6, None):
+            if line.is_bot or line.at < since or line.message_id in withdrawn:
                 continue
             item = stats.setdefault(line.user_id, [line.name, 0, 0.0])
             item[0], item[1], item[2] = line.name, item[1] + 1, line.at
+        source = (
+            "存档读取失败，仅当前缓冲"
+            if records is None
+            else "最近 500 条记录和当前缓冲"
+        )
         scope = (
-            f"近 {minutes} 分钟抽样：最近 500 条记录和当前缓冲，按消息编号去重，"
+            f"近 {minutes} 分钟抽样：{source}，按消息编号去重，"
             f"不含机器人；样本中有 {len(stats)} 人发言，最多列前 20 人。"
         )
         if not stats:
@@ -715,35 +875,33 @@ class QQToolkit(BaseToolkit):
         name="get_group_member_info",
         rules=ToolOptions(metadata={"read_only": True}),
         description=(
-            "查询当前群某位成员的资料：群名片、昵称、身份、头衔、等级、性别、年龄、"
-            "地区、入群与最后发言时间、禁言状态等。"
+            "查本群成员资料：名片、昵称、身份、头衔、等级、性别、年龄、地区、"
+            "入群与发言时间、禁言等。"
         ),
     )
     async def get_group_member_info(
         self, context: RunContext, user_id: str
     ) -> ToolResult:
-        from nonebot.adapters.onebot.v11 import ActionFailed
-
         bot, group_id = context.get_bot(), context.get_group_id()
         if bot is None or not group_id:
             return ToolResult(output="当前不在群聊中。").as_error()
         if not _v11(bot):
             lines = await GroupHistory.member(bot, group_id, user_id)
+            if lines is None:
+                return ToolResult(output="本地群成员记录读取失败，无法核实。").as_error(
+                    False
+                )
             if not lines:
                 return ToolResult(output="没有这位群成员的记录。").as_error()
             return ToolResult(output=wrap_untrusted("\n".join(lines), "member_info"))
         if not user_id.isdigit() or not group_id.isdigit():
             return ToolResult(output="用户 id 应为 QQ 号。").as_error()
-        try:
-            info = await bot.get_group_member_info(
-                group_id=int(group_id), user_id=int(user_id), no_cache=True
-            )
-        except ActionFailed as e:
-            logger.debug(f"查询群成员资料失败: {e}", MODULE, session=user_id)
-            return ToolResult(output="没有找到这位群成员。").as_error()
+        info = await GroupHistory.protocol_member(bot, group_id, user_id)
+        if info is None:
+            return ToolResult(output=MEMBER_QUERY_FAILED).as_error()
         lines = [
             f"QQ：{user_id}",
-            f"身份：{_ROLES.get(str(info.get('role')), '成员')}",
+            f"身份：{_ROLES.get(str(info.get('role')), '未知')}",
             f"性别：{_SEX.get(str(info.get('sex')), '未知')}",
         ]
         lines += [
@@ -779,8 +937,8 @@ class QQToolkit(BaseToolkit):
         name="wait_for_messages",
         rules=ToolOptions(metadata={"read_only": True}),
         description=(
-            "等待当前群的新消息，收到 count 条（最多 20）或等满 seconds 秒（最多 60）"
-            "后返回期间的新消息。适合对方可能还没说完时先等一等。"
+            "对方没说完时等待本群新消息，收到 count 条（最多 20）或等满 seconds 秒"
+            "（最多 60）即返回。"
         ),
     )
     async def wait_for_messages(

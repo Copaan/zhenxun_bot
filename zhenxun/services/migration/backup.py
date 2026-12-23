@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 from datetime import datetime
+import errno
 import hashlib
 import json
 import os
@@ -13,16 +14,20 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 import time
 from typing import ClassVar, Literal
 import zipfile
+import zlib
 
 from packaging.utils import canonicalize_name
+import pyzipper
 
-from . import data, deps
+from . import data, deps, policy
+from .paths import io_path, is_link, local_state
 
 FORMAT = 2
 SUFFIX = ".zx"
@@ -57,7 +62,6 @@ _EXCLUDED_PREFIXES = (
     "data/runtime/",
     "data/web_ui/",
     "data/db/",
-    "data/.restart_state.json",
     "resources/temp/",
     "data/test_db_servers/",
     "data/render_debug/",
@@ -76,6 +80,29 @@ class BackupError(RuntimeError):
     """备份包创建或读取失败"""
 
 
+def _local_file(path: str) -> bool:
+    """迁移包另行处理数据库与依赖，不复制其原始运行目录。"""
+    return path.startswith(_EXCLUDED_PREFIXES) or local_state(path)
+
+
+def local_member(name: PurePosixPath) -> bool:
+    """旧备份也沿用当前本机状态边界，不将这些文件写入暂存区。"""
+    relative = name.as_posix().casefold()
+    return relative.startswith("files/") and _local_file(relative[6:])
+
+
+def stage_member(name: PurePosixPath, choices: policy.Choices | None) -> bool:
+    """空间预检与解压使用相同范围，未选文件仍须完整校验。"""
+    if local_member(name):
+        return False
+    if choices is None or name.parts[:1] != ("files",):
+        return True
+    relative = name.relative_to("files").as_posix()
+    return category_for(relative) in choices.categories and not choices.omitted(
+        relative
+    )
+
+
 def category_for(relative: str) -> str | None:
     """文件所属的备份分类，不属于任何分类时返回 None
 
@@ -86,7 +113,7 @@ def category_for(relative: str) -> str | None:
         str | None: 分类名
     """
     path = relative.casefold()
-    if path.startswith(_EXCLUDED_PREFIXES) or path.endswith(_EXCLUDED_SUFFIXES):
+    if _local_file(path) or path.endswith(_EXCLUDED_SUFFIXES):
         return None
     if path.startswith("zhenxun/plugins/"):
         return "plugins"
@@ -133,22 +160,23 @@ def collect(
     返回:
         list[tuple[str, int]]: (相对路径, 字节数)
     """
-    root = root.resolve()
-    excluded = {path.resolve() for path in excluded or ()}
+    root = io_path(root.resolve())
+    excluded = {io_path(path.resolve()) for path in excluded or ()}
     excluded.update(root / name for name in _selection_paths(excluded_paths))
     categories = set(categories)
     result = []
 
+    def allowed(path: Path) -> bool:
+        if is_link(path):
+            return False
+        resolved = path.resolve()
+        return resolved.is_relative_to(root) and not any(
+            resolved.is_relative_to(item) for item in excluded
+        )
+
     def add(path: Path):
         relative = path.relative_to(root).as_posix()
-        resolved = path.resolve()
-        if (
-            category_for(relative) in categories
-            and resolved.is_relative_to(root)
-            and not any(
-                resolved == item or item in resolved.parents for item in excluded
-            )
-        ):
+        if category_for(relative) in categories and allowed(path):
             try:
                 result.append((relative, path.stat().st_size))
             except OSError:
@@ -159,7 +187,7 @@ def collect(
             add(path)
     for base in _ROOTS:
         top = root / base
-        if not top.is_dir() or top.is_symlink():
+        if not top.is_dir() or not allowed(top):
             continue
         for directory, names, files in os.walk(top):
             current = Path(directory)
@@ -167,21 +195,13 @@ def collect(
                 name
                 for name in names
                 if name.casefold() not in _EXCLUDED_DIRS
-                and not (current / name).is_symlink()
-                and (current / name).resolve().is_relative_to(root)
-                and not any(
-                    (current / name).resolve() == item
-                    or item in (current / name).resolve().parents
-                    for item in excluded
-                )
-                and not (
+                and not _local_file(
                     (current / name).relative_to(root).as_posix().casefold() + "/"
-                ).startswith(_EXCLUDED_PREFIXES)
+                )
+                and allowed(current / name)
             )
             for name in sorted(files):
-                path = current / name
-                if not path.is_symlink():
-                    add(path)
+                add(current / name)
     return result
 
 
@@ -253,8 +273,6 @@ def _open(path: Path, mode: Literal["r", "w"], password: str | None):
         return zipfile.ZipFile(
             path, mode, compression=zipfile.ZIP_DEFLATED, allowZip64=True
         )
-    import pyzipper
-
     archive = pyzipper.AESZipFile(
         path, mode, compression=zipfile.ZIP_DEFLATED, allowZip64=True
     )
@@ -318,6 +336,7 @@ def _write(
 ) -> list[str]:
     skipped = []
     members = {}
+    root = io_path(root.resolve())
     total, done = sum(size for _, size in files), 0
     with _open(destination, "w", password) as archive:
 
@@ -345,7 +364,7 @@ def _write(
             copy_member(path, f"database/{path.name}")
         for relative, size in files:
             path = root / relative
-            if not path.resolve().is_relative_to(root) or path.is_symlink():
+            if not path.resolve().is_relative_to(root) or is_link(path):
                 raise BackupError(f"备份文件越出项目目录: {relative}")
             if not copy_member(path, f"files/{relative}", optional=True):
                 skipped.append(relative)
@@ -474,7 +493,7 @@ def _read_json(archive, name: str) -> dict:
         raise BackupError(f"备份包缺少 {name}") from None
     except RuntimeError as error:
         raise BackupError("备份包密码错误") from error
-    except (ValueError, zipfile.BadZipFile) as error:
+    except (ValueError, zipfile.BadZipFile, pyzipper.BadZipFile, zlib.error) as error:
         raise BackupError(f"备份包中的 {name} 已损坏") from error
 
 
@@ -557,7 +576,28 @@ def read_manifest(path: Path, password: str | None = None) -> dict:
     return manifest
 
 
-def extract(path: Path, target: Path, password: str | None = None) -> dict:
+def _extract_error(name: str, error: OSError) -> BackupError:
+    """将落盘失败与归档损坏分开，不把写入失败当作可忽略文件。"""
+    if error.errno == errno.ENAMETOOLONG or getattr(error, "winerror", None) == 206:
+        reason = "路径或文件名过长，请缩短安装目录或源文件名"
+    elif error.errno == errno.ENOSPC:
+        reason = "目标磁盘空间不足"
+    elif isinstance(error, PermissionError):
+        reason = "访问被拒绝，请检查目录权限或文件占用"
+    elif isinstance(error, FileNotFoundError):
+        reason = "无法访问解压路径，请检查目录是否存在或路径是否过长"
+    else:
+        reason = error.strerror or str(error)
+    return BackupError(f"无法解压备份中的文件：{reason}（{name}）")
+
+
+def extract(
+    path: Path,
+    target: Path,
+    password: str | None = None,
+    choices: policy.Choices | None = None,
+    progress=None,
+) -> dict:
     """解压备份包到目标目录，拒绝越出目标目录的路径
 
     当前系统上无法按原名写出的文件（见 unrestorable_files）跳过，类 Unix 系统上保留
@@ -573,44 +613,75 @@ def extract(path: Path, target: Path, password: str | None = None) -> dict:
     """
     manifest = read_manifest(path, password)
     skipped = set(manifest["unrestorable_files"])
-    target = target.resolve()
+    target = io_path(target.resolve())
     with _open(path, "r", password) as archive:
-        for info in archive.infolist():
+        members = archive.infolist()
+        for index, info in enumerate(members, 1):
             name = PurePosixPath(info.filename)
             if (
                 info.filename.startswith("/")
                 or ".." in name.parts
+                or "\\" in info.filename
                 or PureWindowsPath(info.filename).drive
+                or stat.S_ISLNK(info.external_attr >> 16)
             ):
                 raise BackupError(f"备份包包含非法路径: {info.filename}")
-            if info.is_dir() or info.filename in skipped:
+            if info.is_dir():
                 continue
-            output = target.joinpath(*name.parts)
-            if not output.resolve().is_relative_to(target) or output.is_symlink():
-                raise BackupError(f"备份包包含越界路径: {info.filename}")
+            if progress:
+                progress(info.filename, index, len(members))
+            # 不落盘的成员仍须通过归档 CRC 和清单摘要校验。
+            output = None
+            destination = contextlib.nullcontext()
             try:
-                output.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(info) as source, output.open("wb") as file:
+                if stage_member(name, choices) and info.filename not in skipped:
+                    output = target.joinpath(*name.parts)
+                    if not output.resolve().is_relative_to(target) or is_link(output):
+                        raise BackupError(f"备份包包含越界路径: {info.filename}")
+                    try:
+                        output.parent.mkdir(parents=True, exist_ok=True)
+                        destination = output.open("wb")
+                    except OSError as error:
+                        if not choices or name.parts[:1] != ("files",):
+                            raise
+                        relative = name.relative_to("files").as_posix()
+                        category = category_for(relative)
+                        if category not in {"data", "resources"} or error.errno not in {
+                            errno.EACCES,
+                            errno.EPERM,
+                            errno.ENAMETOOLONG,
+                            errno.ENOENT,
+                            errno.ENOTDIR,
+                            errno.EEXIST,
+                            errno.EISDIR,
+                        }:
+                            raise
+                        choices.skip(
+                            category,
+                            relative,
+                            str(_extract_error(info.filename, error)),
+                        )
+                        output = None
+                with destination as file, archive.open(info) as source:
                     digest = hashlib.sha256()
                     while chunk := source.read(1024 * 1024):
-                        file.write(chunk)
+                        if file is not None:
+                            file.write(chunk)
                         digest.update(chunk)
                 expected = (manifest.get("members") or {}).get(info.filename)
                 if expected and digest.hexdigest() != expected["sha256"]:
                     raise BackupError(f"备份包文件校验失败: {info.filename}")
-            except BackupError:
+                mode = info.external_attr >> 16 & 0o777
+                if output is not None and os.name != "nt" and mode & 0o111:
+                    output.chmod(mode)
+            except (BackupError, policy.OptionalFailure):
                 raise
             except RuntimeError as error:
                 raise BackupError("备份包密码错误") from error
-            except zipfile.BadZipFile as error:
+            except (zipfile.BadZipFile, pyzipper.BadZipFile, zlib.error) as error:
                 raise BackupError(f"备份包文件已损坏: {info.filename}") from error
             except OSError as error:
-                raise BackupError(
-                    f"无法解压备份中的文件 {info.filename}: {error}"
-                ) from error
-            mode = info.external_attr >> 16 & 0o777
-            if os.name != "nt" and mode & 0o111:
-                output.chmod(mode)
+                raise _extract_error(info.filename, error) from error
     return manifest
 
 

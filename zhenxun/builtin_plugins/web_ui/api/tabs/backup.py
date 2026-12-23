@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from zhenxun.configs.webui_tls import WebUITLSConfigError, settings_from_values
 from zhenxun.services.migration import backup, restore
@@ -117,6 +117,10 @@ class RestorePayload(InspectPayload):
     included_tables: list[str] | None = Field(default=None, min_length=1)
     source_binding: str | None = Field(default=None, max_length=128)
     retry: bool = False
+    batch_preflight: bool = False
+    decision: Literal["retry", "skip", "skip_all", "skip_selected"] | None = None
+    indices: list[StrictInt] = Field(default_factory=list)
+    decision_revision: int | None = None
     confirmation_digest: str | None = None
     skip_failed: bool = False
     """依赖无法安装时跳过对应插件继续"""
@@ -383,6 +387,30 @@ async def _(payload: InspectPayload) -> Result[dict]:
     return Result.ok(summary)
 
 
+class SupplementPayload(BaseModel):
+    parent: str
+    operation_id: str
+    indices: list[StrictInt] = Field(min_length=1)
+    password: str | None = Field(default=None, repr=False)
+
+
+@router.post(
+    "/supplement", response_class=JSONResponse, description="仅补充上次未恢复的项目"
+)
+async def _(payload: SupplementPayload) -> Result[dict]:
+    try:
+        status = await restore.request_supplement(
+            payload.parent,
+            payload.operation_id,
+            payload.indices,
+            payload.password or None,
+            _Restart(),
+        )
+    except (backup.BackupError, RuntimeError, OSError) as error:
+        return Result.fail(str(error), 400)
+    return Result.ok({"restore": status})
+
+
 @router.post("/restore", response_class=JSONResponse, description="从备份包恢复")
 async def _(payload: RestorePayload) -> Result[dict]:
     restart = _Restart(payload.categories)
@@ -406,6 +434,7 @@ async def _(payload: RestorePayload) -> Result[dict]:
             payload.skip_failed,
             restart,
             operation_id=payload.operation_id,
+            batch_preflight=payload.batch_preflight,
             restore_mode=payload.restore_mode,
             backup_before_replace=payload.backup_before_replace,
             included_tables=payload.included_tables,
@@ -486,6 +515,7 @@ async def _(
             restart,
             db_url=build_database_url(payload.database),
             operation_id=payload.operation_id,
+            batch_preflight=payload.batch_preflight,
             restore_mode=payload.restore_mode,
             backup_before_replace=payload.backup_before_replace,
             included_tables=payload.included_tables,

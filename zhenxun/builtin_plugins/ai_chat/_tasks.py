@@ -58,6 +58,14 @@ WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 """crontab 星期序号对应的 APScheduler 星期名称"""
 
 
+class _TaskInputError(ValueError):
+    """写入前发现的可修正任务参数错误。"""
+
+
+class _TaskRejected(ValueError):
+    """任务操作被明确拒绝，未提交变更。"""
+
+
 class TaskParams(BaseModel):
     """主动任务参数，目标会话在创建时固定"""
 
@@ -447,7 +455,7 @@ class AITasks:
         """
         async with cls._create_lock:
             if user_limit and await cls.count_by(params.creator) >= user_limit:
-                raise ValueError(
+                raise _TaskRejected(
                     f"每人最多创建 {user_limit} 个主动任务，请先取消不需要的。"
                 )
             return await cls._create(bot_id, params, name, kind, value)
@@ -477,20 +485,20 @@ class AITasks:
             ValueError: 参数无效或已达数量上限
         """
         if not params.prompt.strip():
-            raise ValueError("任务说明不能为空。")
+            raise _TaskInputError("任务说明不能为空。")
         if bool(params.group_id) == bool(params.user_id):
-            raise ValueError("需要指定唯一的目标群或私聊对象。")
+            raise _TaskRejected("需要指定唯一的目标群或私聊对象。")
         if params.user_id and params.platform:
             private = await _private_target(bot_id, params.platform, params)
             if not private:
-                raise ValueError("无法核验目标私聊对象所属的 Bot 或平台。")
+                raise _TaskRejected("无法核验目标私聊对象所属的 Bot 或平台。")
             params.user_id, params.target_subject = private
         if params.group_id and params.platform:
             target_group = native_id(
                 params.group_id, params.platform, group=True, bot_id=bot_id
             )
             if not target_group:
-                raise ValueError("目标群不属于此 Bot 或平台。")
+                raise _TaskRejected("目标群不属于此 Bot 或平台。")
             params.group_id = (
                 f"qq_api:{bot_id}:group:{target_group}"
                 if params.platform == "qq_api"
@@ -508,8 +516,11 @@ class AITasks:
             )
             >= limit
         ):
-            raise ValueError(f"主动任务已达上限 {limit} 个。")
-        trigger = build_trigger(kind, value)
+            raise _TaskRejected(f"主动任务已达上限 {limit} 个。")
+        try:
+            trigger = build_trigger(kind, value)
+        except ValueError as exc:
+            raise _TaskInputError(str(exc)) from exc
         job = await scheduler_manager.add_schedule(
             TASK_PLUGIN,
             "GLOBAL",
@@ -527,7 +538,7 @@ class AITasks:
             ),
         )
         if job is None:
-            raise ValueError("任务创建失败。")
+            raise _TaskRejected("任务创建失败，未安排提醒或自动重试。")
         return job
 
     @classmethod
@@ -587,9 +598,9 @@ class AITasks:
 
         current = get_current_run_context()
         if current and getattr(current.deps, "schedule_id", None) == task_id:
-            raise ValueError("正在执行的任务不能删除自身，请从任务页面停止后删除。")
+            raise _TaskRejected("正在执行的任务不能删除自身，请从任务页面停止后删除。")
         if not await scheduler_registry.stop_running(task_id):
-            raise ValueError("当前执行尚未确认停止，未删除计划。")
+            raise _TaskRejected("当前执行尚未确认停止，未删除计划。")
         count, _ = await scheduler_manager.target(id=task_id).remove()
         return count > 0
 
@@ -904,7 +915,9 @@ class TaskToolkit(BaseToolkit):
             job = await AITasks.create(
                 bot.self_id, params, name, kind, value, user_limit=limit
             )
-        except ValueError as e:
+        except _TaskInputError as e:
+            return ToolResult(output=f"未创建：{e}").as_error()
+        except _TaskRejected as e:
             return ToolResult(output=str(e)).as_error(False)
         return ToolResult(output=f"已创建主动任务 #{job.id}：{describe_trigger(job)}。")
 
@@ -916,7 +929,7 @@ class TaskToolkit(BaseToolkit):
     async def list_scheduled_tasks(self, context: RunContext) -> ToolResult:
         jobs = await AITasks.visible(context)
         if not jobs:
-            return ToolResult(output="当前没有主动任务。")
+            return ToolResult(output="当前没有你可管理的主动任务。")
         lines = []
         for job in jobs:
             item = AITasks.item(job)
@@ -934,8 +947,14 @@ class TaskToolkit(BaseToolkit):
     ) -> ToolResult:
         if not await AITasks.visible(context, task_id):
             return ToolResult(
-                output=f"没有主动任务 #{task_id}，或你无权取消它。"
+                output=f"未取消：主动任务 #{task_id} 不存在或你无权取消。"
             ).as_error(False)
-        if not await AITasks.remove(task_id):
-            return ToolResult(output=f"没有主动任务 #{task_id}。").as_error(False)
+        try:
+            removed = await AITasks.remove(task_id)
+        except _TaskRejected as e:
+            return ToolResult(output=str(e)).as_error(False)
+        if not removed:
+            return ToolResult(output=f"未取消：没有主动任务 #{task_id}。").as_error(
+                False
+            )
         return ToolResult(output=f"已删除主动任务 #{task_id}。")

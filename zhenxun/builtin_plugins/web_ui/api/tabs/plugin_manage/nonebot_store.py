@@ -1813,7 +1813,7 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
                     detail="正在对新依赖层执行试导入校验…",
                 )
             failure = (
-                await asyncio.to_thread(probe_plugin_import, module_name, build["path"])
+                await probe_plugin_import(module_name, build["path"])
                 if action != "uninstall"
                 else None
             )

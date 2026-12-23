@@ -158,6 +158,17 @@ export function chatTools(ctx, desktopChat = false) {
     }
     return [...actual].sort()
   }
+  /** 同轮重建输入时只补回原消息的资料，不写入工具结果或后续消息。 */
+  function withData(decision, index, data) {
+    if (index < 0 || !data.length) return decision
+    const input = decision.messages[index]
+    if (!Array.isArray(input.content)) throw new Error('Invalid Zhenxun input')
+    const tail = input.content.slice(-data.length)
+    if (data.every((text, i) => tail[i]?.type === 'text' && tail[i].text === text)) return decision
+    return {...decision, messages: decision.messages.map((message, i) => i === index
+      ? {...input, content: [...input.content, ...data.map(text => ({type:'text',text}))]}
+      : message)}
+  }
   /** 仅将执行端实际注册并可见的桥接对象确认为本轮工具。 */
   async function admit(payload, next, messageId, sdkSearch) {
     if (active.get(payload.agent)?.interrupted) throw new Error('本轮工具调用未确认')
@@ -174,11 +185,13 @@ export function chatTools(ctx, desktopChat = false) {
     const search = sdkSearch || (state.nativeSearch && state.definitions.get('web_search'))
     const nativeSearch = Boolean(search && visible.get('web_search') === search && ctx.tools.get('web_search',agent) === search)
     const signature = JSON.stringify([definitions,nativeSearch])
+    const id = state.inputId ?? messageId
+    const index = decision.messages.findIndex(m => m.role === 'user' &&
+      (id ? m.id === id : m.source?.rpcId === lease.requestId))
     if (state.signature !== undefined) {
       if (signature !== state.signature) throw new Error('Zhenxun tool manifest mismatch')
-      return decision
+      return withData(decision, index, state.userData)
     }
-    const index = decision.messages.findIndex(m => messageId ? m.id === messageId : m.source?.rpcId === lease.requestId)
     if (index < 0) throw new Error('Zhenxun input receipt mismatch')
     const response = await fetch(`http://127.0.0.1:${Number(lease.port)}/zhenxun/api/ai/dsh/manifest`, {
       method:'POST', redirect:'error', signal:AbortSignal.any([signal,AbortSignal.timeout(5000)]),
@@ -188,18 +201,14 @@ export function chatTools(ctx, desktopChat = false) {
     if (!response.ok) throw new Error('Zhenxun tool manifest mismatch')
     const {instructions, userData = []} = await response.json()
     if (typeof instructions !== 'string' || active.get(agent) !== state) throw new Error('Zhenxun tool manifest mismatch')
-    state.signature = signature
     if (!Array.isArray(userData) || !userData.every(text => typeof text === 'string')) throw new Error('Invalid Zhenxun tool data')
+    const result = withData(decision, index, userData)
     if (instructions) state.disposers.push(agent.ctx.systemPrompt.context({
       name:'zhenxun:turn-tools', order:110, required:true, interpolate:false,
       text:() => active.get(agent) === state ? instructions : ''
     }))
-    if (!userData.length) return decision
-    const input = decision.messages[index]
-    if (input.role !== 'user' || !Array.isArray(input.content)) throw new Error('Invalid Zhenxun input')
-    return {...decision, messages: decision.messages.map((message, i) => i === index
-      ? {...input, content: [...input.content, ...userData.map(text => ({type:'text',text}))]}
-      : message)}
+    Object.assign(state, {signature, inputId:messageId, userData})
+    return result
   }
   return {admit,bind,clear,verify,clearRun:(agent,id)=>{if(active.get(agent)?.lease.runId===id) clear(agent)},has,nativeSearch:agent=>active.get(agent)?.nativeSearch===true}
 }

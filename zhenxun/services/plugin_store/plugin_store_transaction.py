@@ -449,7 +449,9 @@ def _conflict_diagnostic(details: Any) -> str:
     return "；".join(lines)
 
 
-def fail_pending_transaction(code: str, details: Any = None) -> None:
+def fail_pending_transaction(
+    code: str, details: Any = None, *, expected_revision: str | None = None
+) -> None:
     """将待重启的源码事务标记为失败
 
     参数:
@@ -459,14 +461,20 @@ def fail_pending_transaction(code: str, details: Any = None) -> None:
         transaction = _read_pending()
         if not transaction or transaction.get("state") != "pending_restart":
             return
+        if expected_revision is not None and expected_revision != transaction.get(
+            "revision"
+        ):
+            raise RuntimeError("plugin_transaction_stale")
         transaction["state"] = "failed"
         transaction["rollback_confirmed"] = True
         transaction["failure_reasons"] = [{"code": code}]
-        diagnostic = (
-            _conflict_diagnostic(details)
-            if code == "current_environment_dependency_conflict"
-            else ""
-        )
+        diagnostic = ""
+        if code == "current_environment_dependency_conflict":
+            diagnostic = _conflict_diagnostic(details)
+        elif isinstance(details, dict) and details.get("diagnostic"):
+            from zhenxun.services.nonebot_store.dependencies import safe_process_error
+
+            diagnostic = safe_process_error(str(details["diagnostic"]))
         if diagnostic:
             transaction["failure_reasons"][0]["diagnostic"] = diagnostic
         transaction["updated_at"] = _now()
@@ -518,6 +526,8 @@ def prepare_dependency_transaction() -> bool:
 
 
 def apply_pending_transaction() -> bool:
+    from zhenxun.services.launcher.maintenance import protect_maintenance_commit
+
     with _locked_transaction():
         transaction = _read_pending()
         if transaction and transaction.get("state") == "applying":
@@ -549,6 +559,7 @@ def apply_pending_transaction() -> bool:
                 current_source = _digest(live, python_only=True)
                 if current_source not in {expected_source, "missing"}:
                     raise RuntimeError("plugin_transaction_stale")
+            protect_maintenance_commit()
             transaction["state"] = "applying"
             _write_pending(transaction)
             for operation in transaction.get("operations", []):
@@ -563,13 +574,11 @@ def apply_pending_transaction() -> bool:
                 _write_pending(transaction)
                 switched.append(operation)
                 _remove(live)
+                # 旧版本已移出，若复制尚未写入任何文件即可从备份恢复。
+                operation["applied_digest"] = "missing"
                 if operation.get("action") != "uninstall":
                     _copy(new_path, live)
-                operation["applied_digest"] = (
-                    "missing"
-                    if operation.get("action") == "uninstall"
-                    else _content_digest(new_path)
-                )
+                    operation["applied_digest"] = _content_digest(new_path)
                 if _content_digest(live) != operation["applied_digest"]:
                     raise RuntimeError("plugin_apply_content_changed")
                 _write_pending(transaction)
@@ -637,6 +646,15 @@ def finalize_pending_transaction() -> None:
             StoreReceiptStore,
         )
 
+        if transaction["state"] == "verification_pending":
+            index = read_json_locked(LOADED_PLUGINS_INDEX, {})
+            errors = index.get("startup_errors", {})
+            transaction["startup_errors"] = {
+                str(op["operation_id"]): errors[op["runtime_module"]]
+                for op in transaction.get("operations", [])
+                if op.get("action") != "uninstall"
+                and op.get("runtime_module") in errors
+            }
         transaction.update(state="committing", verification_confirmed=True)
         _write_pending(transaction)
         for operation in transaction.get("operations", []):
@@ -672,6 +690,7 @@ def _archive_result(transaction: dict[str, Any]) -> None:
             [str(item["operation_id"]) for item in transaction.get("operations", [])],
             "failed" if failed else "completed",
             "rolled_back" if failed else "applied",
+            startup_errors=None if failed else transaction.get("startup_errors"),
             diagnostic="请核对基础环境包，已卸载的包需手动恢复：" + "、".join(base)
             if failed and base
             else "",
@@ -725,6 +744,10 @@ def reconcile_operation(value: dict[str, Any]) -> bool:
             restart_available=False,
             cleanup_error=record.get("cleanup_error"),
         )
+        if mode == "applied" and (
+            code := record.get("startup_errors", {}).get(value["operation_id"])
+        ):
+            value["result"].update(load_failed=True, startup_error=code)
         if record.get("rollback_confirmed"):
             reasons = record.get("failure_reasons") or []
             if reasons and isinstance(reasons[0], dict):

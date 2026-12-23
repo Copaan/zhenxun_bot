@@ -183,6 +183,7 @@ def _event_item(event: Any) -> dict[str, Any] | None:
             "run_id": event.run_id,
             "parent_run_id": event.parent_run_id,
             "tool_call_id": event.tool_call_id,
+            "attempt_id": event.attempt_id,
             "arguments": _shorten(event.arguments),
         }
     if isinstance(event, ToolCallEndEvent):
@@ -193,8 +194,11 @@ def _event_item(event: Any) -> dict[str, Any] | None:
             "run_id": event.run_id,
             "parent_run_id": event.parent_run_id,
             "tool_call_id": event.tool_call_id,
+            "attempt_id": event.attempt_id,
             "result": _shorten(result),
             "is_error": event.is_error,
+            "status": getattr(event.result, "status", None)
+            or ("failed" if event.is_error else "completed"),
             "uncertain": bool(getattr(event.result, "uncertain", False)),
             "reused": bool(getattr(event.result, "reused", False)),
         }

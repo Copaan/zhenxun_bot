@@ -195,14 +195,18 @@ class MCPRemoteTool(BaseTool):
         except Exception as error:
             from mcp.shared.exceptions import MCPError
 
-            if isinstance(error, MCPError) and error.code in {-32600, -32601, -32602}:
+            if isinstance(error, MCPError) and error.code == -32602:
                 return ToolResult(
-                    output=f"远端拒绝了 MCP 请求，请检查工具名或参数（{error.code}）。"
+                    output="未执行：MCP 参数不符合工具定义（-32602）。"
+                ).as_error()
+            if isinstance(error, MCPError) and error.code in {-32600, -32601}:
+                return ToolResult(
+                    output=f"未执行：MCP 请求或方法不可用（{error.code}）。"
                 ).as_error(False)
             logger.warning(f"MCP 工具 {self.name} 结果未确认: {type(error).__name__}")
-            return ToolResult(
-                output="MCP 操作结果未确认，未自动重试；请核查外部结果。"
-            ).as_error(False, uncertain=True)
+            return ToolResult(output="未取得有效 MCP 回执，请核查外部结果。").as_error(
+                False, uncertain=True
+            )
 
         from zhenxun.services.ai.core.messages import ImagePart, TextPart
 

@@ -189,7 +189,8 @@ async def wait_worker_ready(
     返回:
         bool: 是否就绪；进入管理模式、退出或超时时为 False
     """
-    deadline = time.monotonic() + WORKER_READY_TIMEOUT
+    # 事务验证还需等待插件初始化和 warmup，普通入口就绪探测不变。
+    deadline = time.monotonic() + WORKER_READY_TIMEOUT + (60 if require_warmup else 0)
     while time.monotonic() < deadline:
         if launcher_supervisor.shutdown_deadline is not None:
             return False

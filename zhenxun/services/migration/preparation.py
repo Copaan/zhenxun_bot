@@ -9,15 +9,25 @@ import shutil
 
 import psutil
 
-from . import preflight
+from . import policy, preflight
 from . import state as tasks
+from .paths import io_path
 
 
 def phase(request: dict, name: str, **values) -> None:
+    previous = request.get("preparation", {})
+    waiting = name in {
+        "waiting_credentials",
+        "waiting_decision",
+        "blocked",
+        "interrupted",
+    }
     tasks.save(
         request,
+        progress=None,
         preparation={
-            **request.get("preparation", {}),
+            **previous,
+            "step": previous.get("step") if waiting else name,
             "phase": name,
             **values,
         },
@@ -109,7 +119,7 @@ def _child(request: dict) -> dict | None:
     return child
 
 
-async def _dependencies(request: dict, package: Path) -> None:
+async def _dependencies(request: dict, package: Path, choices: policy.Choices) -> None:
     from zhenxun.services.nonebot_store import runtime, storage
 
     from . import backup, restore_deps
@@ -117,25 +127,71 @@ async def _dependencies(request: dict, package: Path) -> None:
     phase(request, "dependencies")
     if not request.get("dependencies"):
         saved = json.loads((package / backup.DEPENDENCIES).read_text("utf-8"))
+        database = json.loads((package / "database/manifest.json").read_text("utf-8"))
+        tables = database["tables"]
+        selected = policy.selected_tables({**request, "excluded_tables": []}, tables)
+        excluded = set()
+        associations = {}
+        omitted = {
+            **choices.omissions.get("plugin", {}),
+            **choices.omissions.get("requirement", {}),
+        }
+        if choices.supplement and selected:
+            occupied = await preflight.occupied_tables(request, selected)
+            for item in choices.supplement["items"]:
+                if conflicts := occupied.intersection(item.get("tables", [])):
+                    omitted[item["name"]] = "关联表已有数据，不覆盖：" + "、".join(
+                        sorted(conflicts)
+                    )
+
+        def decide(key: str, reason: str) -> None:
+            if not associations:
+                associations.update(
+                    restore_deps.plugin_associations(saved, tables, selected)
+                )
+            related = associations.get(key, {}).get("tables", [])
+            kind = "requirement"
+            if key in saved["plugins"]:
+                kind = "plugin"
+                module = saved["plugins"][key].get("module_name")
+                if not module:
+                    raise RuntimeError("migration_failed_plugin_scope_unknown:" + key)
+                if module == "zhenxun" or module.startswith(
+                    ("zhenxun.models", "zhenxun.builtin_plugins")
+                ):
+                    raise RuntimeError("本体数据表不能作为插件数据跳过")
+                if related and policy.mode(request) == "replace_database":
+                    raise RuntimeError(
+                        f"完全替换不能遗漏 {key} 的数据表，"
+                        "请修复依赖或中止后改用按表恢复"
+                    )
+            if not request.get("skip_failed"):
+                choices.skip(kind, key, reason, related)
+            excluded.update(related)
+
         report = await restore_deps.stage_restore(
             saved,
             request["skip_failed"],
-            package / "files" if "plugins" in request["categories"] else None,
+            io_path(package / "files") if "plugins" in request["categories"] else None,
             parent_operation_id=request["operation_id"],
+            omitted=omitted,
+            on_failure=decide,
+            choices=choices,
+            progress=tasks.progress_writer(request, "dependencies"),
         )
-        tasks.save(request, dependencies=report)
-        database = json.loads((package / "database/manifest.json").read_text("utf-8"))
-        excluded = []
-        for key in report.get("skipped_plugins") or []:
-            module = (saved.get("plugins", {}).get(key) or {}).get("module_name")
-            if not module:
-                raise RuntimeError("migration_failed_plugin_scope_unknown:" + key)
-            excluded.extend(
-                name
-                for name, table in database["tables"].items()
-                if str(table.get("model", "")).startswith(module + ".")
-            )
-        tasks.save(request, excluded_tables=sorted(set(excluded)))
+        skipped = report["skipped_plugins"] + report["skipped_requirements"]
+        links = {key: associations[key] for key in skipped if key in associations}
+        for issue in choices.pending:
+            if issue["kind"] in {"plugin", "requirement"}:
+                issue.update(links.get(issue["name"], {}))
+        tasks.save(
+            request,
+            associations=links,
+            dependencies=None if choices.pending else report,
+            excluded_tables=sorted(excluded),
+            selected_count=len(selected - excluded),
+            omissions=choices.omissions,
+        )
     checkpoint(request)
     child = _child(request)
     if child is None:
@@ -227,21 +283,38 @@ async def run(
     restart,
     confirmation: str | None = None,
     refresh_attempts: int = 0,
+    *,
+    decision: str | None = None,
+    selected_items: list[dict] | None = None,
 ):
     """准备失败保留同任务重试材料，通过复核才进入停写窗口。"""
     from . import backup, restore
 
     claim(request)
-    tasks.save(request, restart_info=None)
+    choices = policy.Choices(request)
+    for item in selected_items or []:
+        kind = item["kind"]
+        choices.omissions.setdefault(kind, {})[item["name"]] = item["reason"]
+        if decision == "skip_all":
+            choices.automatic.add(kind)
+    tasks.save(
+        request,
+        restart_info=None,
+        omissions=choices.omissions,
+        skip_all=sorted(choices.automatic),
+    )
     phase(
         request,
         "checking",
+        issue=None,
+        issues=[],
         error=None,
         retryable=False,
         confirmation_required=False,
         password_required=False,
     )
     package, _ = restore._paths(request)
+    extraction_pending = False
     try:
         checkpoint(request)
         if request["kind"] == "restore":
@@ -266,21 +339,47 @@ async def run(
                     error="请补充原备份包密码以继续准备，原实例未变更",
                 )
                 return
-            await blocking(preflight.archive_check, source, password)
             if not request.get("package_digest"):
                 if package.exists():
-                    await blocking(shutil.rmtree, package)
-                manifest = await blocking(backup.extract, source, package, password)
+                    await blocking(shutil.rmtree, io_path(package))
+                await blocking(preflight.archive_check, source, password, choices)
+                phase(request, "extracting")
+                manifest = await blocking(
+                    backup.extract,
+                    source,
+                    package,
+                    password,
+                    choices,
+                    tasks.progress_writer(request, "extracting"),
+                )
+                extraction_pending = bool(choices.pending)
                 if set(request["categories"]) - set(manifest["categories"]):
                     raise RuntimeError("migration_package_categories_changed")
                 if fingerprint != await blocking(preflight.file_digest, source):
                     raise RuntimeError("migration_source_package_changed")
+                phase(request, "validating")
                 await blocking(preflight.validate_data, package / "database")
                 tasks.save(
                     request,
                     archive_digest=fingerprint,
-                    package_digest=await blocking(preflight.tree_digest, package),
-                    unrestorable_files=manifest["unrestorable_files"],
+                    package_digest=None
+                    if extraction_pending
+                    else await blocking(preflight.tree_digest, package),
+                    unrestorable_files=[
+                        path
+                        for path in manifest["unrestorable_files"]
+                        if path.startswith("files/")
+                        and backup.category_for(path[6:]) in choices.categories
+                        and not choices.omitted(path[6:])
+                    ],
+                    source_skipped_files=[
+                        path
+                        for path in manifest.get("skipped_files") or ()
+                        if isinstance(path, str)
+                        and backup.category_for(path) in choices.categories
+                        and not choices.omitted(path)
+                    ],
+                    omissions=choices.omissions,
                 )
             elif request["package_digest"] != await blocking(
                 preflight.tree_digest, package
@@ -291,6 +390,19 @@ async def run(
         if request.get("preparation_environment") not in {None, baseline}:
             discard_candidate(request)
         tasks.save(request, preparation_environment=baseline)
+        phase(request, "files")
+        file_targets = await blocking(
+            preflight.files_check,
+            request,
+            package,
+            choices,
+            tasks.progress_writer(request, "files"),
+        )
+        tasks.save(request, omissions=choices.omissions, file_counts=choices.counts)
+        if request["kind"] == "restore":
+            await _dependencies(request, package, choices)
+        checkpoint(request)
+        phase(request, "database")
         checked = await preflight.database_check(
             request, package if request["kind"] == "restore" else None
         )
@@ -312,9 +424,31 @@ async def run(
             preflight_database=checked,
             target_preview=checked.get("preview"),
         )
-        file_targets = await blocking(preflight.files_check, request, package)
+        if choices.pending:
+            pending = choices.pending
+            phase(
+                request,
+                "waiting_decision",
+                step="dependencies"
+                if any(item["kind"] in {"plugin", "requirement"} for item in pending)
+                else "files",
+                issues=pending,
+                issue=pending[0] if len(pending) == 1 else None,
+                retryable=True,
+                password_required=bool(password and extraction_pending),
+                error=f"预检发现 {len(pending)} 项可选内容需要处理",
+            )
+            return
+        if choices.supplement and any(
+            name not in file_targets and not choices.omitted(name)
+            for name in choices.files
+        ):
+            raise RuntimeError("原备份中的补充文件不可用，请核对备份及平台")
+        if choices.supplement and not (
+            file_targets or (request.get("dependencies") or {}).get("restored")
+        ):
+            raise RuntimeError("本轮没有可补充的项目，请中止本轮后重新选择")
         if request["kind"] == "restore":
-            await _dependencies(request, package)
             phase(request, "orm_check")
             orm = await preflight.orm_check(request, package)
             tasks.save(request, orm_preflight=orm)
@@ -332,6 +466,11 @@ async def run(
             )
         }
         impact["files"] = sorted(file_targets)
+        if choices.supplement:
+            impact["restored"] = report.get("restored", [])
+            impact["tables"] = checked.get("tables", [])
+        impact["omissions"] = choices.omissions
+        impact["excluded_tables"] = request.get("excluded_tables", [])
         impact["structure"] = checked["structure"]
         impact_digest = preflight.digest(impact)
         previous_impact = request.get("confirmed_impact")
@@ -339,7 +478,11 @@ async def run(
             report.get(name)
             for name in ("nearby", "skipped_plugins", "skipped_requirements")
         )
-        if previous_impact and previous_impact != impact_digest:
+        if (
+            choices.supplement
+            or choices.omissions
+            or (previous_impact and previous_impact != impact_digest)
+        ):
             changed = True
         if (
             changed
@@ -392,6 +535,16 @@ async def run(
                 error="准备已暂停，原实例未变更；重启后可继续原任务",
             )
         raise
+    except policy.OptionalFailure as error:
+        tasks.save(request, omissions=choices.omissions, archive_digest=fingerprint)
+        phase(
+            request,
+            "waiting_decision",
+            issue=error.item,
+            retryable=True,
+            error=str(error),
+            password_required=bool(password and not request.get("package_digest")),
+        )
     except Exception as error:
         if request["state"] == "preparing":
             if (
@@ -420,7 +573,7 @@ async def run(
                         and not package.is_symlink()
                         and package.resolve().is_relative_to(task_root)
                     ):
-                        await blocking(shutil.rmtree, package)
+                        await blocking(shutil.rmtree, io_path(package))
                 except OSError as error:
                     tasks.save(request, cleanup_error=restore._message(error))
             tasks.save(request, preparation_worker=None)

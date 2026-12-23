@@ -288,18 +288,18 @@ class AgentExecutor:
             budget["tokens"] = budget.get("tokens", 0) + usage.total_tokens
             raw = response.usage_info or {}
             if any(
-                key in raw
+                raw.get(key) is not None
                 for key in (
                     "prompt_cache_hit_tokens",
                     "cachedContentTokenCount",
                     "cache_read_input_tokens",
                 )
             ) or any(
-                "cached_tokens" in (raw.get(key) or {})
+                (raw.get(key) or {}).get("cached_tokens") is not None
                 for key in ("input_tokens_details", "prompt_tokens_details")
             ):
-                budget["reported_cache_read"] = (
-                    budget.get("reported_cache_read", 0) + usage.prompt_cache_hit_tokens
+                run_context.run.record_cache(
+                    usage.prompt_cache_hit_tokens, usage.prompt_tokens
                 )
             return response
 

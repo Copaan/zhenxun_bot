@@ -113,6 +113,6 @@ class RestApiToolkit(BaseToolkit):
 
         except Exception as e:
             logger.error(f"RestApiToolkit 结果未确认: {type(e).__name__}")
-            return ToolResult(
-                output="HTTP 操作结果未确认，请核查目标服务；本轮不自动重试。"
-            ).as_error(False, uncertain=method != "GET")
+            return ToolResult(output="未取得有效 HTTP 响应，请核查目标服务。").as_error(
+                False, uncertain=method != "GET"
+            )

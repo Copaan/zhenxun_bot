@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Iterable
-import contextlib
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -14,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from threading import Event
 from typing import Any
 from urllib.parse import quote
 
@@ -41,7 +41,10 @@ from .storage import load_manifest
 SOLVER_POLICY_VERSION = 13
 LOCK_FILE = INSTANCE_ROOT / "uv.lock"
 _REQ_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)")
-_SENSITIVE = re.compile(r"(?i)(authorization|token|password|secret)=?[^\s]*")
+_SENSITIVE = re.compile(
+    r"""(?i)(authorization|token|password|secret)["']?[ \t]*[:=][ \t]*"""
+    r"""(?:(?:bearer|basic)[ \t]+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s]+)"""
+)
 PROJECT_FILE = INSTANCE_ROOT / "pyproject.toml"
 PROJECT_NAME = "zhenxun-bot"
 IMMUTABLE_PACKAGES = frozenset(
@@ -71,48 +74,44 @@ class DependencyAnalysisError(RuntimeError):
 
 
 def safe_process_error(value: str) -> str:
-    value = re.sub(r"https?://[^\s<>]+", "<package-source>", value)
+    value = re.sub(r"(?i)https?://[^\s<>]+", "<package-source>", value)
     value = _SENSITIVE.sub(r"\1=<redacted>", value)
     return " ".join(value.split())[-1200:]
 
 
 async def _dependency_process(
-    command: list[str], *, stage: str, env: dict[str, str], cwd: Path | None = None
-) -> asyncio.subprocess.Process:
-    """启动依赖子进程并提供不含命令参数或环境凭据的阶段诊断。"""
-    working_directory = cwd
-    if working_directory is None:
-        with contextlib.suppress(OSError):
-            working_directory = Path.cwd()
-    try:
-        return await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(cwd) if cwd is not None else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+    command: list[str],
+    *,
+    stage: str,
+    env: dict[str, str],
+    cwd: Path | None = None,
+    timeout: float = 180,
+) -> subprocess.CompletedProcess[str]:
+    """异步取消时等待安装器退出，再释放调用方的临时目录。"""
+    from zhenxun.services.installer_network import run_dependency_tool
+
+    cancel = Event()
+    task = asyncio.create_task(
+        asyncio.to_thread(
+            run_dependency_tool,
+            command,
+            stage=stage,
             env=env,
+            cwd=cwd,
+            timeout=timeout,
+            cancel_requested=cancel.is_set,
         )
-    except OSError as error:
-        if working_directory is None or not working_directory.is_dir():
-            code = "dependency_working_directory_missing"
-        elif isinstance(error, FileNotFoundError):
-            code = "dependency_tool_unavailable"
-        else:
-            code = "dependency_process_start_failed"
-        raise DependencyAnalysisError(
-            code,
-            details={
-                "stage": stage,
-                "executable": safe_process_error(command[0]),
-                "working_directory": safe_process_error(
-                    str(working_directory)
-                    if working_directory is not None
-                    else "<current>"
-                ),
-                "errno": error.errno,
-                "filename": safe_process_error(str(error.filename or "")),
-            },
-        ) from None
+    )
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancel.set()
+        try:
+            await asyncio.shield(task)
+        except DependencyAnalysisError as error:
+            if error.code == "dependency_tool_cleanup_unconfirmed":
+                raise
+        raise
 
 
 _inventory_cache: tuple[tuple, dict[str, str]] | None = None
@@ -542,6 +541,7 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
     if check_lock:
         from zhenxun.services.installer_network import (
             project_environment,
+            run_dependency_tool,
             uv_executable,
         )
 
@@ -550,15 +550,14 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
             lock_stale = True
         else:
             try:
-                checked = subprocess.run(
+                checked = run_dependency_tool(
                     [uv, "lock", "--check"],
+                    stage="environment_preflight",
                     cwd=Path.cwd(),
-                    capture_output=True,
                     timeout=30,
-                    check=False,
                     env=project_environment(),
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, DependencyAnalysisError):
                 lock_stale = True
             else:
                 lock_stale = checked.returncode != 0
@@ -652,8 +651,7 @@ async def preflight_environment_repair() -> tuple[bool, str]:
         cwd=INSTANCE_ROOT,
         env=project_environment(),
     )
-    stdout, stderr = await process.communicate()
-    detail = safe_process_error((stderr or stdout).decode(errors="replace"))
+    detail = safe_process_error(process.stderr or process.stdout)
     return process.returncode == 0, detail
 
 
@@ -858,30 +856,7 @@ async def _compile(
             cwd=INSTANCE_ROOT,
             env=environment,
         )
-        import psutil
-
-        from zhenxun.utils.process_tree import kill_tree, verified_descendants
-
-        try:
-            owned = psutil.Process(process.pid)
-        except psutil.NoSuchProcess:
-            owned = None
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 180)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            tree = [owned] if owned is not None else []
-            if owned is not None:
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    tree += verified_descendants(owned)
-            alive = await asyncio.to_thread(kill_tree, tree)
-            if process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-            await asyncio.wait_for(process.wait(), 10)
-            if alive:
-                raise DependencyAnalysisError("dependency_tool_cleanup_unconfirmed")
-            raise
-        details = safe_process_error((stderr or stdout).decode(errors="replace"))
+        details = safe_process_error(process.stderr or process.stdout)
         if resolver_configuration_error(details):
             raise DependencyAnalysisError(
                 "dependency_resolver_configuration",
@@ -981,10 +956,11 @@ async def prebuild_packages(packages: dict[str, str]) -> dict[str, str]:
     返回:
         dict[str, str]: 安装失败的包 -> 错误说明
     """
-    import psutil
-
-    from zhenxun.services.installer_network import installer_environment, uv_command
-    from zhenxun.utils.process_tree import kill_tree, verified_descendants
+    from zhenxun.services.installer_network import (
+        installer_environment,
+        installer_failure_code,
+        uv_command,
+    )
 
     async def install(names: list[str]) -> str | None:
         with tempfile.TemporaryDirectory(prefix="zhenxun_prebuild_") as root:
@@ -1007,19 +983,14 @@ async def prebuild_packages(packages: dict[str, str]) -> dict[str, str]:
                 ),
                 stage="dependency_prebuild",
                 env=installer_environment(),
+                timeout=1800,
             )
-            try:
-                _, stderr = await asyncio.wait_for(process.communicate(), 1800)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    owned = psutil.Process(process.pid)
-                    await asyncio.to_thread(
-                        kill_tree, [owned, *verified_descendants(owned)]
-                    )
-                raise
             if process.returncode == 0:
                 return None
-            return safe_process_error(stderr.decode(errors="replace"))
+            diagnostic = safe_process_error(process.stderr or process.stdout)
+            if code := installer_failure_code(diagnostic):
+                raise DependencyAnalysisError(code, diagnostic)
+            return diagnostic or "dependency_source_build_failed"
 
     if not packages or await install(list(packages)) is None:
         return {}
@@ -1412,6 +1383,8 @@ async def resolve_layer(
                 for blocker in (error.details or {}).get("conflict_blockers", []):
                     name = blocker["name"]
                     blocker["plugins"] = affected_plugins(roots, snapshot, name)
+                    if blocker["plugins"] and blocker.get("risk") == "unreferenced":
+                        blocker["risk"] = "in_use_warning"
                     blocker["requested"] = name in requested
                     blocker["trial_targets"] = sorted(
                         {
