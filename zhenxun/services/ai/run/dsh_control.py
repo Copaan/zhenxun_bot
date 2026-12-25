@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from functools import lru_cache
 import re
 
 from zhenxun.services.ai.run.dsh_desktop import (
@@ -19,6 +20,16 @@ STOP_CONFIRMED = frozenset(
     {"confirmed", "foreground_confirmed", "foreground_idle", "target_removed"}
 )
 """已确认远端停止执行的停止结果"""
+
+
+@lru_cache(maxsize=32)
+def _warn_rebuilt_home(home: str, identity: tuple):
+    """同一目录重建只提示一次，避免每个绑定在状态刷新时重复告警。"""
+    from zhenxun.services.log import logger
+
+    logger.warning(
+        f"DSH 数据目录 inode 已变化（路径仍匹配 {home}），继续使用当前目录。", "dsh"
+    )
 
 
 class _DetailUnavailable(DshUnavailable):
@@ -187,8 +198,6 @@ class DshControl:
         """核对映射所指宿主目录路径，容忍目录重建或迁移导致的 inode 变化。"""
         from pathlib import Path
 
-        from zhenxun.services.log import logger
-
         key = "sdk_home" if item.get("transport") == "sdk" else "desktop_home"
         if required and not item.get(key):
             raise DshUnavailable("原 Agent 的宿主数据目录不可核验。")
@@ -201,14 +210,10 @@ class DshControl:
                 same = item[key] == str(client.home)
             if not same:
                 raise DshUnavailable("数据目录已变化，未操作原会话。")
-        if item.get("home_identity") and item[
-            "home_identity"
-        ] != DshControl.home_identity(client):
-            logger.warning(
-                f"DSH 数据目录 inode 已变化（路径仍匹配 {client.home}），"
-                "继续使用当前目录。",
-                "dsh",
-            )
+        if item.get("home_identity"):
+            identity = DshControl.home_identity(client)
+            if item["home_identity"] != identity:
+                _warn_rebuilt_home(str(client.home), tuple(identity or ()))
 
     @staticmethod
     def home_identity(client):

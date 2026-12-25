@@ -12,8 +12,10 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 
 from filelock import FileLock, Timeout
+from packaging.version import Version
 import psutil
 
 from zhenxun.configs.path_config import DATA_PATH
@@ -27,7 +29,7 @@ from zhenxun.services.installer_network import (
 from zhenxun.services.log import logger
 from zhenxun.utils.atomic_json import read_json_locked, write_json_locked
 
-SDK_VERSION = "0.2.2rc2"
+SDK_VERSION = "0.3.0rc2"
 ACTIVE_PHASES = {"checking", "creating", "installing", "verifying", "stopping"}
 
 
@@ -36,7 +38,7 @@ class SdkInstallError(RuntimeError):
 
 
 class SdkInstaller:
-    """管理一个固定版本的独立环境，不写入 Bot 或桌面依赖。"""
+    """管理已校验的独立 SDK 环境，不写入 Bot 或桌面依赖。"""
 
     def __init__(self, root: Path):
         self.root = root.expanduser().resolve()
@@ -46,6 +48,63 @@ class SdkInstaller:
         self.lock = None
         self.record = {}
         self.closing = False
+        self.latest = SDK_VERSION
+
+    async def check_update(self):
+        """按需查询支持系列的正式版和 RC，不在状态轮询时访问 PyPI。"""
+        import httpx
+
+        from zhenxun.services.network_proxy import ManagedAsyncClient, ProxyPolicyError
+
+        try:
+            async with ManagedAsyncClient(timeout=10) as client:
+                response = await client.get(
+                    "https://pypi.org/pypi/deepseek-harness-sdk/json"
+                )
+                response.raise_for_status()
+                releases = response.json()["releases"]
+                series = ".".join(SDK_VERSION.split(".")[:2])
+                latest = max(
+                    Version(name)
+                    for name, files in releases.items()
+                    if re.fullmatch(rf"{re.escape(series)}\.\d+(?:rc\d+)?", name)
+                    and any(
+                        not f.get("yanked") and f["packagetype"] == "bdist_wheel"
+                        for f in files
+                    )
+                )
+        except (
+            httpx.HTTPError,
+            ProxyPolicyError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as exc:
+            raise SdkInstallError("无法从 PyPI 确认 SDK 更新，请稍后重试。") from exc
+        self.latest = str(max(Version(SDK_VERSION), latest))
+        return self.status()
+
+    def managed(self, executable: str) -> bool:
+        """只将安装器生成的程序路径视为托管引用，保留自定义路径和 PATH。"""
+        path = Path(executable)
+        scripts, binary = ("Scripts", "dsh.exe") if os.name == "nt" else ("bin", "dsh")
+        return (
+            path.parent.parent.parent == self.root / "environments"
+            and bool(re.fullmatch("[0-9a-f]{32}", path.parent.parent.name))
+            and path.parent.name == scripts
+            and path.name == binary
+        )
+
+    def executable(self, configured: str) -> str:
+        """托管路径始终跟随最后一次成功发布，不回退到旧环境。"""
+        if not self.managed(configured):
+            return shutil.which(configured) or configured
+        try:
+            current = self._read().get("current")
+            return str(self._owned_path(current["path"])) if current else ""
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            return ""
 
     async def startup(self):
         """开启新生命周期的安装准入，不恢复中断任务。"""
@@ -124,6 +183,8 @@ class SdkInstaller:
             current = record.get("current") or {}
             path = self._owned_path(current["path"]) if current else None
             installed = bool(path and path.is_file())
+            version = Version(current.get("version", "0"))
+            target = max(Version(self.latest), version)
             active = bool(self.task and not self.task.done())
             if not active and self.root.exists():
                 probe = FileLock(self.root / ".install.lock", thread_local=False)
@@ -148,7 +209,10 @@ class SdkInstaller:
                 "installed": installed,
                 "path": str(path) if installed else "",
                 "version": current.get("version") if installed else None,
-                "target_version": SDK_VERSION,
+                "target_version": record.get("target_version", str(target))
+                if active
+                else str(target),
+                "update_available": installed and version < target,
                 "can_install": not self.closing and not active and not child_alive,
                 "message": (
                     "上次安装已中断，安装进程仍在退出，暂不能重试。"
@@ -177,7 +241,13 @@ class SdkInstaller:
                 "detail": type(error).__name__,
             }
 
-    def start(self, operation_id: str, expected_operation: str | None):
+    def start(
+        self,
+        operation_id: str,
+        expected_operation: str | None,
+        *,
+        target_version: str | None = None,
+    ):
         """同一操作查询原任务，新的显式安装使用独立候选目录。"""
         if self.closing:
             raise SdkInstallError("Bot 正在关闭，不能开始安装。")
@@ -188,6 +258,12 @@ class SdkInstaller:
             return status
         if not status["can_install"]:
             raise SdkInstallError(status["message"])
+        target = target_version or status["version"] or status["target_version"]
+        if target not in {
+            status["target_version"],
+            status["version"],
+        } or not re.fullmatch(r"\d+\.\d+\.\d+(?:rc\d+)?", target):
+            raise SdkInstallError("SDK 目标版本已变化，请重新检查更新。")
         self.root.mkdir(parents=True, exist_ok=True)
         lock = FileLock(self.root / ".install.lock", thread_local=False)
         try:
@@ -205,6 +281,7 @@ class SdkInstaller:
                 "schema": 1,
                 "id": operation_id,
                 "current": old.get("current"),
+                "target_version": target,
                 "phase": "checking",
                 "message": "正在检查安装环境。",
             }
@@ -428,6 +505,20 @@ class SdkInstaller:
         return tail.decode("utf-8", errors="replace")
 
     async def _verify(self, executable: Path, candidate: Path):
+        """在隔离目录实测工具桥和冷恢复，验证过程不提交模型请求。"""
+        session_id = "zx-" + uuid.uuid4().hex
+        try:
+            await self._probe(executable, candidate, session_id, resume=False)
+            return await self._probe(executable, candidate, session_id, resume=True)
+        except (ValueError, TimeoutError, asyncio.TimeoutError) as exc:
+            self._save(detail=resolver_failure(str(exc))["detail"][-2000:])
+            raise SdkInstallError(
+                "SDK 工具桥或会话恢复验证失败，未启用新环境。"
+            ) from exc
+
+    async def _probe(
+        self, executable: Path, candidate: Path, session_id: str, *, resume: bool
+    ):
         from .dsh_sdk_host import Worker
 
         worker = Worker(candidate / "verification", "chat")
@@ -437,7 +528,7 @@ class SdkInstaller:
                     {
                         "bin": str(executable),
                         "api_key": "sk-install-verification-not-a-key",
-                        "model": "deepseek-chat",
+                        "model": "deepseek-flash",
                         "thinking": "",
                     }
                 ),
@@ -451,6 +542,26 @@ class SdkInstaller:
                     break
                 await asyncio.sleep(0.05)
             await asyncio.wait_for(launch, 40)
+            args = {"sessionId": session_id}
+            if resume:
+                if (await worker.resume_session(args)).get("history") != "ready":
+                    raise ValueError("未能恢复校验会话。")
+            else:
+                await worker.create_managed(session_id)
+                probe = {
+                    "name": "zx_install_probe",
+                    "description": "SDK installation check",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+                lease = {**args, "runId": "probe", "definitions": [probe]}
+                await worker.control("bridgeArm", {**args, "lease": lease})
+            detail = await worker.control("describe", args)
+            if not detail.get("loaded") or detail.get("toolCount") != (
+                0 if resume else 1
+            ):
+                raise ValueError("校验会话的工具清单不匹配。")
+            if not resume:
+                await worker.control("bridgeClear", {**args, "runId": "probe"})
             return worker.version
         finally:
             if not launch.done():
@@ -465,6 +576,7 @@ class SdkInstaller:
                     ) from None
 
     async def _install(self):
+        target = self.record["target_version"]
         candidate = self.root / "environments" / self.record["id"]
         created = False
         published = False
@@ -510,12 +622,13 @@ class SdkInstaller:
                     "--python",
                     str(python),
                     *uv_binary_options(wheels_only=True),
-                    "deepseek-harness-sdk==" + SDK_VERSION,
+                    "deepseek-harness-sdk==" + target,
+                    "deepseek-harness-runtime-bin==" + target,
                 ),
                 environment,
             )
             self._save(
-                phase="verifying", message="正在验证版本及连接协议，不会调用模型。"
+                phase="verifying", message="正在验证工具桥和会话恢复，不会调用模型。"
             )
             metadata = await self._command(
                 [
@@ -541,16 +654,16 @@ class SdkInstaller:
                 raise SdkInstallError(
                     "SDK 版本校验输出无法识别，未启用该安装。"
                 ) from error
-            if versions != [SDK_VERSION, SDK_VERSION] or not executable.is_file():
+            if versions != [target, target] or not executable.is_file():
                 raise SdkInstallError("SDK 文件或版本与预期不符，未启用该安装。")
             protocol = await self._verify(executable, candidate)
             self._save(
                 phase="ready",
-                message="SDK 已安装，可以保存并连接。",
+                message="验证通过。托管 SDK 在空闲后的下一次连接生效，不中断当前任务。",
                 child=None,
                 current={
                     "path": str(executable.resolve()),
-                    "version": SDK_VERSION,
+                    "version": target,
                     "protocol": protocol,
                 },
                 detail="",

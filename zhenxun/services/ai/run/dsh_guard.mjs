@@ -7,6 +7,11 @@ import { fileURLToPath } from 'node:url'
 export const name = 'zhenxun-desktop-guard'
 export const inject = ['tools', 'agentDefaultModel']
 
+/** SDK 0.3 改用作用域注册表；保留旧宿主的工具枚举接口。 */
+export function visibleTools(ctx, agent) {
+  return typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll(agent) : ctx.tools.definitions(agent)
+}
+
 const RETRY_DELAYS = [2000, 5000, 10000, 20000]
 const RETRY_CODES = new Set(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
 
@@ -71,8 +76,8 @@ export function chatTools(ctx, desktopChat = false) {
     if (!lease || lease.sessionId !== agent.id) return
     const state = {turn, lease, definitions: new Map(), conflicts: [], disposers: []}
     active.set(agent, state)
-    const existing = new Set(ctx.tools.definitions(agent).map(t => t.name))
     try {
+      const existing = new Set(visibleTools(ctx, agent).map(t => t.name))
       const web = desktopChat && ctx.get('web')
       function register(definition) {
         state.disposers.push(agent.ctx.tools.register(definition))
@@ -147,7 +152,7 @@ export function chatTools(ctx, desktopChat = false) {
   }
   function verify(agent, expected, collisions = []) {
     const state = active.get(agent)
-    const visible = new Map(ctx.tools.definitions(agent).map(d => [d.name, d]))
+    const visible = new Map(visibleTools(ctx, agent).map(d => [d.name, d]))
     const actual = new Set([...visible.keys()].filter(n => state?.definitions.get(n) !== visible.get(n)))
     const missing = expected.filter(n => !actual.has(n))
     if (state) for (const [name, def] of state.definitions) if (visible.get(name) !== def) missing.push(name)
@@ -177,7 +182,7 @@ export function chatTools(ctx, desktopChat = false) {
     const state = active.get(agent)
     if (!state || state.turn !== turn || decision?.kind !== 'enter') return decision
     const {lease} = state
-    const visible = new Map(ctx.tools.definitions(agent).map(def => [def.name, def]))
+    const visible = new Map(visibleTools(ctx, agent).map(def => [def.name, def]))
     const definitions = Object.fromEntries(lease.definitions.flatMap(({name}) => {
       const def = visible.get(name)
       return def && def === state.definitions.get(name) && has(agent,name) ? [[name, def.parameters]] : []

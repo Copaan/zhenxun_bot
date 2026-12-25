@@ -277,6 +277,7 @@ class SdkClient:
         """从已配置的提供商取密钥与接口地址，支持官方 DeepSeek 与自定义兼容代理。"""
         from zhenxun.services.ai.llm.manager import get_profile
 
+        from .dsh_install import sdk_installer
         from .dsh_sdk_host import SDK_API_BASE, VISION_ALIAS
 
         eligible = [
@@ -303,7 +304,7 @@ class SdkClient:
             r"[a-zA-Z0-9_-]{1,32}", settings.sdk_thinking
         ):
             raise DshUnavailable("新会话思考等级只能是字母、数字、下划线或连字符。")
-        executable = shutil.which(settings.sdk_bin) or settings.sdk_bin
+        executable = sdk_installer.executable(settings.sdk_bin)
         if not executable or not Path(executable).expanduser().is_file():
             raise DshUnavailable(
                 "未找到 SDK 程序，请在「DSH 设置」中安装 SDK 或填写自定义程序路径"
@@ -734,6 +735,8 @@ class SdkClient:
     async def status(cls, settings):
         from zhenxun.services.ai.llm.api import text_media_capabilities
 
+        from .dsh_install import sdk_installer
+
         media = text_media_capabilities()
         result = {
             "transport": "sdk",
@@ -766,9 +769,20 @@ class SdkClient:
             client = await cls.open(settings)
             data = await client.call("status")
             workers = data["workers"]
-            restart_required = cls.needs_restart(data)
+            target = (
+                Path(sdk_installer.executable(settings.sdk_bin)).expanduser().resolve()
+            )
+            pending = [
+                mode
+                for mode, worker in workers.items()
+                if worker.get("ready")
+                and worker.get("runtime_identity")
+                and Path(worker["runtime_identity"]) != target
+            ]
+            host_changed = cls.needs_restart(data)
+            restart_required = host_changed or bool(pending)
             result["capabilities"]["chat_tool_bridge"] = (
-                "restart_required" if restart_required else "per_turn"
+                "restart_required" if host_changed or "chat" in pending else "per_turn"
             )
             automatic = client.project_owned and cls.supports_drain(data)
             legacy = restart_required and client.legacy_process(data) is not None
@@ -796,6 +810,7 @@ class SdkClient:
                 if client.project_owned
                 else "外部或旧版宿主：不随本项目关闭。",
                 restart_required=restart_required,
+                worker_pending=[] if host_changed else pending,
                 worker_permission=workers.get("agent", {}).get("permission"),
                 permission_pending=bool(
                     workers.get("agent", {}).get("ready")
@@ -803,7 +818,12 @@ class SdkClient:
                 ),
                 restart_reason=(
                     (
-                        "下次运行将在空闲时自动更新 SDK 宿主。"
+                        "、".join(
+                            "普通聊天" if m == "chat" else "共享 Agent" for m in pending
+                        )
+                        + "仍在使用原程序，空闲后下次连接自动切换。"
+                        if automatic and pending and not host_changed
+                        else "下次运行将在空闲时自动更新 SDK 宿主。"
                         if automatic
                         else "本项目旧宿主：请在宿主操作中确认停止，下次使用自动启动。"
                         if legacy

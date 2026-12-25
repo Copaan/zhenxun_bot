@@ -91,6 +91,15 @@ def _inspect(settings: DshSettings, data: dict, started: float) -> ReplyStatus:
             else "下次运行自动更新宿主"
         )
         state.chat = state.agent = "pending"
+        if data["handoff_phase"] == "automatic" and (
+            pending := data.get("worker_pending")
+        ):
+            if "chat" not in pending:
+                state.chat = (
+                    "ready" if data.get("presets", {}).get("chat") else "on_demand"
+                )
+            if "agent" not in pending and not data.get("permission_pending"):
+                state.agent = "ready" if data.get("native_ready") else "on_demand"
         return state
     elif data.get("restart_required") is True or (
         sdk and data.get("handoff_phase") == "manual"

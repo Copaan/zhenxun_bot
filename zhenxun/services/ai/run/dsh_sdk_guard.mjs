@@ -2,7 +2,7 @@ import http from 'node:http'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { chatTools, checkConnection, retryModelRequest } from './dsh_guard.mjs'
+import { chatTools, checkConnection, retryModelRequest, visibleTools } from './dsh_guard.mjs'
 
 export const name = 'zhenxun-sdk-control'
 export const inject = ['agents', 'tools', 'sessionPersistence', 'sessionProjections', 'workingDirectory', 'llm']
@@ -91,15 +91,33 @@ export async function apply(ctx, config) {
     return retryModelRequest(payload, run, run.lease, revision)
   }, { prepend: true })
 
+  const projectionKeys = ['title', 'workingDirectory', 'modelSelection', 'plan']
+  function projections(subject) {
+    const snapshot = ctx.sessionProjections.getProjections(subject, projectionKeys)
+    if ('error' in snapshot) throw snapshot.error
+    return snapshot.values
+  }
+  async function storedValues(id) {
+    const data = ctx.get('sessionData')
+    if (data?.open && ctx.sessionProjections.getProjections) {
+      return projections(await data.open(id, {mode:'read'}))
+    }
+    const handle = await ctx.sessionPersistence.open(id, 'read')
+    try {
+      const {events} = await handle.read()
+      return ctx.sessionProjections.restore({}, events, 0, handle.header, handle.inheritedEventCount).snapshot.values
+    } finally { await handle.close() }
+  }
   function metadata(stored) {
     const id = stored.header.id, agent = ctx.agents.get(id)
-    const values = agent ? (ctx.sessionProjections.cachedSnapshot(agent.session)?.values ?? {}) : {}
+    const values = !agent ? {} : ctx.sessionProjections.getProjections
+      ? projections(agent.session) : (ctx.sessionProjections.cachedSnapshot(agent.session)?.values ?? {})
     return { remote_id:id, title:values.title || id, cwd:agent ? ctx.workingDirectory.get(agent.session) : null,
       model:agent?.model.current() ?? null, last_used_model:values.modelSelection?.lastUsed ?? null,
       preset:config.mode === 'chat' ? 'zhenxun-chat' : 'sdk-native', native:config.mode === 'agent',
       running:agent?.status === 'running', loaded:Boolean(agent), subagent:stored.header.origin === 'subagent',
       format:stored.formatStatus ?? 'current', revision:stored.revision, plan:values.plan ?? null,
-      detail_readable:agent ? true : null, toolCount:agent ? ctx.tools.definitions(agent).length : null,
+      detail_readable:agent ? true : null, toolCount:agent ? visibleTools(ctx, agent).length : null,
       permission:agent ? ctx.get('permissionPresets')?.current(agent.session) ?? null : null }
   }
   async function describe(id) {
@@ -107,14 +125,10 @@ export async function apply(ctx, config) {
     if (!stored) throw new Error('Session not found')
     const row = metadata(stored)
     if (row.loaded) return row
-    const handle = await ctx.sessionPersistence.open(id, 'read')
-    try {
-      const {events} = await handle.read()
-      const {values} = ctx.sessionProjections.restore({}, events, 0, handle.header, handle.inheritedEventCount).snapshot
-      if ((await ctx.sessionPersistence.stat(id))?.revision !== row.revision) throw new Error('Session changed')
-      return {...row, title:values.title || id, cwd:values.workingDirectory ?? null, model:values.modelSelection?.next ?? null,
-        last_used_model:values.modelSelection?.lastUsed ?? null, plan:values.plan ?? null, detail_readable:true}
-    } finally { await handle.close() }
+    const values = await storedValues(id)
+    if ((await ctx.sessionPersistence.stat(id))?.revision !== row.revision) throw new Error('Session changed')
+    return {...row, title:values.title || id, cwd:values.workingDirectory ?? null, model:values.modelSelection?.next ?? null,
+      last_used_model:values.modelSelection?.lastUsed ?? null, plan:values.plan ?? null, detail_readable:true}
   }
 
   // 工作目录或审批策略变更会注入一条随下轮读取的通知，不是另一个请求；保留通知本身。

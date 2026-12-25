@@ -23,25 +23,42 @@ class DshInstallAction(BaseModel):
     model_config = {"extra": "forbid"}
     operation_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     expected_operation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    target_version: str | None = Field(default=None, max_length=40)
 
 
 @router.get("/dsh/sdk", dependencies=[authentication()], response_model=Result)
-async def sdk_install_status() -> Result:
-    """读取独立安装状态及可选模型，不返回凭据或启动宿主。"""
+async def sdk_install_status(check_update: bool = False) -> Result:
+    """读取安装状态和可选模型；仅显式检查更新时查询 PyPI。"""
+    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
     from zhenxun.services.ai.run.dsh_sdk import eligible_providers
 
+    try:
+        status = (
+            await sdk_installer.check_update()
+            if check_update
+            else sdk_installer.status()
+        )
+    except SdkInstallError as error:
+        raise HTTPException(502, detail={"message": str(error)}) from error
+    configured = dsh_settings().sdk_bin
+    if sdk_installer.managed(configured):
+        status["managed_reference"] = configured
     providers = [
         {"name": item.name, "models": [m.name for m in item.models if m.enabled]}
         for item in eligible_providers()
     ]
-    return Result.ok({**sdk_installer.status(), "providers": providers})
+    return Result.ok({**status, "providers": providers})
 
 
 @router.post("/dsh/sdk/install", dependencies=[authentication()], response_model=Result)
 async def install_sdk(payload: DshInstallAction) -> Result:
-    """启动或查询同一次后台 SDK 安装，固定包名、版本和目标目录。"""
+    """只接受已确认的更新版本或已安装版本，复用独立安装任务。"""
     try:
-        result = sdk_installer.start(payload.operation_id, payload.expected_operation)
+        result = sdk_installer.start(
+            payload.operation_id,
+            payload.expected_operation,
+            target_version=payload.target_version,
+        )
     except (SdkInstallError, OSError, RuntimeError, TimeoutError) as error:
         raise HTTPException(
             409,
