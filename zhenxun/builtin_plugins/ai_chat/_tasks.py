@@ -54,8 +54,6 @@ TASK_PLUGIN = "ai_chat"
 KINDS = {"cron": "cron 表达式", "interval": "间隔分钟", "date": "指定时间"}
 MIN_INTERVAL = 600
 """两次执行的最小间隔秒数"""
-WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
-"""crontab 星期序号对应的 APScheduler 星期名称"""
 
 
 class _TaskInputError(ValueError):
@@ -145,7 +143,7 @@ def build_trigger(kind: str, value: str) -> BaseTrigger:
         raise ValueError("cron 表达式应为“分 时 日 月 周”五段。")
     minute, hour, day, month, day_of_week = fields
     try:
-        day_of_week = _crontab_weekday(day_of_week)
+        day_of_week = TimeUtils.crontab_weekday(day_of_week)
         trigger = APCronTrigger(
             minute=minute,
             hour=hour,
@@ -172,48 +170,6 @@ def build_trigger(kind: str, value: str) -> BaseTrigger:
         day_of_week=day_of_week,
         timezone=str(zone),
     )
-
-
-def _weekday(token: str) -> int:
-    """标准 crontab 的星期值：数字 0–7（0 与 7 为周日）或英文缩写"""
-    if token.isdigit() and int(token) <= 7:
-        return int(token)
-    if token in WEEKDAYS:
-        return WEEKDAYS.index(token)
-    raise ValueError(f"星期 {token} 无效")
-
-
-def _crontab_weekday(field: str) -> str:
-    """把标准 crontab 的星期字段转为 APScheduler 的星期名称（APScheduler 的数字
-    0 表示周一，crontab 的 0 表示周日）
-
-    参数:
-        field: 星期字段，支持 *、列表、范围与步长
-
-    返回:
-        str: 逗号分隔的星期名称，* 原样返回
-
-    异常:
-        ValueError: 字段无效
-    """
-    if field == "*":
-        return field
-    days: set[int] = set()
-    for part in field.lower().split(","):
-        base, _, step = part.partition("/")
-        if step and not (step.isdigit() and int(step) > 0):
-            raise ValueError(f"步长 {step} 无效")
-        if base == "*":
-            start, end = 0, 6
-        elif "-" in base:
-            start, end = (_weekday(t) for t in base.split("-", 1))
-        else:
-            start = _weekday(base)
-            end = 6 if step else start
-        if start > end:
-            raise ValueError(f"星期范围 {base} 无效")
-        days.update(d % 7 for d in range(start, end + 1, int(step or 1)))
-    return ",".join(WEEKDAYS[d] for d in sorted(days))
 
 
 def describe_trigger(job: ScheduledJob) -> str:

@@ -145,8 +145,8 @@ async def handle_info(arp: Arparma, model_name: Match[str]):
     if not details:
         await llm_cmd.finish(f"未找到模型: {model_name.result}")
 
-    image_bytes = await Presenters.format_model_details_as_markdown_image(details)
-    await llm_cmd.finish(MessageUtils.build_message(image_bytes))
+    image = await Presenters.format_model_details_as_image(details)
+    await llm_cmd.finish(MessageUtils.build_message(image))
 
 
 @llm_cmd.assign("test")

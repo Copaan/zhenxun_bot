@@ -1,9 +1,10 @@
-from typing import Any
+from enum import Enum
+from typing import Any, get_args
 
 from arclet.alconna.typing import KeyWordVar
 import nonebot
 from nonebot.adapters import Bot, Event
-from nonebot.compat import model_fields
+from nonebot.compat import PydanticUndefined, model_fields
 from nonebot.exception import SkippedException
 from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
@@ -24,13 +25,15 @@ from pydantic import BaseModel, ValidationError
 from zhenxun import ui
 from zhenxun.configs.config import Config
 from zhenxun.configs.utils import PluginExtraData, RegisterConfig
-from zhenxun.services import group_settings_service, renderer_service
+from zhenxun.models.group_console import GroupConsole
+from zhenxun.services import group_settings_service
 from zhenxun.services.log import logger
 from zhenxun.services.tags import tag_manager
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import PlatformUtils
-from zhenxun.utils.pydantic_compat import parse_as
+from zhenxun.utils.pydantic_compat import model_dump, parse_as
+from zhenxun.utils.secret_mask import is_secret_name, mask_secret, mask_text
 
 __plugin_meta__ = PluginMetadata(
     name="插件配置管理",
@@ -53,7 +56,7 @@ __plugin_meta__ = PluginMetadata(
 #### **📋 子命令列表**
 *   **`list` (或 `ls`)**: 查看列表
     *   `pconf list`: 查看所有支持分群配置的插件。
-    *   `pconf list -p <插件名>`: 查看指定插件的所有分群可配置项。
+    *   `pconf list -p <插件名>`: 查看当前群的配置，私聊时为默认值，`-g` 可指定群。
     *   `pconf list -p <插件名> --all`: 查看所有群组对该插件的配置。
     *   `pconf list -p <插件名> --global`: 查看指定插件的全局可配置项。
 
@@ -138,11 +141,285 @@ async def get_plugin_config_model(plugin_name: str) -> type[BaseModel] | None:
     return None
 
 
-def truncate_text(text: str, max_len: int) -> str:
-    """截断文本，过长时添加省略号"""
-    if len(text) > max_len:
-        return text[: max_len - 3] + "..."
-    return text
+def _plain(value: Any) -> Any:
+    """把配置值转换为只含基础类型的内容，便于比较和展示
+
+    参数:
+        value: 配置值
+
+    返回:
+        Any: 基础类型、列表或字典
+    """
+    if isinstance(value, BaseModel):
+        value = model_dump(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {str(_plain(k)): _plain(v) for k, v in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_plain(v) for v in value]
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    return str(value)
+
+
+def _mask(value: Any, secret: bool) -> Any:
+    """隐藏配置值里的密钥，字典按各自的键名继续判断
+
+    参数:
+        value: `_plain` 处理后的配置值
+        secret: 该值是否属于密钥配置
+
+    返回:
+        Any: 可以展示的配置值
+    """
+    if isinstance(value, dict):
+        return {k: _mask(v, secret or is_secret_name(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask(v, secret) for v in value]
+    if isinstance(value, str):
+        return mask_secret(value) if secret else mask_text(value)
+    return value
+
+
+def _is_secret(plugin_name: str, key: str) -> bool:
+    """判断插件的全局配置项是否为密钥配置
+
+    参数:
+        plugin_name: 插件模块名
+        key: 配置名
+
+    返回:
+        bool: 是否需要隐藏配置值
+    """
+    group = Config.get(plugin_name)
+    item = group.configs.get(key.upper()) if group else None
+    return is_secret_name(key) or bool(item and item.ui and item.ui.secret)
+
+
+def _text(value: Any, max_len: int = 400) -> str:
+    """配置值的单行文字
+
+    参数:
+        value: `_plain` 处理后的配置值
+        max_len: 最大长度
+
+    返回:
+        str: 展示文字
+    """
+    if isinstance(value, bool):
+        text = "开" if value else "关"
+    elif value is None or value == "":
+        text = "没填"
+    elif isinstance(value, dict):
+        text = "，".join(f"{k}: {_text(v)}" for k, v in value.items()) or "空"
+    elif isinstance(value, list):
+        text = "、".join(_text(v) for v in value) or "空"
+    else:
+        text = str(value)
+    return f"{text[:max_len]}……" if len(text) > max_len else text
+
+
+def _config_item(
+    key: str, value: Any, default: Any, type_: Any, help_text: str | None, secret: bool
+) -> dict[str, Any]:
+    """整理一项配置的展示内容
+
+    参数:
+        key: 配置名
+        value: 当前值
+        default: 默认值
+        type_: 配置类型
+        help_text: 说明
+        secret: 是否为密钥配置
+
+    返回:
+        dict[str, Any]: 模板数据
+    """
+    value, default = _plain(value), _plain(default)
+    changed = value != default
+    value, default = _mask(value, secret), _mask(default, secret)
+    if isinstance(value, bool):
+        kind = "bool"
+    elif isinstance(value, int | float):
+        kind = "number"
+    elif isinstance(value, dict | list):
+        kind = "dict" if isinstance(value, dict) else "list"
+        rows = list(value.items()) if isinstance(value, dict) else value
+        value = [
+            (row[0], _text(row[1])) if kind == "dict" else _text(row)
+            for row in rows[:40]
+        ]
+        if len(rows) > 40:
+            more = f"还有 {len(rows) - 40} 项"
+            value.append(("……", more) if kind == "dict" else more)
+    else:
+        text = value or ""
+        kind = "long" if len(text) > 40 or "\n" in text else "text"
+        value = _text(text) if text else ""
+    type_name = ""
+    if type_ is not None:
+        plain_type = isinstance(type_, type) and not get_args(type_)
+        type_name = type_.__name__ if plain_type else str(type_).replace("typing.", "")
+    return {
+        "key": key,
+        "kind": kind,
+        "value": value,
+        "help": help_text or "",
+        "type": type_name,
+        "default": _text(default, 80),
+        "changed": changed,
+    }
+
+
+async def _render(page: str, plugin_name: str, data: dict[str, Any]) -> list[bytes]:
+    """渲染插件配置页面
+
+    参数:
+        page: 页面名称
+        plugin_name: 插件模块名
+        data: 模板数据
+
+    返回:
+        list[bytes]: 页面图片
+    """
+    plugin = nonebot.get_plugin(plugin_name)
+    name = plugin.metadata.name if plugin and plugin.metadata else plugin_name
+    return await ui.render_pages(
+        f"pages/builtin/{page}",
+        data={"name": name, **data},
+        is_page=True,
+        clip_selector=".wrapper",
+        clip_padding=0,
+        disable_animations=True,
+    )
+
+
+async def _global_config_image(plugin_name: str) -> list[bytes] | None:
+    """插件全局配置的图片
+
+    参数:
+        plugin_name: 插件模块名
+
+    返回:
+        list[bytes] | None: 图片，插件没有全局配置时为 None
+    """
+    group = Config.get(plugin_name)
+    if not group or not group.configs:
+        return None
+    return await _render(
+        "plugin_config",
+        plugin_name,
+        {
+            "scope": f"全局设置 · {plugin_name}",
+            "command": f"pconf set 名称=值 -p {plugin_name} --global",
+            "items": [
+                _config_item(
+                    key,
+                    item.default_value if item.value is None else item.value,
+                    item.default_value,
+                    item.type,
+                    item.help,
+                    _is_secret(plugin_name, key),
+                )
+                for key, item in group.configs.items()
+            ],
+        },
+    )
+
+
+def _field_default(field: Any) -> Any:
+    """分群配置项的默认值，必填项没有默认值时为 None"""
+    default = field.get_default()
+    return None if default in (PydanticUndefined, ...) else default
+
+
+async def _group_config_image(
+    plugin_name: str, fields: list[Any], group_id: str | None
+) -> list[bytes]:
+    """插件在一个群里的配置图片
+
+    参数:
+        plugin_name: 插件模块名
+        fields: 分群配置项
+        group_id: 群号，为空时展示默认值
+
+    返回:
+        list[bytes]: 配置图片
+    """
+    settings: dict[str, Any] = {}
+    scope = "默认设置"
+    if group_id:
+        settings = await group_settings_service.get_all_for_plugin(
+            group_id, plugin_name
+        )
+        group = await GroupConsole.get_or_none(
+            group_id=group_id, channel_id__isnull=True
+        )
+        scope = f"{group.group_name} {group_id}" if group else f"群 {group_id}"
+    return await _render(
+        "plugin_config",
+        plugin_name,
+        {
+            "scope": f"{scope} · {plugin_name}",
+            "command": f"pconf set 名称=值 -p {plugin_name} -g {group_id or '群号'}",
+            "items": [
+                _config_item(
+                    field.name,
+                    settings.get(field.name, default),
+                    default,
+                    field.annotation,
+                    field.field_info.description,
+                    is_secret_name(field.name),
+                )
+                for field in fields
+                for default in (_field_default(field),)
+            ],
+        },
+    )
+
+
+async def _all_groups_image(
+    plugin_name: str, fields: list[Any], groups: list[GroupConsole]
+) -> list[bytes]:
+    """各群改过的插件配置图片，SHOW_DEFAULT_CONFIG_IN_ALL 开启时也列出没改过的群
+
+    参数:
+        plugin_name: 插件模块名
+        fields: 分群配置项
+        groups: 群组列表
+
+    返回:
+        list[bytes]: 配置图片
+    """
+    show_default = Config.get_config(
+        "plugin_config_manager", "SHOW_DEFAULT_CONFIG_IN_ALL", False
+    )
+    rows = []
+    for group in groups:
+        settings = await group_settings_service.get_all_for_plugin(
+            group.group_id, plugin_name
+        )
+        values = []
+        for field in fields:
+            default = _field_default(field)
+            value = _plain(settings.get(field.name, default))
+            if value != _plain(default):
+                shown = _mask(value, is_secret_name(field.name))
+                values.append((field.name, _text(shown, 120)))
+        if values or show_default:
+            rows.append(
+                {"id": group.group_id, "name": group.group_name, "values": values}
+            )
+    return await _render(
+        "plugin_config_groups",
+        plugin_name,
+        {
+            "command": f"pconf set 名称=值 -p {plugin_name} -g 群号",
+            "changed": sum(bool(row["values"]) for row in rows),
+            "groups": rows,
+        },
+    )
 
 
 async def GetTargets(
@@ -193,7 +470,7 @@ async def GetTargets(
 
 
 @pconf_cmd.assign("list")
-async def handle_list(arp: Arparma, bot: Bot, event: Event):
+async def handle_list(arp: Arparma, bot: Bot, event: Event, session: EventSession):
     """处理 list 子命令"""
     plugin_name_str = None
     is_superuser = await SUPERUSER(bot, event)
@@ -201,130 +478,40 @@ async def handle_list(arp: Arparma, bot: Bot, event: Event):
         plugin_name_str = arp.query[str]("plugin.plugin_name")
 
     if plugin_name_str:
-        is_global = arp.find("global")
-        is_all_groups = arp.find("all")
-
-        if is_all_groups and not is_global:
-            if not is_superuser:
-                await MessageUtils.build_message(
-                    "只有超级用户才能查看所有群的配置。"
-                ).finish()
-
-            model = await get_plugin_config_model(plugin_name_str)
-            model_fields_list = model_fields(model) if model else []
-            if not model_fields_list:
-                await MessageUtils.build_message(
-                    f"插件 '{plugin_name_str}' 不支持分群配置。"
-                ).finish()
-
-            all_groups, _ = await PlatformUtils.get_group_list(bot)
-            if not all_groups:
-                await MessageUtils.build_message("机器人未加入任何群组。").finish()
-
-            model_fields_dict = {field.name: field for field in model_fields_list}
-            config_keys = list(model_fields_dict.keys())
-            headers = ["群号", "群名称", *config_keys]
-            rows = []
-
-            for group in all_groups:
-                settings_dict = await group_settings_service.get_all_for_plugin(
-                    group.group_id, plugin_name_str
-                )
-                row_data = [group.group_id, truncate_text(group.group_name, 10)]
-                for key in config_keys:
-                    value = settings_dict.get(key)
-                    default_value = model_fields_dict[key].field_info.default
-
-                    if value == default_value:
-                        value_str = "默认"
-                    else:
-                        value_str = str(value) if value is not None else "N/A"
-
-                    row_data.append(truncate_text(value_str, 20))
-
-                show_default = Config.get_config(
-                    "plugin_config_manager", "SHOW_DEFAULT_CONFIG_IN_ALL", False
-                )
-                if not show_default:
-                    is_all_default = all(val == "默认" for val in row_data[2:])
-                    if is_all_default:
-                        continue
-
-                rows.append(row_data)
-
-            table = ui.table(
-                title=f"插件 '{plugin_name_str}' 全群配置",
-                tip=f"共查询 {len(rows)} 个群组",
-            )
-            table.set_headers(headers).add_rows(rows)
-
-            viewport_width = min(300 + len(config_keys) * 280, 1200)
-            img = await renderer_service.render(
-                table, viewport={"width": viewport_width, "height": 10}
-            )
-            await MessageUtils.build_message(img).finish()
-
-        if is_global:
+        if arp.find("global"):
             if not is_superuser:
                 await MessageUtils.build_message(
                     "只有超级用户才能查看全局配置。"
                 ).finish()
-            config_group = Config.get(plugin_name_str)
-            if not config_group or not config_group.configs:
+            image = await _global_config_image(plugin_name_str)
+            if image is None:
                 await MessageUtils.build_message(
                     f"插件 '{plugin_name_str}' 没有可配置的全局项。"
                 ).finish()
+            await MessageUtils.build_message(image).finish()
 
-            table = ui.table(
-                title=f"插件 '{plugin_name_str}' 全局可配置项",
-                tip=(
-                    f"位于 config.yaml, 使用 pconf set <key>=<value> "
-                    f"-p {plugin_name_str} --global 进行设置"
-                ),
-            )
-            table.set_headers(["配置项", "当前值", "类型", "描述"])
+        model = await get_plugin_config_model(plugin_name_str)
+        fields = model_fields(model) if model else []
+        if not fields:
+            await MessageUtils.build_message(
+                f"插件 '{plugin_name_str}' 不支持分群配置。"
+            ).finish()
 
-            for key, config_model in config_group.configs.items():
-                type_name = getattr(
-                    config_model.type, "__name__", str(config_model.type)
-                )
-                table.add_row(
-                    [
-                        key,
-                        truncate_text(str(config_model.value), 20),
-                        type_name,
-                        truncate_text(config_model.help or "无", 20),
-                    ]
-                )
-
-            img = await renderer_service.render(table)
-            await MessageUtils.build_message(img).finish()
-        else:
-            model = await get_plugin_config_model(plugin_name_str)
-            model_fields_list = model_fields(model) if model else []
-            if not model_fields_list:
+        if arp.find("all"):
+            if not is_superuser:
                 await MessageUtils.build_message(
-                    f"插件 '{plugin_name_str}' 不支持分群配置。"
+                    "只有超级用户才能查看所有群的配置。"
                 ).finish()
-
-            table = ui.table(
-                title=f"插件 '{plugin_name_str}' 可配置项",
-                tip=f"使用 pconf set <key>=<value> -p {plugin_name_str} 进行设置",
-            )
-            table.set_headers(["配置项", "类型", "描述", "默认值"])
-
-            for field in model_fields_list:
-                type_name = getattr(field.annotation, "__name__", str(field.annotation))
-                description = field.field_info.description or "无"
-                default_value = (
-                    str(field.get_default())
-                    if field.field_info.default is not None
-                    else "无"
-                )
-                table.add_row([field.name, type_name, description, default_value])
-
-            img = await renderer_service.render(table)
-            await MessageUtils.build_message(img).finish()
+            all_groups, _ = await PlatformUtils.get_group_list(bot)
+            if not all_groups:
+                await MessageUtils.build_message("机器人未加入任何群组。").finish()
+            image = await _all_groups_image(plugin_name_str, fields, all_groups)
+        else:
+            group_id = session.id3 or session.id2
+            if (group_ids := arp.query[list[str]]("group.group_ids")) and is_superuser:
+                group_id = group_ids[0]
+            image = await _group_config_image(plugin_name_str, fields, group_id)
+        await MessageUtils.build_message(image).finish()
 
     else:
         configurable_plugins = []
@@ -361,7 +548,10 @@ async def handle_get(
     if arp.find("global"):
         if not is_superuser:
             await MessageUtils.build_message("只有超级用户才能获取全局配置。").finish()
-        value = Config.get_config(plugin_name_str, key.result)
+        value = _mask(
+            _plain(Config.get_config(plugin_name_str, key.result)),
+            _is_secret(plugin_name_str, key.result),
+        )
         await MessageUtils.build_message(
             f"全局配置项 '{key.result}' 的值为: {value}"
         ).finish()
@@ -371,6 +561,7 @@ async def handle_get(
         value = await group_settings_service.get(
             target_group_id, plugin_name_str, key.result
         )
+        value = _mask(_plain(value), is_secret_name(key.result))
         await MessageUtils.build_message(
             f"群组 {target_group_id} 的配置项 '{key.result}' 的值为: {value}"
         ).finish()

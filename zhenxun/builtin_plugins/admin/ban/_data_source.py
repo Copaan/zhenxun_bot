@@ -1,13 +1,17 @@
+import asyncio
 import re
 import time
 from typing import Literal
 
 from nonebot_plugin_session import EventSession
 
+from zhenxun import ui
 from zhenxun.models.ban_console import BanConsole
+from zhenxun.models.group_console import GroupConsole
+from zhenxun.services.avatar_service import avatar_service
+from zhenxun.services.hot_query_cache import get_member_names
 from zhenxun.services.log import logger
 from zhenxun.services.platform_identity import scoped_group_id
-from zhenxun.utils.image_utils import BuildImage, ImageTemplate
 
 ADMIN_BAN_LEVEL = 8
 """群管理的封禁等级，超级用户为 9999，系统自动封禁为 9"""
@@ -23,6 +27,84 @@ async def call_ban(user_id: str, reason: str | None = None, duration: int = 1):
     """
     await BanConsole.ban(user_id, None, 9, reason, duration * 60)
     logger.info("被讨厌了，已将用户加入黑名单...", "ban", session=user_id)
+
+
+def _left_text(seconds: float) -> str:
+    """封禁剩余时长的展示文字
+
+    参数:
+        seconds: 剩余秒数
+
+    返回:
+        str: 最多两级单位的时长
+    """
+    minutes = int(seconds // 60)
+    if not minutes:
+        return "不到 1 分钟"
+    days, minutes = divmod(minutes, 1440)
+    hours, minutes = divmod(minutes, 60)
+    units = [(days, "天"), (hours, "小时"), (minutes, "分")]
+    while not units[0][0]:
+        units.pop(0)
+    return " ".join(f"{value} {unit}" for value, unit in units[:2] if value)
+
+
+async def _ban_avatar(user_id: str | None) -> str:
+    """获取被封禁用户的头像地址，只有 QQ 号能直接取到头像
+
+    参数:
+        user_id: 用户id
+
+    返回:
+        str: 头像文件地址，取不到时为空
+    """
+    if not user_id or not user_id.isdigit():
+        return ""
+    avatar = await avatar_service.get_avatar_path("qq", user_id)
+    return avatar.as_uri() if avatar else ""
+
+
+async def _ban_records(bans: list[BanConsole]) -> list[dict]:
+    """整理封禁记录的展示内容
+
+    参数:
+        bans: 未过期的封禁记录
+
+    返回:
+        list[dict]: 模板数据
+    """
+    names = await get_member_names({ban.user_id for ban in bans if ban.user_id})
+    groups = {
+        group_id: name
+        for group_id, name in await GroupConsole.filter(
+            group_id__in={ban.group_id for ban in bans if ban.group_id}
+        ).values_list("group_id", "group_name")
+        if name
+    }
+    avatars = await asyncio.gather(*(_ban_avatar(ban.user_id) for ban in bans))
+    records = []
+    for ban, avatar in zip(bans, avatars):
+        target = ban.user_id or ban.group_id or ""
+        name = (names if ban.user_id else groups).get(target) or target
+        lines = [target if name != target else "没有名称记录"]
+        if ban.user_id and ban.group_id:
+            lines.append(groups.get(ban.group_id) or f"群 {ban.group_id}")
+        role = {ADMIN_BAN_LEVEL: "群管理", 9999: "超级用户"}.get(ban.ban_level)
+        lines.append(f"{role} {ban.operator}关的" if role else "系统自动关的")
+        left = ban.ban_time + ban.duration - time.time()
+        forever = ban.duration == -1
+        records.append(
+            {
+                "id": ban.id,
+                "name": name,
+                "lines": lines,
+                "reason": ban.ban_reason,
+                "ratio": None if forever else min(max(left / ban.duration, 0), 1),
+                "left": "" if forever else _left_text(max(left, 0)),
+                "avatar": avatar,
+            }
+        )
+    return records
 
 
 class BanManage:
@@ -44,7 +126,7 @@ class BanManage:
         filter_type: Literal["group", "user"] | None,
         user_id: str | None = None,
         group_id: str | None = None,
-    ) -> BuildImage | None:
+    ) -> list[bytes] | None:
         """构造Ban列表图片
 
         参数:
@@ -53,10 +135,9 @@ class BanManage:
             group_id: 群组id
 
         返回:
-            BuildImage | None: Ban列表图片
+            list[bytes] | None: Ban列表图片，按条件没有查到时为 None
         """
-        data_list = None
-        query = BanConsole
+        query = BanConsole.all()
         if user_id:
             query = query.filter(user_id=user_id)
         elif group_id:
@@ -65,40 +146,42 @@ class BanManage:
             query = query.filter(group_id__isnull=True)
         elif filter_type == "group":
             query = query.filter(user_id__isnull=True)
-        data_list = await query.all()
-        if not data_list:
-            return None
-        column_name = [
-            "ID",
-            "用户ID",
-            "群组ID",
-            "BAN LEVEL",
-            "封禁原因",
-            "剩余时长(分钟)",
-            "操作员ID",
-        ]
-        row_data = []
-        for data in data_list:
-            if data.duration == -1:
-                duration = "∞"
+        bans = []
+        for ban in await query.order_by("id"):
+            if ban.duration != -1 and ban.ban_time + ban.duration <= time.time():
+                await ban.delete()
             else:
-                duration = int((data.ban_time + data.duration - time.time()) / 60)
-            if isinstance(duration, int) and duration < 0:
-                await data.delete()
-                continue
-            row_data.append(
-                [
-                    data.id,
-                    data.user_id,
-                    data.group_id,
-                    data.ban_level,
-                    data.ban_reason,
-                    duration,
-                    data.operator,
-                ]
+                bans.append(ban)
+        if not bans and (user_id or group_id or filter_type):
+            return None
+        records = await _ban_records(bans)
+        wings = [
+            {
+                "title": title,
+                "icon": icon,
+                "records": [
+                    record
+                    for ban, record in zip(bans, records)
+                    if (bool(ban.user_id), bool(ban.group_id)) == scope
+                ],
+            }
+            for title, icon, scope in (
+                ("全局关押", "moon", (True, False)),
+                ("只在群里关押", "ahoge", (True, True)),
+                ("整个群", "chat", (False, True)),
             )
-        return await ImageTemplate.table_page(
-            "Ban / UnBan 列表", "在黑屋中狠狠调教!", column_name, row_data
+        ]
+        return await ui.render_pages(
+            "pages/builtin/ban_list",
+            data={
+                "total": len(bans),
+                "forever": sum(ban.duration == -1 for ban in bans),
+                "wings": [wing for wing in wings if wing["records"]],
+            },
+            is_page=True,
+            clip_selector=".wrapper",
+            clip_padding=0,
+            disable_animations=True,
         )
 
     @classmethod

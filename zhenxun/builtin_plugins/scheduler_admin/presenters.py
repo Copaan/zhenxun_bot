@@ -1,12 +1,31 @@
+from datetime import datetime, timedelta
 from typing import Any
 
+import nonebot
+
 from zhenxun import ui
+from zhenxun.models.group_console import GroupConsole
 from zhenxun.models.scheduled_job import ScheduledJob
 from zhenxun.services import scheduler_manager
+from zhenxun.services.hot_query_cache import get_member_names
 from zhenxun.services.scheduler.registry import scheduler_registry
 from zhenxun.services.scheduler.types import TargetType
-from zhenxun.ui.models import StatusBadgeCell, TextCell
 from zhenxun.utils.pydantic_compat import model_json_schema
+from zhenxun.utils.time_utils import TimeUtils
+
+_WEEKDAY_NAMES = "一二三四五六日"
+_WEEKDAYS = dict(
+    zip(["mon", "tue", "wed", "thu", "fri", "sat", "sun"], _WEEKDAY_NAMES)
+) | {str(i): name for i, name in enumerate(_WEEKDAY_NAMES)}
+"""APScheduler 的星期写法 -> 中文，数字从 0（周一）开始"""
+_TARGET_KINDS = {
+    TargetType.GLOBAL.value: ("全局", "全局"),
+    TargetType.ALL_GROUPS.value: ("全部", "所有群组"),
+    TargetType.TAG.value: ("标签", "标签 {}"),
+    TargetType.GROUP.value: ("群", "群 {}"),
+    TargetType.USER.value: ("用户", "用户 {}"),
+}
+"""目标类型 -> (时刻表上的图标类别, 目标文字)"""
 
 
 def _get_schedule_attr(schedule: ScheduledJob | dict, attr_name: str) -> Any:
@@ -14,6 +33,71 @@ def _get_schedule_attr(schedule: ScheduledJob | dict, attr_name: str) -> Any:
     if isinstance(schedule, dict):
         return schedule.get(attr_name)
     return getattr(schedule, attr_name, None)
+
+
+def _weekday_text(value: str) -> str | None:
+    """星期字段的中文写法
+
+    参数:
+        value: 逗号分隔的星期或星期范围
+
+    返回:
+        str | None: 中文写法，包含步长等写法时为 None
+    """
+    texts = []
+    for part in value.lower().split(","):
+        days = [_WEEKDAYS.get(day.strip()) for day in part.split("-")]
+        if None in days or len(days) > 2:
+            return None
+        texts.append("至".join(f"周{day}" for day in days))
+    return "每" + "、".join(texts)
+
+
+def _format_cron(config: dict) -> str:
+    """cron 触发器的中文描述
+
+    参数:
+        config: 触发器配置
+
+    返回:
+        str: 中文描述，无法简单描述时为“分 时 日 月 周”五段表达式
+    """
+
+    def field(name: str, default: str = "*") -> str:
+        value = config.get(name)
+        return default if value is None else str(value).strip()
+
+    day, month, weekday = field("day"), field("month"), field("day_of_week")
+    hour = field("hour", "*" if config.get("minute") is not None else "0")
+    minute = field("minute", "0")
+    raw = f"cron {minute} {hour} {day} {month} {weekday}"
+
+    if (day, month, weekday) == ("*", "*", "*"):
+        date = "每天"
+    elif (day, month) == ("*", "*"):
+        date = _weekday_text(weekday)
+    elif weekday == "*" and day.isdigit() and (month == "*" or month.isdigit()):
+        date = f"每月 {day} 日" if month == "*" else f"每年 {month} 月 {day} 日"
+    else:
+        date = None
+    if date is None:
+        return raw
+
+    hours = hour.split(",")
+    if minute.isdigit() and all(h.isdigit() for h in hours):
+        clock = "、".join(f"{int(h):02d}:{int(minute):02d}" for h in hours)
+        return f"{date} {clock}"
+    if minute.isdigit() and hour == "*":
+        clock = "每小时整点" if int(minute) == 0 else f"每小时的第 {minute} 分"
+    elif minute == "0" and hour[:2] == "*/" and hour[2:].isdigit():
+        clock = f"每 {hour[2:]} 小时"
+    elif hour == "*" and minute == "*":
+        clock = "每分钟"
+    elif hour == "*" and minute[:2] == "*/" and minute[2:].isdigit():
+        clock = f"每 {minute[2:]} 分钟"
+    else:
+        return raw
+    return clock if date == "每天" else f"{date} {clock}"
 
 
 def _format_trigger_info(schedule: ScheduledJob | dict) -> str:
@@ -25,14 +109,7 @@ def _format_trigger_info(schedule: ScheduledJob | dict) -> str:
         return f"配置错误: {config}"
 
     if trigger_type == "cron":
-        hour = config.get("hour", "??")
-        minute = config.get("minute", "??")
-        try:
-            hour_int = int(hour)
-            minute_int = int(minute)
-            return f"每天 {hour_int:02d}:{minute_int:02d}"
-        except (ValueError, TypeError):
-            return f"每天 {hour}:{minute}"
+        return _format_cron(config)
     elif trigger_type == "interval":
         units = {
             "weeks": "周",
@@ -46,8 +123,8 @@ def _format_trigger_info(schedule: ScheduledJob | dict) -> str:
                 return f"每 {value} {unit_name}"
         return "未知间隔"
     elif trigger_type == "date":
-        run_date = config.get("run_date", "N/A")
-        return f"特定时间 {run_date}"
+        run_date = str(config.get("run_date", ""))[:16].replace("T", " ")
+        return f"{run_date} 只跑一次"
     else:
         return f"未知触发器类型: {trigger_type}"
 
@@ -112,64 +189,162 @@ def _format_params(schedule_status: dict) -> str:
     return "-"
 
 
+def _wait_text(seconds: float) -> str:
+    """距离下次运行的时长文字
+
+    参数:
+        seconds: 剩余秒数
+
+    返回:
+        str: 最多两级单位的时长
+    """
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "马上就到"
+    days, minutes = divmod(minutes, 1440)
+    hours, minutes = divmod(minutes, 60)
+    units = [(days, "天"), (hours, "小时"), (minutes, "分钟")]
+    while not units[0][0]:
+        units.pop(0)
+    return " ".join(f"{value} {unit}" for value, unit in units[:2] if value) + "后"
+
+
+def _day_text(day: datetime) -> str:
+    """日期与星期的展示文字"""
+    return f"{day.month} 月 {day.day} 日 周{_WEEKDAY_NAMES[day.weekday()]}"
+
+
+async def _schedule_rows(statuses: list[dict]) -> list[dict[str, Any]]:
+    """整理时刻表每一行的展示内容
+
+    参数:
+        statuses: 任务状态
+
+    返回:
+        list[dict[str, Any]]: 展示内容，next 为下次运行时间，没有时为 None
+    """
+    targets: dict[str, set[str]] = {}
+    for s in statuses:
+        targets.setdefault(s["target_type"], set()).add(s["target_identifier"])
+    names = {
+        TargetType.GROUP.value: dict(
+            await GroupConsole.filter(
+                group_id__in=targets.get(TargetType.GROUP.value, ())
+            ).values_list("group_id", "group_name")
+        ),
+        TargetType.USER.value: await get_member_names(
+            targets.get(TargetType.USER.value, ())
+        ),
+    }
+    rows = []
+    for s in statuses:
+        target_type, target_id = s["target_type"], s["target_identifier"]
+        kind, text = _TARGET_KINDS.get(target_type, ("全局", f"{target_type} {{}}"))
+        name = names.get(target_type, {}).get(target_id)
+        plugin = nonebot.get_plugin(s["plugin_name"])
+        title = plugin.metadata.name if plugin and plugin.metadata else s["plugin_name"]
+        args = [
+            (key, str(value)[:80])
+            for key, value in (s.get("job_kwargs") or {}).items()
+            if value not in (None, "")
+        ]
+        if s.get("name"):
+            args.insert(0, ("插件", title))
+        next_run = s["next_run_time"]
+        rows.append(
+            {
+                "id": s["id"],
+                "name": s.get("name") or title,
+                "rule": _format_trigger_info(s),
+                "kind": kind,
+                "target": name
+                if name and name != target_id
+                else text.format(target_id),
+                "bot": s.get("bot_id") or "",
+                "args": args,
+                "status": s["is_enabled"],
+                "next": datetime.strptime(next_run, "%Y-%m-%d %H:%M:%S")
+                if next_run != "N/A" and s["is_enabled"] != "暂停"
+                else None,
+            }
+        )
+    return rows
+
+
 async def format_schedule_list_as_image(
     schedules: list[ScheduledJob], title: str, current_page: int, total_items: int
-):
-    """将任务列表格式化为图片"""
+) -> list[bytes] | str:
+    """把任务列表画成按下次运行时间排列的时刻表
+
+    参数:
+        schedules: 当前页的任务
+        title: 任务范围
+        current_page: 页码
+        total_items: 任务总数
+
+    返回:
+        list[bytes] | str: 时刻表图片，没有任务时为提示文字
+    """
     page_size = 30
-    total_pages = (total_items + page_size - 1) // page_size
 
     if not schedules:
         return "这一页没有内容了哦~"
 
-    schedule_ids = [s.id for s in schedules]
-    all_statuses_list = await scheduler_manager.get_schedules_status_bulk(schedule_ids)
-    all_statuses_map = {status["id"]: status for status in all_statuses_list}
-
-    data_list = []
-    for schedule_db in schedules:
-        s = all_statuses_map.get(schedule_db.id)
-        if not s:
-            continue
-
-        status_value = s["is_enabled"]
-        if status_value == "运行中":
-            status_cell = StatusBadgeCell(text="运行中", status_type="info")
-        else:
-            is_enabled = status_value == "启用"
-            status_cell = StatusBadgeCell(
-                text="启用" if is_enabled else "暂停",
-                status_type="ok" if is_enabled else "error",
-            )
-
-        data_list.append(
-            [
-                TextCell(content=str(s["id"])),
-                TextCell(content=s["plugin_name"]),
-                TextCell(content=s.get("bot_id") or "N/A"),
-                TextCell(
-                    content=format_target_info(s["target_type"], s["target_identifier"])
-                ),
-                TextCell(content=s["next_run_time"]),
-                TextCell(content=_format_trigger_info(s)),
-                TextCell(content=_format_params(s)),
-                status_cell,
-            ]
-        )
-
-    if not data_list:
+    statuses = await scheduler_manager.get_schedules_status_bulk(
+        [s.id for s in schedules]
+    )
+    if not statuses:
         return "没有找到任何相关的定时任务。"
 
-    table = ui.table(
-        title, f"第 {current_page}/{total_pages} 页，共 {total_items} 条任务"
-    )
-    table.set_headers(
-        ["ID", "插件", "Bot", "目标", "下次运行", "规则", "参数", "状态"]
-    ).add_rows(data_list)
-    return await ui.render(
-        table,
-        viewport={"width": 1400, "height": 10},
-        device_scale_factor=2,
+    now = TimeUtils.now().replace(tzinfo=None)
+    rows = await _schedule_rows(statuses)
+    coming = sorted((r for r in rows if r["next"]), key=lambda r: r["next"])
+    days: dict[str, list[dict]] = {"today": [], "tomorrow": [], "later": []}
+    for row in coming:
+        gap = (row["next"].date() - now.date()).days
+        row["time"] = row["next"].strftime("%H:%M")
+        if gap > 1:
+            row["day"] = _day_text(row["next"])
+        days["today" if gap < 1 else "tomorrow" if gap == 1 else "later"].append(row)
+    halted = [r for r in rows if r["status"] == "暂停"]
+    groups = [
+        ("today", "今天", _day_text(now), days["today"]),
+        ("tomorrow", "明天", _day_text(now + timedelta(days=1)), days["tomorrow"]),
+        ("later", "再往后", "后天起", days["later"]),
+        (
+            "halt",
+            "没排班",
+            "没有下一次运行时间",
+            [r for r in rows if not r["next"] and r["status"] != "暂停"],
+        ),
+        ("halt", "停运", "恢复以后才会再跑", halted),
+    ]
+    return await ui.render_pages(
+        "pages/builtin/schedule_list",
+        data={
+            "scope": title,
+            "now": now.strftime("%H:%M"),
+            "hand": [now.hour % 12 * 30 + now.minute / 2, now.minute * 6],
+            "page": current_page,
+            "pages": (total_items + page_size - 1) // page_size,
+            "total": total_items,
+            "next": {
+                "time": coming[0]["time"],
+                "name": coming[0]["name"],
+                "left": _wait_text((coming[0]["next"] - now).total_seconds()),
+            }
+            if coming
+            else None,
+            "groups": [
+                {"kind": kind, "title": name, "note": note, "jobs": jobs}
+                for kind, name, note, jobs in groups
+                if jobs
+            ],
+        },
+        is_page=True,
+        clip_selector=".wrapper",
+        clip_padding=0,
+        disable_animations=True,
     )
 
 
@@ -199,7 +374,7 @@ def format_single_status_message(status: dict) -> str:
         f"▫️ 插件: {status['plugin_name']}",
         f"▫️ Bot ID: {status.get('bot_id') or '默认'}",
         f"▫️ 目标: {target_info}",
-        f"▫️ 状态: {'✔️ 已启用' if status['is_enabled'] else '⏸️ 已暂停'}",
+        f"▫️ 状态: {status['is_enabled']}",
         f"▫️ 下次运行: {status['next_run_time']}",
         f"▫️ 触发规则: {trigger_info}",
         f"▫️ 任务参数: {_format_params(status)}",

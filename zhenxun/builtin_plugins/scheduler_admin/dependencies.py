@@ -78,14 +78,15 @@ def _parse_trigger_from_arparma(arp: Arparma) -> BaseTrigger | None:
 
     try:
         if cron_expr := arp.query[str](f"{subcommand_name}.cron.cron_expr", None):
-            return Trigger.cron(
-                **dict(
-                    zip(
-                        ["minute", "hour", "day", "month", "day_of_week"],
-                        cron_expr.split(),
-                    )
+            config = dict(
+                zip(
+                    ["minute", "hour", "day", "month", "day_of_week"],
+                    cron_expr.split(),
                 )
             )
+            if weekday := config.get("day_of_week"):
+                config["day_of_week"] = TimeUtils.crontab_weekday(weekday)
+            return Trigger.cron(**config)
         if interval_expr := arp.query[str](
             f"{subcommand_name}.interval.interval_expr", None
         ):

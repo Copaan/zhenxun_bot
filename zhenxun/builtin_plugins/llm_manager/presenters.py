@@ -1,26 +1,74 @@
+import math
 import time
-from typing import Any, Literal
+from typing import Any
 
 from zhenxun import ui
-from zhenxun.services import renderer_service
-from zhenxun.services.ai.core.models import ModelModality
+from zhenxun.services.ai.core.models import REASONING_LEVELS, ModelModality
 from zhenxun.services.ai.llm.client import Route
-from zhenxun.ui.models import StatusBadgeCell, TextCell
+from zhenxun.utils.secret_mask import mask_text
+
+_TASKS = {
+    "chat": "聊天",
+    "embedding": "向量",
+    "rerank": "重排",
+    "tts": "朗读",
+    "stt": "听写",
+    "image": "画图",
+}
+"""模型任务的中文名称"""
+
+
+def _token_scale(value: int) -> dict[str, Any]:
+    """token 数量的简写和在刻度条上的位置，刻度从 4K 到 2M 按倍数均分
+
+    参数:
+        value: token 数量
+
+    返回:
+        dict[str, Any]: 数量、简写与 0 到 1 的位置
+    """
+    if value >= 1_000_000:
+        text = f"{value / 1_000_000:.1f}".removesuffix(".0") + "M"
+    elif value >= 1000:
+        unit = 1000 if value % 1000 == 0 or value % 1024 else 1024
+        text = f"{round(value / unit)}K"
+    else:
+        text = str(value)
+    ratio = math.log(value / 4000) / math.log(500)
+    return {"value": value, "text": text, "ratio": min(max(ratio, 0), 1)}
 
 
 def _format_seconds(seconds: int) -> str:
-    """将秒数格式化为 'Xm Ys' 或 'Xh Ym' 的形式"""
-    if seconds <= 0:
-        return "0s"
-    if seconds < 60:
-        return f"{seconds}s"
-
-    minutes, seconds = divmod(seconds, 60)
-    if minutes < 60:
-        return f"{minutes}m {seconds}s"
-
+    """将秒数格式化为最多两级单位的时长"""
+    minutes, seconds = divmod(max(seconds, 0), 60)
     hours, minutes = divmod(minutes, 60)
-    return f"{hours}h {minutes}m"
+    units = [(hours, "小时"), (minutes, "分"), (seconds, "秒")]
+    while len(units) > 1 and not units[0][0]:
+        units.pop(0)
+    head, *rest = units[:2]
+    return " ".join(
+        f"{value} {unit}" for value, unit in (head, *(u for u in rest if u[0]))
+    )
+
+
+async def _render(page: str, data: dict[str, Any]) -> list[bytes]:
+    """渲染内置页面
+
+    参数:
+        page: 页面名称
+        data: 模板数据
+
+    返回:
+        list[bytes]: 页面图片
+    """
+    return await ui.render_pages(
+        f"pages/builtin/{page}",
+        data=data,
+        is_page=True,
+        clip_selector=".wrapper",
+        clip_padding=0,
+        disable_animations=True,
+    )
 
 
 class Presenters:
@@ -29,207 +77,165 @@ class Presenters:
     @staticmethod
     async def format_model_list_as_image(
         models: list[dict[str, Any]], show_all: bool
-    ) -> bytes:
-        """将模型列表格式化为表格图片"""
-        title = "LLM模型列表" + (" (所有已配置模型)" if show_all else " (仅可用)")
+    ) -> list[bytes]:
+        """将模型列表按服务商画成机架图
 
-        if not models:
-            table = ui.table(title=title, tip="当前没有配置任何LLM模型。").set_headers(
-                ["提供商", "模型名称", "协议", "状态"]
-            )
-            return await renderer_service.render(table)
+        参数:
+            models: 模型列表
+            show_all: 是否包含停用的模型
 
-        column_name = ["提供商", "模型名称", "协议", "状态"]
-        rows_data = []
+        返回:
+            list[bytes]: 模型列表图片
+        """
+        providers: dict[str, dict[str, Any]] = {}
         for model in models:
-            is_available = model.get("is_available", True)
-            embed_tag = " (Embed)" if model.get("is_embedding_model", False) else ""
-            rows_data.append(
-                [
-                    TextCell(content=model.get("provider_name", "N/A")),
-                    TextCell(content=f"{model.get('model_name', 'N/A')}{embed_tag}"),
-                    TextCell(content=model.get("protocol") or "N/A"),
-                    StatusBadgeCell(
-                        text="可用" if is_available else "不可用",
-                        status_type="ok" if is_available else "error",
-                    ),
-                ]
+            provider = providers.setdefault(
+                model["provider_name"],
+                {"name": model["provider_name"], "protocols": [], "models": []},
             )
-
-        table = ui.table(
-            title=title, tip="使用 `llm info <Provider/ModelName>` 查看详情"
+            protocol = model.get("protocol")
+            if protocol and protocol not in provider["protocols"]:
+                provider["protocols"].append(protocol)
+            provider["models"].append(
+                {
+                    "name": model["model_name"],
+                    "on": model.get("is_available", True),
+                    "embed": model.get("is_embedding_model", False),
+                }
+            )
+        items = [item for p in providers.values() for item in p["models"]]
+        return await _render(
+            "llm_models",
+            {
+                "providers": list(providers.values()),
+                "show_all": show_all,
+                "total": len(items),
+                "usable": sum(item["on"] for item in items),
+                "embed": sum(item["embed"] for item in items),
+            },
         )
-        table.set_headers(column_name)
-        table.set_column_alignments(["left", "left", "left", "center"])
-        table.add_rows(rows_data)
-        return await renderer_service.render(table, use_cache=True)
 
     @staticmethod
-    async def format_model_details_as_markdown_image(details: dict[str, Any]) -> bytes:
-        """将模型详情格式化为Markdown图片"""
-        provider = details["provider"]
-        model = details["model"]
+    async def format_model_details_as_image(details: dict[str, Any]) -> list[bytes]:
+        """将模型详情画成角色卡，地址里的账号口令不展示
+
+        参数:
+            details: 服务商、模型与能力档案
+
+        返回:
+            list[bytes]: 模型详情图片
+        """
+        provider, model = details["provider"], details["model"]
         profile = details["profile"]
         route = Route(provider, model, profile)
-
-        modality_names = {
-            ModelModality.IMAGE: "图片",
-            ModelModality.VIDEO: "视频",
-            ModelModality.AUDIO: "音频",
-        }
-        cap_list = [
-            name
-            for modality, name in modality_names.items()
-            if modality in profile.input_modalities
+        inputs = profile.input_modalities
+        levels = profile.reasoning_levels
+        skills = [
+            ("看图", "picture", "#a3dbf5", ModelModality.IMAGE in inputs),
+            ("看视频", "pad", "#ffb0c6", ModelModality.VIDEO in inputs),
+            ("听声音", "bell", "#ffd975", ModelModality.AUDIO in inputs),
+            ("读文件", "book", "#9fe3c9", ModelModality.FILE in inputs),
+            ("用工具", "wrench", "#cbbcf8", profile.tools),
+            ("会思考", "cloud", "#ffc9a3", bool(levels or profile.reasoning_off)),
         ]
-        if profile.tools:
-            cap_list.append("工具调用")
-        if profile.reasoning_levels:
-            cap_list.append(f"推理 ({'/'.join(profile.reasoning_levels)})")
-
-        md = ui.markdown("")
-        md.head(f"🔎 模型详情: {route.name}", 1)
-        md.text("---")
-        md.head("提供商信息", 2)
-        md.text(f"- **名称**: {provider.name}")
-        md.text(f"- **预设**: {provider.preset or '自定义'}")
-        md.text(f"- **协议**: {route.protocol}")
-        md.text(f"- **Base URL**: {route.base_url}")
-
-        md.head("模型详情", 2)
-
-        params = route.generation_config(None).common
-        temp_value = params.temperature if params.temperature is not None else "未设置"
-        tokens = profile.context_window
-        context_window = f"{tokens // 1000}K" if tokens >= 1000 else str(tokens)
-
-        md.text(f"- **名称**: {model.name}")
-        md.text(f"- **状态**: {'启用' if model.enabled else '禁用'}")
-        md.text(f"- **任务**: {', '.join(sorted(profile.tasks))}")
-        md.text(f"- **默认温度**: {temp_value}")
-        md.text(f"- **上下文窗口**: {context_window}")
-        md.text(f"- **核心能力**: {', '.join(cap_list) or '纯文本'}")
-
-        return await renderer_service.render(md.with_style("light"))
+        output = profile.max_output_tokens
+        return await _render(
+            "llm_model",
+            {
+                "name": model.name,
+                "provider": provider.name,
+                "enabled": model.enabled,
+                "tasks": [_TASKS.get(task, task) for task in sorted(profile.tasks)],
+                "skills": skills if "chat" in profile.tasks else [],
+                "context": _token_scale(profile.context_window),
+                "output": _token_scale(output) if output else None,
+                "marks": [_token_scale(v) for v in (8000, 32000, 128000, 1000000)],
+                "levels": [
+                    {
+                        "text": level,
+                        "on": profile.reasoning_off
+                        if level == "none"
+                        else level in levels,
+                    }
+                    for level in REASONING_LEVELS
+                ],
+                "temperature": route.generation_config(None).common.temperature,
+                "route": [
+                    ("预设", provider.preset or "自定义"),
+                    ("协议", route.protocol),
+                    ("地址", mask_text(route.base_url or "") or "没有填写"),
+                ],
+            },
+        )
 
     @staticmethod
     async def format_key_status_as_image(
         provider_name: str, sorted_stats: list[dict[str, Any]]
-    ) -> bytes:
-        """将已排序的、详细的API Key状态格式化为表格图片"""
-        title = f"🔑 '{provider_name}' API Key 状态"
+    ) -> list[bytes]:
+        """将已排序的 API Key 状态画成钥匙牌
 
-        data_list = []
+        参数:
+            provider_name: 服务商名称
+            sorted_stats: 每个密钥的状态
 
-        for key_info in sorted_stats:
-            status_str = key_info.get("status", "healthy")
-            successes = key_info.get("successes", 0)
-            failures = key_info.get("failures", 0)
-            total_calls = successes + failures
-
-            if total_calls == 0 and status_str == "healthy":
-                status_str = "unused"
-
-            if status_str == "cooldown":
-                cooldown_seconds = max(
-                    0, int(key_info.get("cooldown_until", 0) - time.time())
+        返回:
+            list[bytes]: 密钥状态图片
+        """
+        keys = []
+        for info in sorted_stats:
+            status = info.get("status", "healthy")
+            ok, fail = info.get("successes", 0), info.get("failures", 0)
+            total = ok + fail
+            error = info.get("last_error") or ""
+            if status == "cooldown":
+                left = int(info.get("cooldown_until", 0) - time.time())
+                advice = (
+                    f"冷却中，还要等 {_format_seconds(left)}"
+                    if left > 0
+                    else "冷却结束，下次调用会再试"
                 )
-                formatted_time = _format_seconds(cooldown_seconds)
-                status_cell = StatusBadgeCell(
-                    text=f"冷却中({formatted_time})", status_type="info"
-                )
+            elif status == "invalid":
+                advice = "检查余额或者换一把"
             else:
-                status_map: dict[
-                    str,
-                    tuple[str, Literal["ok", "error", "warning", "info", "success"]],
-                ] = {
-                    "invalid": ("永久禁用", "error"),
-                    "healthy": ("健康", "ok"),
-                    "unused": ("未使用", "info"),
+                advice = "上次出错" if error else ""
+            if status == "healthy" and not total:
+                status = "unused"
+            keys.append(
+                {
+                    "id": info["key_id"],
+                    "status": status,
+                    "ok": ok,
+                    "fail": fail,
+                    "rate": ok * 100 // total if total else None,
+                    "advice": advice,
+                    "error": mask_text(error),
                 }
-                text, status_type = status_map.get(status_str, ("未知", "info"))
-                status_cell = StatusBadgeCell(text=text, status_type=status_type)
-
-            total_calls_text = (
-                f"{successes}/{total_calls}" if total_calls > 0 else "0/0"
             )
-
-            success_rate = (successes / total_calls * 100) if total_calls > 0 else 100.0
-            success_rate_text = f"{success_rate:.1f}%" if total_calls > 0 else "N/A"
-            rate_color = None
-            if total_calls > 0:
-                if success_rate < 80:
-                    rate_color = "#F56C6C"
-                elif success_rate < 95:
-                    rate_color = "#E6A23C"
-            success_rate_cell = TextCell(content=success_rate_text, color=rate_color)
-
-            last_error = key_info.get("last_error") or "-"
-            if len(last_error) > 25:
-                last_error = last_error[:22] + "..."
-
-            suggested_action = "-"
-            if status_str == "invalid":
-                suggested_action = "检查配额或换Key"
-            elif status_str == "cooldown":
-                suggested_action = "等待恢复"
-
-            data_list.append(
-                [
-                    TextCell(content=key_info["key_id"]),
-                    status_cell,
-                    TextCell(content=total_calls_text),
-                    success_rate_cell,
-                    TextCell(content=last_error),
-                    TextCell(content=suggested_action),
-                ]
-            )
-
-        table = ui.table(title=title, tip="使用 `llm reset-key <Provider>` 重置Key状态")
-        table.set_headers(
-            [
-                "Key (部分)",
-                "状态",
-                "总调用",
-                "成功率",
-                "上次错误",
-                "建议操作",
-            ]
+        return await _render(
+            "llm_keys",
+            {
+                "provider": provider_name,
+                "usable": sum(k["status"] in ("healthy", "unused") for k in keys),
+                "keys": keys,
+            },
         )
-        table.add_rows(data_list)
-        return await renderer_service.render(table, use_cache=False)
 
     @staticmethod
-    async def format_mcp_list_as_image(mcp_list: list[dict[str, Any]]) -> bytes:
-        """将MCP列表格式化为表格图片"""
-        title = "MCP 服务管理列表"
-        if not mcp_list:
-            table = ui.table(title=title, tip="当前未配置任何 MCP 服务。").set_headers(
-                ["ID", "MCP名称", "协议", "状态", "目标"]
-            )
-            return await renderer_service.render(table)
+    async def format_mcp_list_as_image(mcp_list: list[dict[str, Any]]) -> list[bytes]:
+        """将 MCP 服务画成插座板，地址和启动参数里的密钥不展示
 
-        column_name = ["ID", "MCP名称", "协议", "状态", "目标"]
-        rows_data = []
-        for mcp in mcp_list:
-            is_enable = mcp["enabled"]
-            status_type = "success" if is_enable else "info"
-            status_text = "开启" if is_enable else "关闭"
-            rows_data.append(
-                [
-                    TextCell(content=str(mcp["id"])),
-                    TextCell(content=mcp["name"]),
-                    TextCell(content=mcp["transport"]),
-                    StatusBadgeCell(text=status_text, status_type=status_type),
-                    TextCell(content=mcp["target"]),
-                ]
-            )
+        参数:
+            mcp_list: MCP 服务列表
 
-        table = ui.table(
-            title=title,
-            tip="使用 `llm mcp 开启/关闭 <ID/名称>` 来修改状态，支持批量操作",
+        返回:
+            list[bytes]: MCP 服务图片
+        """
+        return await _render(
+            "llm_mcp",
+            {
+                "servers": [
+                    {**mcp, "target": mask_text(mcp["target"])} for mcp in mcp_list
+                ],
+                "on": sum(mcp["enabled"] for mcp in mcp_list),
+            },
         )
-        table.set_headers(column_name)
-        table.set_column_alignments(["center", "left", "left", "center", "left"])
-        table.add_rows(rows_data)
-        return await renderer_service.render(table, use_cache=False)

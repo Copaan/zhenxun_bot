@@ -24,7 +24,7 @@ class SchedulerAdminService:
         self,
         filters: dict[str, Any],
         page: int,
-    ) -> bytes | str:
+    ) -> list[bytes] | str:
         """获取任务列表视图"""
         page_size = 30
         schedules, total_items = await scheduler_manager.get_schedules(

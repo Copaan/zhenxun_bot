@@ -13,11 +13,9 @@ import ujson as json
 
 from zhenxun import ui
 from zhenxun.builtin_plugins.plugin_store.models import StorePluginInfo
-from zhenxun.configs.config import BotConfig
 from zhenxun.configs.repo_config import aliyun_mirrored
 from zhenxun.models.plugin_info import PluginInfo
 from zhenxun.services.cache.bounded_ttl import BoundedTTLCache
-from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.log import logger
 from zhenxun.services.network_proxy import core_network_operation
 from zhenxun.services.plugin_init import PluginInitManager
@@ -43,6 +41,7 @@ from .config import (
     LOG_COMMAND,
 )
 from .exceptions import PluginStoreException
+from .shop import plugin_goods, search_pages, store_pages
 
 _PLUGIN_STORE_DATA_CACHE = BoundedTTLCache[
     str, tuple[list[StorePluginInfo], list[StorePluginInfo]]
@@ -371,110 +370,53 @@ class StoreManager:
         )
         return {p[0]: (p[1] or "0.1") for p in db_plugin_list}
 
-    @staticmethod
-    def plugin_card(
-        index: int, plugin_info: StorePluginInfo, suc_plugin: dict[str, str]
-    ) -> dict[str, Any]:
-        """插件商店卡片数据
-
-        参数:
-            index: 插件 ID
-            plugin_info: StorePluginInfo
-            suc_plugin: 模块名: 版本号
+    @classmethod
+    async def _store_goods(cls) -> list[dict[str, Any]]:
+        """获取商店全部插件的商品数据
 
         返回:
-            dict[str, Any]: 卡片数据
+            list[dict[str, Any]]: 商品数据列表
         """
-        version = suc_plugin.get(plugin_info.module)
-        return {
-            "id": index,
-            "name": plugin_info.name,
-            "description": plugin_info.description,
-            "author": plugin_info.author,
-            "version": version or plugin_info.version,
-            "new_version": (
-                plugin_info.version
-                if version and version != plugin_info.version
-                else None
-            ),
-            "type": plugin_info.plugin_type.value,
-            "type_name": plugin_info.plugin_type_name,
-            "installed": plugin_info.module in suc_plugin,
-        }
+        plugin_list, extra_plugin_list = await cls.get_data()
+        installed = await cls.get_installed_plugins()
+        return [
+            plugin_goods(index, plugin, installed, index >= len(plugin_list))
+            for index, plugin in enumerate(plugin_list + extra_plugin_list)
+        ]
 
     @staticmethod
-    async def render_store(
-        title: str, sections: list[tuple[str, list[dict[str, Any]]]]
-    ) -> list[bytes]:
-        """按完整卡片分页渲染插件商店图片
+    async def _render_pages(template: str, pages: list[dict[str, Any]]) -> list[bytes]:
+        """逐页渲染商店图片
 
         参数:
-            title: 页面标题
-            sections: (分组名, 卡片数据列表) 列表
+            template: 模板路径
+            pages: 每页的模板数据
 
         返回:
-            list[bytes]: 插件商店分页图片
+            list[bytes]: 图片列表
         """
-        pages: list[bytes] = []
-        entries = [(name, card) for name, items in sections for card in items]
-        for start in range(0, max(1, len(entries)), 45):
-            groups: dict[str, list[dict[str, Any]]] = {}
-            for name, card in entries[start : start + 45]:
-                groups.setdefault(name, []).append(card)
-            heading = (
-                title
-                if len(entries) <= 45
-                else f"{title} · {start // 45 + 1}/{(len(entries) + 44) // 45}"
+        return [
+            await ui.render_template(
+                template,
+                data=page,
+                clip_selector=".wrapper",
+                type="jpeg",
+                quality=80,
+                clip_padding=0,
+                disable_animations=True,
             )
-            pages.append(await StoreManager._store_page(heading, list(groups.items())))
-        return pages
-
-    @staticmethod
-    async def _store_page(
-        title: str, sections: list[tuple[str, list[dict[str, Any]]]]
-    ) -> bytes:
-        """生成单页商店卡片图。"""
-        cards = [card for _, items in sections for card in items]
-        data = {
-            "title": title,
-            "bot_nickname": BotConfig.self_nickname,
-            "night": is_night_mode(),
-            "total": len(cards),
-            "installed": sum(card["installed"] for card in cards),
-            "updates": sum(bool(card["new_version"]) for card in cards),
-            "sections": [
-                {"title": name, "items": items} for name, items in sections if items
-            ],
-        }
-        return await ui.render_template(
-            "pages/builtin/plugin_store",
-            data=data,
-            clip_selector=".page",
-            type="jpeg",
-            quality=80,
-            clip_padding=0,
-            disable_animations=True,
-        )
+            for page in pages
+        ]
 
     @classmethod
     async def get_plugins_info(cls) -> list[bytes]:
         """插件列表
 
         返回:
-            bytes: 插件列表图片
+            list[bytes]: 插件商店分页图片
         """
-        plugin_list, extra_plugin_list = await cls.get_data()
-        suc_plugin = await cls.get_installed_plugins()
-        cards = [
-            cls.plugin_card(index, plugin_info, suc_plugin)
-            for index, plugin_info in enumerate(plugin_list + extra_plugin_list)
-        ]
-        return await cls.render_store(
-            "插件商店",
-            [
-                ("原生插件", cards[: len(plugin_list)]),
-                ("第三方插件", cards[len(plugin_list) :]),
-            ],
+        return await cls._render_pages(
+            "pages/builtin/plugin_store", store_pages(await cls._store_goods())
         )
 
     @classmethod
@@ -1501,28 +1443,18 @@ class StoreManager:
         return operation
 
     @classmethod
-    async def search_plugin(cls, plugin_name_or_author: str) -> list[bytes] | str:
-        """搜索插件
+    async def search_plugin(cls, keyword: str) -> list[bytes]:
+        """搜索插件，只有一个结果时展示完整介绍与用法
 
         参数:
-            plugin_name_or_author: 插件名称或作者
+            keyword: 插件名称、作者或简介中的关键词
 
         返回:
-            list[bytes] | str: 搜索结果分页图片或提示
+            list[bytes]: 搜索结果分页图片
         """
-        plugin_list, extra_plugin_list = await cls.get_data()
-        suc_plugin = await cls.get_installed_plugins()
-        keyword = plugin_name_or_author.lower()
-        cards = [
-            cls.plugin_card(index, plugin_info, suc_plugin)
-            for index, plugin_info in enumerate(plugin_list + extra_plugin_list)
-            if keyword in plugin_info.name.lower()
-            or keyword in plugin_info.author.lower()
-        ]
-        if not cards:
-            return "未找到相关插件..."
-        return await cls.render_store(
-            f"搜索：{plugin_name_or_author}", [("搜索结果", cards)]
+        return await cls._render_pages(
+            "pages/builtin/plugin_search",
+            search_pages(await cls._store_goods(), keyword),
         )
 
     @classmethod

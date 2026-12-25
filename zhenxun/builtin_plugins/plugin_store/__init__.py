@@ -31,7 +31,7 @@ __plugin_meta__ = PluginMetadata(
         使用--build时允许依赖从源码构建
         依赖有变化时，插件与依赖在重启后一并安装
     移除插件 id或module: 移除插件
-    搜索插件 name或author: 搜索插件
+    搜索插件 关键词: 按名称、作者或简介搜索插件，只有一个结果时显示完整用法
     更新插件 id或module ?[-s [git, ali]] ?[--build]: 更新插件
     更新全部插件 ?[-s [git, ali]] ?[--build]: 更新全部插件
 
@@ -188,7 +188,7 @@ async def _(session: EventSession, plugin_name_or_author: str):
             f"搜索插件 name: {plugin_name_or_author} 失败 e: {e}"
         ).finish()
     logger.info(f"搜索插件 name: {plugin_name_or_author}", "插件商店", session=session)
-    for page in result if isinstance(result, list) else [result]:
+    for page in result:
         await MessageUtils.build_message(page).send()
 
 

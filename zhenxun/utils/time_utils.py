@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 """未配置 TIMEZONE 时使用的时区"""
+_CRON_WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+"""crontab 星期序号对应的 APScheduler 星期名称"""
 _ZONE_NAME = re.compile(r"^[A-Za-z0-9_+\-/]+$")
 
 _LUNAR_START = date(1990, 1, 27)
@@ -206,6 +208,49 @@ class TimeUtils:
         if unit == "d":
             return {"days": value}
         return {}
+
+    @staticmethod
+    def crontab_weekday(field: str) -> str:
+        """把标准 crontab 的星期字段转为 APScheduler 的星期名称（APScheduler 的数字
+        0 表示周一，crontab 的 0 表示周日）
+
+        参数:
+            field: 星期字段，支持 *、列表、范围与步长
+
+        返回:
+            str: 逗号分隔的星期名称，* 原样返回
+
+        异常:
+            ValueError: 字段无效
+        """
+
+        def weekday(token: str) -> int:
+            if token.isdigit() and int(token) <= 7:
+                return int(token)
+            if token in _CRON_WEEKDAYS:
+                return _CRON_WEEKDAYS.index(token)
+            raise ValueError(f"星期 {token} 无效")
+
+        if field == "*":
+            return field
+        days: set[int] = set()
+        for part in field.lower().split(","):
+            base, _, step = part.partition("/")
+            if step and not (step.isdigit() and int(step) > 0):
+                raise ValueError(f"步长 {step} 无效")
+            if base == "*":
+                start, end = 0, 6
+            elif "-" in base:
+                start, end = (weekday(t) for t in base.split("-", 1))
+                if start and not end:
+                    end = 7
+            else:
+                start = weekday(base)
+                end = 6 if step else start
+            if start > end:
+                raise ValueError(f"星期范围 {base} 无效")
+            days.update(d % 7 for d in range(start, end + 1, int(step or 1)))
+        return ",".join(_CRON_WEEKDAYS[d] for d in sorted(days))
 
     @classmethod
     def format_duration(cls, seconds: float) -> str:

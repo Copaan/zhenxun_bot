@@ -9,10 +9,11 @@ from nonebot_plugin_alconna import UniMessage, UniMsg
 from nonebot_plugin_uninfo import Uninfo
 import ujson as json
 
+from zhenxun import ui
+from zhenxun.configs.config import BotConfig
 from zhenxun.configs.path_config import DATA_PATH
+from zhenxun.models.group_console import GroupConsole
 from zhenxun.services.log import logger
-from zhenxun.utils._build_image import BuildImage
-from zhenxun.utils._image_template import ImageTemplate
 from zhenxun.utils.http_utils import AsyncHttpx
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 from zhenxun.utils.platform import PlatformUtils
@@ -203,15 +204,15 @@ class Manager:
     @classmethod
     async def get_group_message(
         cls, session: Uninfo, idx: int | None
-    ) -> BuildImage | UniMessage | None:
+    ) -> bytes | UniMessage | None:
         """获取群欢迎消息
 
         参数:
             session: Uninfo
-            idx: 指定id
+            idx: 指定id，不传时预览全部
 
         返回:
-            list: 消息内容
+            bytes | UniMessage | None: 全部消息的预览图或指定的消息内容
         """
         if not session.group:
             return None
@@ -220,27 +221,48 @@ class Manager:
             return None
         if idx is not None:
             key_list = list(json_data.keys())
-            if idx < 0 or idx > len(key_list):
+            if idx < 0 or idx >= len(key_list):
                 return None
             return UniMessage().load(json_data[key_list[idx]]["message"])
-        else:
-            msg_list = []
-            for i, uid in enumerate(json_data):
-                msg_data = json_data[uid]
-                msg_list.append(
-                    [
-                        i,
-                        "开启" if msg_data["status"] else "关闭",
-                        "是" if msg_data["at"] else "否",
-                        str(UniMessage().load(msg_data["message"])),
-                    ]
-                )
-            if not msg_list:
-                return None
-            column_name = ["ID", "状态", "是否@", "消息"]
-            return await ImageTemplate.table_page(
-                "群欢迎消息", session.group.id, column_name, msg_list
-            )
+        group = await GroupConsole.get_group_db(session.group.id)
+        return await ui.render_template(
+            "pages/builtin/welcome_list",
+            data={
+                "group_id": session.group.id,
+                "group_name": (group and group.group_name) or session.group.name,
+                "nickname": BotConfig.self_nickname,
+                "messages": [
+                    {
+                        "id": i,
+                        "enabled": item["status"],
+                        "at": item["at"],
+                        "parts": [cls.__preview_part(msg) for msg in item["message"]],
+                    }
+                    for i, item in enumerate(json_data.values())
+                ],
+            },
+            clip_selector=".wrapper",
+            clip_padding=0,
+            disable_animations=True,
+        )
+
+    @staticmethod
+    def __preview_part(msg: dict) -> dict:
+        """把保存的消息段转为预览内容
+
+        参数:
+            msg: 保存的消息段
+
+        返回:
+            dict: 图片或文字内容，图片文件不存在时地址为空
+        """
+        if msg["type"] == "image":
+            path = Path(msg.get("path") or "")
+            return {
+                "kind": "image",
+                "src": path.absolute().as_uri() if path.is_file() else "",
+            }
+        return {"kind": "text", "text": str(UniMessage().load([msg]))}
 
     @classmethod
     async def delete_group_message(cls, session: Uninfo, idx: int) -> str | None:

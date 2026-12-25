@@ -36,7 +36,6 @@ from zhenxun.services.business_identity import (
 from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.hot_query_cache import get_group_user_ids, get_member_names
 from zhenxun.services.log import logger
-from zhenxun.ui.models import ImageCell, TextCell
 from zhenxun.utils.enum import GoldHandle, PropHandle
 from zhenxun.utils.platform import PlatformUtils
 from zhenxun.utils.pydantic_compat import model_dump
@@ -568,7 +567,7 @@ class ShopManage:
             platform: 平台.
 
         返回:
-            BuildImage | None: 道具背包图片
+            bytes | None: 道具背包图片，没有道具时为 None
         """
         user = await UserConsole.get_user(user_id, platform)
         if not user.props:
@@ -582,41 +581,33 @@ class ShopManage:
             if count > 0 and goods_by_uuid.get(uuid)
         }
 
-        table_rows = []
+        props = []
         for i, prop_uuid in enumerate(user.props):
-            prop = goods_by_uuid.get(prop_uuid)
-            if not prop:
-                continue
-
-            icon = None
-            if prop.icon:
-                icon_path = ICON_PATH / prop.icon
-                icon = (
-                    ImageCell(src=icon_path.absolute().as_uri(), width=45, height=45)
-                    if icon_path.exists()
-                    else None
-                )
-
-            table_rows.append(
-                [
-                    icon,
-                    TextCell(content=str(i)),
-                    prop.goods_name,
-                    user.props[prop_uuid],
-                    prop.goods_description,
-                ]
+            prop = goods_by_uuid[prop_uuid]
+            icon_path = ICON_PATH / prop.icon if prop.icon else None
+            props.append(
+                {
+                    "id": i,
+                    "name": prop.goods_name,
+                    "icon": (
+                        icon_path.absolute().as_uri()
+                        if icon_path and icon_path.exists()
+                        else ""
+                    ),
+                    "count": user.props[prop_uuid],
+                    "description": prop.goods_description,
+                }
             )
-
-        if not table_rows:
+        if not props:
             return None
 
-        column_name = ["-", "使用ID", "名称", "数量", "简介"]
-
-        table = ui.table(f"{name}的道具仓库", "通过 使用道具[ID/名称] 令道具生效")
-        table.set_headers(column_name).add_rows(table_rows)
-        table.set_column_widths([70, 80, 150, 80, "auto"])
-        table.set_column_alignments(["center", "center", "left", "center", "left"])
-        return await ui.render(table.with_style("yellow"))
+        return await ui.render_template(
+            "pages/builtin/my_props",
+            data={"name": name, "props": props},
+            clip_selector=".wrapper",
+            clip_padding=0,
+            disable_animations=True,
+        )
 
     @classmethod
     async def my_cost(cls, user_id: str, platform: str | None = None) -> int:

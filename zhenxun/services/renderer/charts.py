@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+from itertools import chain
 import json
 import math
 from typing import Any
@@ -403,6 +404,7 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
     bars = [s for s in series if s.get("type") == "bar"]
     bar_width = band * 0.6 / max(len(bars), 1)
     zero = val_pos(max(low, 0))
+    line_labels: list[tuple[float, float, float, float]] = []
     for index, item in enumerate(series):
         color = colors[index % len(colors)]
         item_style = item.get("itemStyle") or {}
@@ -487,23 +489,45 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
         )
         dot = svg.paint(item_style.get("color"), stroke)
         radius = line_width + 1
-        for i, ((px, py), value) in enumerate(zip(points, data)):
+        for px, py in points:
             svg.items.append(
                 f'<circle cx="{px:.1f}" cy="{py:.1f}" r="{radius:g}" fill="#fff" '
                 f'stroke="{dot}" stroke-width="{line_width * 0.7:g}"/>'
             )
-            if label.get("show"):
-                style = {"color": AXIS_COLOR, "fontSize": 12, **label}
-                size = _num(style["fontSize"]) or 12
-                x, y, anchor = _line_label(points, i, size, _fmt(value), y1, band)
-                svg.text(x, y, _fmt(value), style, anchor)
+        if not label.get("show"):
+            continue
+
+        # 先给首尾和极值留位，再填入其余标签；所有折线共用已占区域。
+        style = {"color": AXIS_COLOR, "fontSize": 12, **label}
+        size = _num(style["fontSize"]) or 12
+        priority = (0, len(data) - 1, data.index(max(data)), data.index(min(data)))
+        for i in dict.fromkeys(chain(priority, range(len(data)))):
+            text = _fmt(data[i])
+            # 数字的千分位和小数点较窄，带底色的标签左右各有 5px 内边距。
+            width = sum(0.25 if c in ",." else 0.55 for c in text) * size
+            if style.get("backgroundColor"):
+                width += 10
+            x, y, anchor = _line_label(points, i, size, width, y1, band)
+            left = {"start": x, "end": x - width}.get(anchor, x - width / 2)
+            right = left + width
+            upper, lower = y - size * 0.7, y + size * 0.7
+            if any(
+                left < x_max + 4
+                and right > x_min - 4
+                and upper < y_max + 2
+                and lower > y_min - 2
+                for x_min, y_min, x_max, y_max in line_labels
+            ):
+                continue
+            line_labels.append((left, upper, right, lower))
+            svg.text(x, y, text, style, anchor)
 
 
 def _line_label(
     points: list[tuple[float, float]],
     index: int,
     size: float,
-    text: str,
+    width: float,
     bottom: float,
     band: float,
 ) -> tuple[float, float, str]:
@@ -513,7 +537,7 @@ def _line_label(
         points: 折线上的点
         index: 当前点下标
         size: 字号
-        text: 数值文字
+        width: 数值标签宽度，含底色内边距
         bottom: 绘图区底部
         band: 每个类目的宽度
 
@@ -526,8 +550,12 @@ def _line_label(
     if near and all(other[1] < y - size for other in near):
         if y + gap + size * 0.7 < bottom:
             return x, y + gap, "middle"
-        if len(near) == 1 and _text_width(text, size) + 24 < band / 2:
+        if len(near) == 1 and y + size * 0.7 < bottom and width + 24 < band / 2:
             return (x - 12, y, "end") if index == 0 else (x + 12, y, "start")
+    # 密集的缓坡上，标签边缘也要避开相邻点。
+    for px, py in near:
+        if abs(px - x) <= width / 2 + 8 and 0 < y - py <= size:
+            y = py
     return x, y - gap, "middle"
 
 

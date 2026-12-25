@@ -27,7 +27,8 @@ from zhenxun.utils.exception import GoodsNotFound
 from zhenxun.utils.platform import PlatformUtils
 
 from ._random_event import random_event
-from .utils import get_card
+from .config import lik2relation
+from .utils import get_card, get_level_and_next_impression
 
 
 class SignManage:
@@ -79,11 +80,14 @@ class SignManage:
             avatar_path = await avatar_service.get_avatar_path(
                 platform=user_platform or "qq", identifier=user_id
             )
+            level = get_level_and_next_impression(impression)[0]
             rows.append(
                 {
                     "name": uid2name.get(user_id) or user_id,
                     "value": float(round(impression, 2)),
                     "count": sign_count,
+                    "level": level,
+                    "relation": lik2relation[str(level)],
                     "avatar": avatar_path.as_uri() if avatar_path else "",
                 }
             )

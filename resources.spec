@@ -1,1 +1,1 @@
-require_resources_version: ">=1.1.8"
+require_resources_version: ">=1.1.10"
