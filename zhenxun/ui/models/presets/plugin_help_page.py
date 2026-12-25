@@ -20,6 +20,8 @@ class HelpItem(BaseModel):
     """功能描述"""
     usage: str
     """功能用法说明"""
+    plugin_id: int | None = None
+    """可用于查询完整帮助的插件编号"""
 
 
 class HelpCategory(BaseModel):
@@ -70,6 +72,10 @@ class PluginHelpPageData(RenderableComponent):
     """帮助分类列表"""
     sections: list[HelpSection] = Field(default_factory=list)
     """按卡片高度分好列的分类区域"""
+    guide: dict[str, list[HelpItem]] | None = None
+    """按操作主题汇总的角色速查表，未提供时展示完整分类。"""
+    task_names: list[str] = Field(default_factory=list)
+    """已加载的被动技能名称"""
     night: bool = False
     """是否使用夜间配色"""
 

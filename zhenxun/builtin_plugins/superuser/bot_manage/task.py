@@ -1,6 +1,7 @@
 from nonebot_plugin_alconna import AlconnaMatch, Match
 from nonebot_plugin_uninfo import Uninfo
 
+from zhenxun import ui
 from zhenxun.builtin_plugins.superuser.bot_manage.command import (
     bot_manage,
     detach_notice,
@@ -8,26 +9,7 @@ from zhenxun.builtin_plugins.superuser.bot_manage.command import (
 from zhenxun.models.bot_console import BotConsole
 from zhenxun.models.task_info import TaskInfo
 from zhenxun.services.log import logger
-from zhenxun.utils._build_image import BuildImage
-from zhenxun.utils._image_template import RowStyle
-from zhenxun.utils.image_utils import ImageTemplate
 from zhenxun.utils.message import MessageUtils
-
-
-def task_row_style(column: str, text: str) -> RowStyle:
-    """被动技能文本风格
-
-    参数:
-        column: 表头
-        text: 文本内容
-
-    返回:
-        RowStyle: RowStyle
-    """
-    style = RowStyle()
-    if column in {"全局状态"}:
-        style.font_color = "#67C23A" if text == "开启" else "#F56C6C"
-    return style
 
 
 @bot_manage.assign("task.list")
@@ -42,29 +24,35 @@ async def bot_task(session: Uninfo, bot_id: Match[str] = AlconnaMatch("bot_id"))
     else:
         data_dict = await BotConsole.get_tasks(status=False)
     db_task_list = await TaskInfo.get_tasks(load_status=None)
-    column_name = ["ID", "模块", "名称", "全局状态", "运行时间"]
-    img_list = []
-    for __bot_id, tk in data_dict.items():
-        column_data = [
-            [
-                task.id,
-                task.module,
-                task.name,
-                "开启" if task.module not in tk else "关闭",
-                task.run_time or "-",
-            ]
+    images = []
+    for account, blocked in data_dict.items():
+        rows = [
+            {
+                "id": task.id,
+                "name": task.name,
+                "module": task.module,
+                "on": task.module not in blocked,
+                "group": True,
+                "time": task.run_time,
+            }
             for task in db_task_list
         ]
-        img = await ImageTemplate.table_page(
-            f"{__bot_id}被动技能状态",
-            None,
-            column_name,
-            column_data,
-            text_style=task_row_style,
+        opened = sum(row["on"] for row in rows)
+        images.append(
+            await ui.render_template(
+                "pages/builtin/task_status",
+                data={
+                    "bot": account,
+                    "counts": [
+                        ("全部", len(rows)),
+                        ("开启", opened),
+                        ("关闭", len(rows) - opened),
+                    ],
+                    "rows": rows,
+                },
+            )
         )
-        img_list.append(img)
-    result = await BuildImage.auto_paste(img_list, 3)
-    await MessageUtils.build_message(result).finish()
+    await MessageUtils.build_message(images or "没有可用的 Bot...").finish()
 
 
 @bot_manage.assign("task.enable")

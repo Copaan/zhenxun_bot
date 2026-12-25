@@ -31,6 +31,11 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "系统维护": [
+                ("重载配置", "重载配置"),
+            ]
+        },
         configs=[
             RegisterConfig(
                 key="AUTO_RELOAD",

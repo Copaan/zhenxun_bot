@@ -48,6 +48,21 @@ __plugin_meta__ = PluginMetadata(
         version="0.1",
         required_platform_capabilities={"scoped_management"},
         plugin_type=PluginType.SUPER_AND_ADMIN,
+        admin_guide={
+            "成员黑名单": [
+                ("限时拉黑", "ban @成员 -t 10", "10 分钟后自动解除"),
+                ("附加理由", "ban @成员 -t 10 -r 〈理由〉", "如：刷屏"),
+                ("永久拉黑", "ban @成员", "不带 -t 时不会自动解除"),
+                ("解除限制", "unban @成员", "恢复与机器人的互动"),
+            ]
+        },
+        superuser_guide={
+            "请求与黑名单": [
+                ("封禁记录", "ban列表"),
+                ("查找用户", "ban列表 -u 〈用户ID〉"),
+                ("解除封禁", "unban --id 〈编号〉"),
+            ]
+        },
         superuser_help="""
         超级管理员额外命令
         格式:

@@ -26,6 +26,12 @@ __plugin_meta__ = PluginMetadata(
         version="0.1",
         required_platform_capabilities={"legacy_identity"},
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "资料与资产": [
+                ("调整金币", "金币设置 〈数量〉 @成员"),
+                ("好感度", "好感度设置 〈数值〉 @成员"),
+            ]
+        },
     ).to_dict(),
 )
 

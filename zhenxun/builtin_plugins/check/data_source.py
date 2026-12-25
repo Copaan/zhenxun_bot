@@ -1,5 +1,6 @@
 import contextlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import cache
 import os
 from pathlib import Path
@@ -14,12 +15,35 @@ from pydantic import BaseModel
 from zhenxun.configs.config import BotConfig
 from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.log import logger
+from zhenxun.services.startup import startup_coordinator
 from zhenxun.utils.http_utils import AsyncHttpx
 
 BAIDU_URL = "https://www.baidu.com/"
 GOOGLE_URL = "https://www.google.com/"
 
 VERSION_FILE = Path() / "__version__"
+
+
+def _bot_uptime() -> str:
+    """返回本次真寻启动至今的时长，满一天时在时分秒前附加天数。"""
+    started = datetime.fromisoformat(startup_coordinator.started_at)
+    elapsed = datetime.now(timezone.utc) - started
+    days, rest = divmod(max(0, int(elapsed.total_seconds())), 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    clock = f"{hours:02}:{minutes:02}:{seconds:02}"
+    return f"{days} 天 {clock}" if days else clock
+
+
+def _process_memory() -> str:
+    """返回当前真寻进程的常驻内存（RSS），不含子进程。"""
+    try:
+        rss = psutil.Process().memory_info().rss
+    except (psutil.Error, OSError):
+        return "未知"
+    if rss >= 1024**3:
+        return f"{rss / 1024**3:.2f} GiB"
+    return f"{rss / 1024**2:.1f} MiB"
 
 
 def _sysfs_cpu_freq() -> float:
@@ -178,34 +202,36 @@ class CPUInfo:
 
 @dataclass
 class RAMInfo:
-    """RAM 信息（单位：GB）"""
+    """RAM 信息（单位：GiB）"""
 
     total: float
     """RAM 总量"""
     usage: float
-    """当前 RAM 占用量/GB"""
+    """当前 RAM 占用量/GiB"""
 
     @classmethod
     def get_ram_info(cls):
-        ram_total = round(psutil.virtual_memory().total / (1024**3), 2)
-        ram_usage = round(psutil.virtual_memory().used / (1024**3), 2)
+        memory = psutil.virtual_memory()
+        ram_total = round(memory.total / (1024**3), 2)
+        ram_usage = round(memory.used / (1024**3), 2)
 
         return RAMInfo(total=ram_total, usage=ram_usage)
 
 
 @dataclass
 class SwapMemory:
-    """Swap 信息（单位：GB）"""
+    """Swap 信息（单位：GiB）"""
 
     total: float
     """Swap 总量"""
     usage: float
-    """当前 Swap 占用量/GB"""
+    """当前 Swap 占用量/GiB"""
 
     @classmethod
     def get_swap_info(cls):
-        swap_total = round(psutil.swap_memory().total / (1024**3), 2)
-        swap_usage = round(psutil.swap_memory().used / (1024**3), 2)
+        swap = psutil.swap_memory()
+        swap_total = round(swap.total / (1024**3), 2)
+        swap_usage = round(swap.used / (1024**3), 2)
 
         return SwapMemory(total=swap_total, usage=swap_usage)
 
@@ -217,13 +243,14 @@ class DiskInfo:
     total: float
     """硬盘总量"""
     usage: float
-    """当前硬盘占用量/GB"""
+    """当前硬盘占用量/GiB"""
 
     @classmethod
     def get_disk_info(cls):
         disk_root = Path().resolve().anchor  # 跨平台：取当前工作目录所在盘的根
-        disk_total = round(psutil.disk_usage(disk_root).total / (1024**3), 2)
-        disk_usage = round(psutil.disk_usage(disk_root).used / (1024**3), 2)
+        disk = psutil.disk_usage(disk_root)
+        disk_total = round(disk.total / (1024**3), 2)
+        disk_usage = round(disk.used / (1024**3), 2)
 
         return DiskInfo(total=disk_total, usage=disk_usage)
 
@@ -251,15 +278,16 @@ class SystemInfo(BaseModel):
                 if part
             ),
             "cpu_process": self.cpu.usage,
-            "ram_info": f"{self.ram.usage} / {self.ram.total} GB",
+            "ram_info": f"{self.ram.usage} / {self.ram.total} GiB",
             "ram_process": (
                 0 if self.ram.total == 0 else (self.ram.usage / self.ram.total * 100)
             ),
-            "swap_info": f"{self.swap.usage} / {self.swap.total} GB",
+            "swap_enabled": self.swap.total > 0,
+            "swap_info": f"{self.swap.usage} / {self.swap.total} GiB",
             "swap_process": (
                 0 if self.swap.total == 0 else (self.swap.usage / self.swap.total * 100)
             ),
-            "disk_info": f"{self.disk.usage} / {self.disk.total} GB",
+            "disk_info": f"{self.disk.usage} / {self.disk.total} GiB",
             "disk_process": (
                 0 if self.disk.total == 0 else (self.disk.usage / self.disk.total * 100)
             ),
@@ -267,14 +295,18 @@ class SystemInfo(BaseModel):
 
 
 @run_sync
-def __build_status() -> SystemInfo:
-    """获取 `CPU` `RAM` `SWAP` `DISK` 信息"""
+def __build_status() -> dict:
+    """在线程中采集系统资源及真寻进程快照。"""
     cpu = CPUInfo.get_cpu_info()
     ram = RAMInfo.get_ram_info()
     swap = SwapMemory.get_swap_info()
     disk = DiskInfo.get_disk_info()
 
-    return SystemInfo(cpu=cpu, ram=ram, swap=swap, disk=disk)
+    data = SystemInfo(cpu=cpu, ram=ram, swap=swap, disk=disk).get_system_info()
+    data["uptime"] = _bot_uptime()
+    data["process_memory"] = _process_memory()
+    data["brand_raw"] = get_cpu_brand()
+    return data
 
 
 async def __get_network_info():
@@ -298,7 +330,7 @@ def __get_version() -> str | None:
     if VERSION_FILE.exists():
         with open(VERSION_FILE, encoding="utf-8") as f:
             if text := f.read():
-                return text.split(":")[-1]
+                return text.split(":")[-1].strip()
     return None
 
 
@@ -307,8 +339,6 @@ async def get_status_info() -> dict:
     data = await __build_status()
 
     system = platform.uname()
-    data = data.get_system_info()
-    data["brand_raw"] = await run_sync(get_cpu_brand)()
     baidu, google = await __get_network_info()
     data["baidu"] = baidu
     data["google"] = google

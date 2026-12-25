@@ -29,6 +29,14 @@ __plugin_meta__ = PluginMetadata(
         author="",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "账号与群组": [
+                ("账号插件", "bot插件列表"),
+                ("账号被动", "bot被动状态"),
+                ("账号休眠", "bot休眠"),
+                ("账号唤醒", "bot醒来"),
+            ]
+        },
     ).to_dict(),
 )
 

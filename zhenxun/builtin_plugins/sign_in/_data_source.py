@@ -5,7 +5,6 @@ import secrets
 from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun import ui
-from zhenxun.configs.path_config import IMAGE_PATH
 from zhenxun.models.friend_user import FriendUser
 from zhenxun.models.goods_info import GoodsInfo
 from zhenxun.models.sign_user import SignUser
@@ -21,23 +20,14 @@ from zhenxun.services.business_identity import (
     business_user_id,
     official_group_business_keys,
 )
+from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.hot_query_cache import get_group_user_ids, get_member_names
 from zhenxun.services.log import logger
-from zhenxun.ui.models import ImageCell, TextCell
 from zhenxun.utils.exception import GoodsNotFound
 from zhenxun.utils.platform import PlatformUtils
 
 from ._random_event import random_event
 from .utils import get_card
-
-ICON_PATH = IMAGE_PATH / "_icon"
-
-PLATFORM_PATH = {
-    "dodo": ICON_PATH / "dodo.png",
-    "discord": ICON_PATH / "discord.png",
-    "kaiheila": ICON_PATH / "kook.png",
-    "qq": ICON_PATH / "qq.png",
-}
 
 
 class SignManage:
@@ -76,47 +66,40 @@ class SignManage:
         if not user_list:
             return "当前还没有人签到过哦..."
         own = await query.filter(user_id=own_key).values_list("impression", flat=True)
-        index = await SignUser.impression_rank(own[0], query) if own else "-1（未统计）"
+        index = await SignUser.impression_rank(own[0], query) if own else None
         user_id_list = [user[0] for user in user_list]
-        column_name = ["排名", "-", "名称", "好感度", "签到次数", "平台"]
         friend_list = await FriendUser.filter(user_id__in=user_id_list).values_list(
             "user_id", "user_name"
         )
         uid2name = {f[0]: f[1] for f in friend_list}
         if diff_id := set(user_id_list).difference(set(uid2name.keys())):
             uid2name.update(await get_member_names(diff_id))
-        data_list = []
-        platform = PlatformUtils.get_platform(session)
-        for i, user in enumerate(user_list):
+        rows = []
+        for user_id, impression, sign_count, user_platform in user_list:
             avatar_path = await avatar_service.get_avatar_path(
-                platform=user[3] or "qq", identifier=user[0]
+                platform=user_platform or "qq", identifier=user_id
             )
-            data_list.append(
-                [
-                    TextCell(content=f"{i + 1}"),
-                    ImageCell(
-                        src=avatar_path.as_uri() if avatar_path else "", shape="circle"
-                    )
-                    if avatar_path
-                    else TextCell(content=""),
-                    TextCell(content=uid2name.get(user[0]) or user[0]),
-                    TextCell(content=str(user[1]), bold=True),
-                    TextCell(content=str(user[2])),
-                    ImageCell(src=platform_path.resolve().as_uri())
-                    if (platform_path := PLATFORM_PATH.get(user[3] or platform))
-                    else TextCell(content=""),
-                ]
+            rows.append(
+                {
+                    "name": uid2name.get(user_id) or user_id,
+                    "value": float(round(impression, 2)),
+                    "count": sign_count,
+                    "avatar": avatar_path.as_uri() if avatar_path else "",
+                }
             )
-        if group_id:
-            title = "好感度群组内排行"
-            tip = f"你的排名在本群第 {index} 位哦!"
-        else:
-            title = "好感度全局排行"
-            tip = f"你的排名在全局第 {index} 位哦!"
-
-        table = ui.table(title, tip)
-        table.set_headers(column_name).add_rows(data_list)
-        return await ui.render(table)
+        return await ui.render_template(
+            "pages/builtin/sign_rank",
+            data={
+                "title": "好感度群组内排行" if group_id else "好感度全局排行",
+                "scope": "本群里" if group_id else "全局",
+                "own": index,
+                "rows": rows,
+                "night": is_night_mode(),
+            },
+            clip_selector=".wrapper",
+            clip_padding=0,
+            disable_animations=True,
+        )
 
     @classmethod
     async def sign(

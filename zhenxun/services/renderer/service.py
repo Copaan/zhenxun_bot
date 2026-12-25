@@ -14,6 +14,7 @@ from zhenxun.configs.config import Config
 from zhenxun.configs.path_config import UI_CACHE_PATH
 from zhenxun.services.log import logger
 from zhenxun.services.renderer.charts import chart_svg
+from zhenxun.services.renderer.night import is_night_mode
 from zhenxun.services.renderer.template import (
     ComponentRenderStrategy,
     JinjaTemplateEngine,
@@ -65,6 +66,7 @@ class RendererService:
         self.global_function("inline_asset")(self._inline_asset_global)
         self.global_function("now")(datetime.now)
         self.global_function("chart_svg")(chart_svg)
+        self.global_function("is_night")(is_night_mode)
 
     def register_template_namespace(self, namespace: str, path: Path):
         """
@@ -311,7 +313,8 @@ class RendererService:
                 )
                 cache_key_str = (
                     f"{template_name}:{getattr(component, 'variant', None)}:"
-                    f"{theme.name if theme else ''}:{options_str}:{data_str}"
+                    f"{theme.name if theme else ''}:{is_night_mode()}:"
+                    f"{options_str}:{data_str}"
                 )
                 cache_filename = (
                     f"{hashlib.sha256(cache_key_str.encode()).hexdigest()}.png"

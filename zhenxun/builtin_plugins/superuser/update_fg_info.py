@@ -22,6 +22,11 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "资料与资产": [
+                ("好友资料", "更新好友信息"),
+            ]
+        },
     ).to_dict(),
 )
 

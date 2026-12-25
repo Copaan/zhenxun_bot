@@ -52,6 +52,12 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "系统维护": [
+                ("更新正式版", "检查更新 release"),
+                ("更新资源", "检查更新 resource"),
+            ]
+        },
     ).to_dict(),
 )
 

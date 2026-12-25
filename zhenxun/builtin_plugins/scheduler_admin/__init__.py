@@ -58,6 +58,16 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1.2",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "定时任务": [
+                ("可用插件", "定时任务 插件列表"),
+                ("全部任务", "定时任务 查看 --all"),
+                ("任务详情", "定时任务 状态 〈ID〉"),
+                ("暂停任务", "定时任务 暂停 〈ID〉"),
+                ("恢复任务", "定时任务 恢复 〈ID〉"),
+                ("详细用法", "帮助 {plugin}"),
+            ]
+        },
         configs=[
             RegisterConfig(
                 module="SchedulerManager",

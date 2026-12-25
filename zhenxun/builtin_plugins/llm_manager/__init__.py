@@ -57,6 +57,16 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="1.0.0",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "模型与 MCP": [
+                ("模型列表", "llm list"),
+                ("模型详情", "llm info 〈模型标识〉"),
+                ("连通测试", "llm test 〈模型标识〉"),
+                ("服务列表", "llm mcp"),
+                ("重载服务", "llm mcp 重载"),
+                ("详细用法", "帮助 {plugin}"),
+            ]
+        },
     ).to_dict(),
 )
 

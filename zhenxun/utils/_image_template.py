@@ -1,3 +1,4 @@
+from base64 import b64encode
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +19,25 @@ class RowStyle(BaseModel):
     """字体颜色"""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
+def _text_width(text: str) -> int:
+    """估算表格文字占用的宽度，多行时取最长一行"""
+    return max(
+        (sum(19 if ord(ch) > 255 else 12 for ch in line) for line in text.split("\n")),
+        default=0,
+    )
+
+
+def _image_src(image: Path | bytes | BuildImage | None) -> str:
+    """把单元格图片转为模板可用的地址"""
+    if isinstance(image, Path):
+        return image.absolute().as_uri()
+    if isinstance(image, BuildImage):
+        image = image.pic2bytes()
+    if not image:
+        return ""
+    return f"data:image/png;base64,{b64encode(image).decode()}"
 
 
 class ImageTemplate:
@@ -91,44 +111,51 @@ class ImageTemplate:
         padding: int = 5,
         text_style: Callable[[str, str], RowStyle] | None = None,
     ) -> BuildImage:
-        """表格页
+        """表格页，使用主题的表格组件渲染，宽度随内容变化
 
         参数:
             head_text: 标题文本.
             tip_text: 标题注释.
             column_name: 表头列表.
             data_list: 数据列表.
-            row_space: 行间距.
-            column_space: 列间距.
-            padding: 文本内间距.
-            text_style: 文本样式.
+            row_space: 行间距，由主题决定，传入值不生效.
+            column_space: 列间距，由主题决定，传入值不生效.
+            padding: 文本内间距，由主题决定，传入值不生效.
+            text_style: 文本样式，仅字体颜色生效.
 
         返回:
             BuildImage: 表格图片
         """
-        font = BuildImage.load_font(font_size=50)
-        min_width, _ = BuildImage.get_text_size(head_text, font)
-        table = await cls.table(
-            column_name,
-            data_list,
-            row_space,
-            column_space,
-            padding,
-            text_style,
+        from zhenxun import ui
+        from zhenxun.ui.models.core import ImageCell, TextCell
+
+        widths = [_text_width(name) for name in column_name]
+        rows = []
+        for data in data_list:
+            row = []
+            for i, name in enumerate(column_name):
+                item = data[i] if i < len(data) else ""
+                if isinstance(item, tuple | list):
+                    image, width, height = item
+                    row.append(
+                        ImageCell(src=_image_src(image), width=width, height=height)
+                    )
+                    widths[i] = max(widths[i], width)
+                    continue
+                text = "-" if item is None else str(item)
+                color = text_style(name, text).font_color if text_style else None
+                if isinstance(color, tuple):
+                    color = None if color == (0, 0, 0) else f"rgb{color}"
+                row.append(TextCell(content=text, color=color))
+                widths[i] = max(widths[i], _text_width(text))
+            rows.append(row)
+        page = ui.table(head_text, str(tip_text) if tip_text else None)
+        page.set_headers(column_name).add_rows(rows)
+        width = sum(min(w, 300) + 24 for w in widths) + 130
+        content = await ui.render(
+            page, viewport={"width": min(max(width, 640), 1200), "height": 10}
         )
-        await table.circle_corner()
-        table_bk = BuildImage(
-            max(table.width, min_width) + 100, table.height + 50, "#EAEDF2"
-        )
-        await table_bk.paste(table, center_type="center")
-        height = table_bk.height + 200
-        background = BuildImage(table_bk.width, height, (255, 255, 255), font_size=50)
-        await background.paste(table_bk, (0, 200))
-        await background.text((0, 50), head_text, "#334762", center_type="width")
-        if tip_text:
-            text_image = await BuildImage.build_text_image(tip_text, size=22)
-            await background.paste(text_image, (0, 110), center_type="width")
-        return background
+        return BuildImage.open(content)
 
     @classmethod
     async def table(

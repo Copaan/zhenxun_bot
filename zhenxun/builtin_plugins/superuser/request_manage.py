@@ -1,4 +1,4 @@
-from io import BytesIO
+import asyncio
 
 from arclet.alconna import Args, Option
 from arclet.alconna.typing import CommandMeta
@@ -19,16 +19,15 @@ from nonebot_plugin_alconna import (
 from nonebot_plugin_alconna.uniseg.tools import reply_fetch
 from nonebot_plugin_uninfo import Uninfo
 
+from zhenxun import ui
 from zhenxun.configs.config import BotConfig
-from zhenxun.configs.path_config import IMAGE_PATH
 from zhenxun.configs.utils import PluginExtraData
 from zhenxun.models.fg_request import FgRequest
+from zhenxun.services.avatar_service import avatar_service
 from zhenxun.services.log import logger
 from zhenxun.utils.enum import PluginType, RequestHandleType, RequestType
 from zhenxun.utils.exception import NotFoundError, RequestHandledError
-from zhenxun.utils.image_utils import BuildImage
 from zhenxun.utils.message import MessageUtils
-from zhenxun.utils.utils import get_user_avatar
 
 usage = """
 查看请求
@@ -52,6 +51,13 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "请求与黑名单": [
+                ("待办请求", "查看请求"),
+                ("同意请求", "同意请求 〈编号〉"),
+                ("拒绝请求", "拒绝请求 〈编号〉"),
+            ]
+        },
     ).to_dict(),
 )
 
@@ -207,6 +213,28 @@ async def _(
             logger.warning("通知邀请人失败", session=req.user_id, e=e)
 
 
+async def _request_row(req: FgRequest) -> dict:
+    """整理一条待处理请求的展示内容
+
+    参数:
+        req: 好友或群组请求
+
+    返回:
+        dict: 模板数据
+    """
+    avatar = await avatar_service.get_avatar_path(req.platform, req.user_id)
+    is_group = req.request_type == RequestType.GROUP
+    return {
+        "id": req.id,
+        "name": req.nickname,
+        "avatar": avatar.as_uri() if avatar else "",
+        "platform": req.platform,
+        "user_id": req.user_id,
+        "label": "群组" if is_group else "留言",
+        "text": req.group_id if is_group else req.comment,
+    }
+
+
 @_read_matcher.handle()
 async def _(
     session: Uninfo,
@@ -214,93 +242,24 @@ async def _(
     is_friend: Query[bool] = AlconnaQuery("friend.value", False),
     is_group: Query[bool] = AlconnaQuery("group.value", False),
 ):
-    if all_request := await FgRequest.filter(handle_type__isnull=True).all():
-        req_list = list(all_request)
-        req_list.reverse()
-        friend_req: list[FgRequest] = []
-        group_req: list[FgRequest] = []
-        for req in req_list:
-            if req.request_type == RequestType.FRIEND:
-                friend_req.append(req)
-            else:
-                group_req.append(req)
-        if is_friend.result:
-            group_req = []
-        elif is_group.result:
-            friend_req = []
-        req_image_list: list[BuildImage] = []
-        for i, req_list in enumerate([friend_req, group_req]):
-            img_list = []
-            for req in req_list:
-                content = await get_user_avatar(req.user_id)
-                ava_img = BuildImage(
-                    80, 80, background=BytesIO(content) if content else None
-                )
-                await ava_img.circle()
-                handle_img = BuildImage(
-                    130, 32, font_size=15, color="#EEEFF4", font="HYWenHei-85W.ttf"
-                )
-                await handle_img.text((0, 0), "同意/拒绝/忽略", center_type="center")
-                await handle_img.circle_corner(10)
-                background = BuildImage(500, 100, font_size=22, color=(255, 255, 255))
-                await background.paste(ava_img, (55, 0), center_type="height")
-                if session.platform and session.platform != "unknown":
-                    platform_icon = BuildImage(
-                        30,
-                        30,
-                        background=IMAGE_PATH / "_icon" / f"{session.platform}.png",
-                    )
-                    await background.paste(platform_icon, (46, 10))
-                await background.text((150, 12), req.nickname)
-                if i == 0:
-                    comment_img = await BuildImage.build_text_image(
-                        f"对方留言：{req.comment}", size=15, font_color=(140, 140, 143)
-                    )
-                else:
-                    comment_img = await BuildImage.build_text_image(
-                        f"群组：{req.group_id}", size=15, font_color=(140, 140, 143)
-                    )
-                await background.paste(comment_img, (150, 65))
-                tag = await BuildImage.build_text_image(
-                    f"{req.platform}",
-                    size=13,
-                    color=(0, 167, 250),
-                    font="HYWenHei-85W.ttf",
-                    font_color=(255, 255, 255),
-                    padding=(1, 6, 1, 6),
-                )
-                await tag.circle_corner(5)
-                await background.paste(tag, (150, 42))
-                await background.paste(handle_img, (360, 35))
-                _id_img = BuildImage(
-                    32, 32, font_size=15, color="#EEEFF4", font="HYWenHei-85W.ttf"
-                )
-                await _id_img.text((0, 0), f"{req.id}", center_type="center")
-                await _id_img.circle_corner(10)
-                await background.paste(_id_img, (10, 0), center_type="height")
-                img_list.append(background)
-            if img_list:
-                A = await BuildImage.auto_paste(img_list, 1)
-                result_image = BuildImage(
-                    A.width, A.height + 30, color=(255, 255, 255), font_size=20
-                )
-                await result_image.paste(A, (0, 30))
-                _type_text = "好友请求" if i == 0 else "群组请求"
-                await result_image.text((15, 13), _type_text, fill=(140, 140, 143))
-                req_image_list.append(result_image)
-        if not req_image_list:
-            await MessageUtils.build_message("没有任何请求喔...").finish(reply_to=True)
-        if len(req_image_list) == 1:
-            await MessageUtils.build_message(req_image_list[0]).finish()
-        width = sum(img.width for img in req_image_list)
-        height = max(img.height for img in req_image_list)
-        background = BuildImage(width, height)
-        await background.paste(req_image_list[0])
-        await req_image_list[1].line((0, 10, 1, req_image_list[1].height - 10), width=1)
-        await background.paste(req_image_list[1], (req_image_list[1].width, 0))
-        logger.info("查看请求", arparma.header_result, session=session)
-        await MessageUtils.build_message(background).finish()
-    await MessageUtils.build_message("没有任何请求喔...").finish(reply_to=True)
+    requests = await FgRequest.filter(handle_type__isnull=True).order_by("-id")
+    sections = []
+    for title, request_type, hidden in (
+        ("好友请求", RequestType.FRIEND, is_group.result and not is_friend.result),
+        ("群组请求", RequestType.GROUP, is_friend.result),
+    ):
+        rows = [req for req in requests if req.request_type == request_type]
+        if rows and not hidden:
+            sections.append(
+                {"title": title, "rows": await asyncio.gather(*map(_request_row, rows))}
+            )
+    if not sections:
+        await MessageUtils.build_message("没有任何请求喔...").finish(reply_to=True)
+    image = await ui.render_template(
+        "pages/builtin/request_list", data={"sections": sections}
+    )
+    logger.info("查看请求", arparma.header_result, session=session)
+    await MessageUtils.build_message(image).finish()
 
 
 @_clear_matcher.handle()

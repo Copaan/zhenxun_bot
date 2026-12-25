@@ -22,7 +22,14 @@ __plugin_meta__ = PluginMetadata(
     重启
     """.strip(),
     extra=PluginExtraData(
-        author="HibiKier", version="0.1", plugin_type=PluginType.SUPERUSER
+        author="HibiKier",
+        version="0.1",
+        plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "系统维护": [
+                ("重启服务", "重启"),
+            ]
+        },
     ).to_dict(),
 )
 

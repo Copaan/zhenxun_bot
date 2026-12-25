@@ -516,6 +516,8 @@ class BuildImage:
             img_format = self.markImg.format.upper() if self.markImg.format else "PNG"
             if img_format == "GIF":
                 self.markImg.save(buf, format="GIF", save_all=True, loop=0)
+            elif img_format == "JPEG" and self.markImg.mode == "RGB":
+                self.markImg.save(buf, format="JPEG", quality=92)
             else:
                 self.markImg.save(buf, format="PNG")
             return buf.getvalue()

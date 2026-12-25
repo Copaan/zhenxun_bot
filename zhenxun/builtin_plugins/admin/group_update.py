@@ -22,6 +22,16 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPER_AND_ADMIN,
+        admin_guide={
+            "群资料同步": [
+                ("群组资料", "更新群组信息", "仅 OneBot 协议端"),
+            ]
+        },
+        superuser_guide={
+            "资料与资产": [
+                ("群组资料", "更新群组信息"),
+            ]
+        },
         admin_level=1,
     ).to_dict(),
 )

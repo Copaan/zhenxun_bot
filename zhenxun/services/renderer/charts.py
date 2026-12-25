@@ -73,8 +73,8 @@ def _num(value: Any) -> float:
 
 def _fmt(value: float) -> str:
     if float(value).is_integer():
-        return str(int(value))
-    return f"{value:.2f}".rstrip("0").rstrip(".")
+        return f"{int(value):,}"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
 
 
 def _size(value: Any, total: float, default: float) -> float:
@@ -165,7 +165,8 @@ class _Svg:
         """添加文字，x 按 anchor 对齐，y 为文字中线"""
         style = style or {}
         size = _num(style.get("fontSize")) or 12
-        box = min(_text_width(str(text), size) * 1.3 + 8, self.width)
+        room = {"start": self.width - x, "end": x}.get(anchor, self.width)
+        box = min(_text_width(str(text), size) * 1.3 + 8, max(room, size))
         left = {"start": x, "end": x - box}.get(anchor, x - box / 2)
         left = min(max(left, 0), self.width - box)
         align = {"start": "left", "end": "right"}.get(anchor, "center")
@@ -182,7 +183,11 @@ class _Svg:
         if rotate:
             origin = {"start": "0%", "end": "100%"}.get(anchor, "50%")
             css += f"transform:rotate({-rotate:g}deg);transform-origin:{origin} 50%;"
-        self.texts.append(f'<span style="{escape(css)}">{escape(str(text))}</span>')
+        content = escape(str(text))
+        if back := style.get("backgroundColor"):
+            back_css = f"padding:0 5px;border-radius:8px;background:{back}"
+            content = f'<span style="{escape(back_css)}">{content}</span>'
+        self.texts.append(f'<span style="{escape(css)}">{content}</span>')
 
     def build(self) -> Markup:
         defs = f"<defs>{''.join(self.defs)}</defs>" if self.defs else ""
@@ -220,10 +225,14 @@ def _label(series: dict) -> dict:
     return label
 
 
-def _label_text(label: dict, name: Any, value: float) -> str:
+def _label_text(label: dict, name: Any, value: float, percent: float = 0) -> str:
     formatter = label.get("formatter")
     if isinstance(formatter, str):
-        return formatter.replace("{c}", _fmt(value)).replace("{b}", str(name))
+        return (
+            formatter.replace("{c}", _fmt(value))
+            .replace("{d}", _fmt(round(percent, 1)))
+            .replace("{b}", str(name))
+        )
     return _fmt(value)
 
 
@@ -253,22 +262,41 @@ def _title(svg: _Svg, option: dict) -> float:
     return top + size + 12
 
 
-def _legend(svg: _Svg, names: list[str], colors: list[str], top: float) -> float:
-    """在顶部横向绘制图例
+def _ink(option: dict) -> str:
+    """图例与饼图标签的文字颜色，取 option.textStyle.color"""
+    return str((option.get("textStyle") or {}).get("color") or "#333")
+
+
+def _legend(
+    svg: _Svg, option: dict, names: list[str], colors: list[str], top: float
+) -> float:
+    """在顶部横向绘制图例，一行放不下时换行，legend.show 为 False 时不绘制
 
     返回:
         float: 图例底部位置
     """
-    widths = [_text_width(name, 12) + 34 for name in names]
-    x = (svg.width - sum(widths)) / 2
-    for name, color, width in zip(names, colors, widths):
-        svg.items.append(
-            f'<rect x="{x:.1f}" y="{top + 3:.1f}" width="25" height="14" rx="3" '
-            f'fill="{color}"/>'
-        )
-        svg.text(x + 30, top + 10, name, {"color": "#333"}, "start")
-        x += width
-    return top + 28
+    legend = _one(option.get("legend"))
+    if not legend.get("show", True):
+        return top
+    style = {"color": _ink(option), "fontSize": 12, **(legend.get("textStyle") or {})}
+    size = _num(style["fontSize"]) or 12
+    lines: list[list[tuple[str, str, float]]] = [[]]
+    for index, name in enumerate(names):
+        width = _text_width(name, size) + size + 24
+        if lines[-1] and sum(i[2] for i in lines[-1]) + width > svg.width:
+            lines.append([])
+        lines[-1].append((name, colors[index % len(colors)], width))
+    for line in lines:
+        x = (svg.width - sum(i[2] for i in line)) / 2
+        for name, color, width in line:
+            svg.items.append(
+                f'<rect x="{x:.1f}" y="{top + size * 0.25:.1f}" width="{size:g}" '
+                f'height="{size:g}" rx="{size * 0.35:.1f}" fill="{color}"/>'
+            )
+            svg.text(x + size + 6, top + size * 0.75, name, style, "start")
+            x += width
+        top += size * 1.7
+    return top + 8
 
 
 def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
@@ -282,7 +310,7 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
     colors = [str(c) for c in option.get("color") or PALETTE]
     names = [str(s.get("name") or "") for s in series]
     if len(series) > 1 and all(names):
-        top = _legend(svg, names, colors, top)
+        top = _legend(svg, option, names, colors, top)
 
     values = [_num(v) for s in series for v in s.get("data") or []] or [0]
     ticks = _nice_ticks(min(0, *values), max(0, *values))
@@ -332,6 +360,8 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
         return x0 + band * (index + 0.5)
 
     if val_show:
+        split = (val_axis.get("splitLine") or {}).get("lineStyle") or {}
+        split_color = split.get("color") or SPLIT_COLOR
         for tick in ticks:
             p = val_pos(tick)
             line = (
@@ -339,7 +369,7 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
                 if horizontal
                 else f'x1="{x0:.1f}" y1="{p:.1f}" x2="{x1:.1f}" y2="{p:.1f}"'
             )
-            svg.items.append(f'<line {line} stroke="{SPLIT_COLOR}" stroke-width="1"/>')
+            svg.items.append(f'<line {line} stroke="{split_color}" stroke-width="1"/>')
             if horizontal:
                 svg.text(p, y1 + val_size / 2 + 8, _fmt(tick), val_style)
             else:
@@ -351,11 +381,18 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
             if horizontal
             else f'x1="{x0:.1f}" y1="{base:.1f}" x2="{x1:.1f}" y2="{base:.1f}"'
         )
-        line_style = (cat_axis.get("axisLine") or {}).get("show", True)
-        if line_style:
-            svg.items.append(f'<line {line} stroke="{AXIS_COLOR}" stroke-width="1"/>')
+        axis_line = cat_axis.get("axisLine") or {}
+        if axis_line.get("show", True):
+            color = (axis_line.get("lineStyle") or {}).get("color") or AXIS_COLOR
+            svg.items.append(f'<line {line} stroke="{color}" stroke-width="1"/>')
         rotate = _num(cat_style.get("rotate"))
+        step = 1
+        if not horizontal and not rotate:
+            longest = max(_text_width(t, cat_size) for t in cat_texts)
+            step = max(math.ceil((longest + 8) / band), 1)
         for index, text in enumerate(cat_texts):
+            if index % step:
+                continue
             p = cat_pos(index)
             if horizontal:
                 svg.text(x0 - 8, p, text, cat_style, "end")
@@ -443,20 +480,55 @@ def _cartesian(svg: _Svg, option: dict, series: list[dict], top: float):
                 f'L{points[0][0]:.1f},{zero:.1f}Z" fill="{fill}" '
                 f'fill-opacity="{opacity:g}"/>'
             )
+        line_width = _num(line_style.get("width", 2))
         svg.items.append(
             f'<path d="{path}" fill="none" stroke="{stroke}" '
-            f'stroke-width="{_num(line_style.get("width", 2)):g}"/>'
+            f'stroke-width="{line_width:g}" stroke-linejoin="round"/>'
         )
         dot = svg.paint(item_style.get("color"), stroke)
-        for (px, py), value in zip(points, data):
+        radius = line_width + 1
+        for i, ((px, py), value) in enumerate(zip(points, data)):
             svg.items.append(
-                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3" fill="#fff" '
-                f'stroke="{dot}" stroke-width="1.5"/>'
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="{radius:g}" fill="#fff" '
+                f'stroke="{dot}" stroke-width="{line_width * 0.7:g}"/>'
             )
             if label.get("show"):
                 style = {"color": AXIS_COLOR, "fontSize": 12, **label}
                 size = _num(style["fontSize"]) or 12
-                svg.text(px, py - size / 2 - 6, _fmt(value), style)
+                x, y, anchor = _line_label(points, i, size, _fmt(value), y1, band)
+                svg.text(x, y, _fmt(value), style, anchor)
+
+
+def _line_label(
+    points: list[tuple[float, float]],
+    index: int,
+    size: float,
+    text: str,
+    bottom: float,
+    band: float,
+) -> tuple[float, float, str]:
+    """折线数值的位置，低谷放在点下方，首尾低点放在外侧，其余放在上方
+
+    参数:
+        points: 折线上的点
+        index: 当前点下标
+        size: 字号
+        text: 数值文字
+        bottom: 绘图区底部
+        band: 每个类目的宽度
+
+    返回:
+        tuple[float, float, str]: 横坐标、文字中线、对齐方式
+    """
+    x, y = points[index]
+    gap = size * 0.7 + 8
+    near = points[max(index - 1, 0) : index] + points[index + 1 : index + 2]
+    if near and all(other[1] < y - size for other in near):
+        if y + gap + size * 0.7 < bottom:
+            return x, y + gap, "middle"
+        if len(near) == 1 and _text_width(text, size) + 24 < band / 2:
+            return (x - 12, y, "end") if index == 0 else (x + 12, y, "start")
+    return x, y - gap, "middle"
 
 
 def _polar(cx: float, cy: float, radius: float, angle: float) -> tuple[float, float]:
@@ -475,7 +547,7 @@ def _pie(svg: _Svg, option: dict, item: dict, top: float):
         for i, d in enumerate(data)
     ]
     if names and all(names):
-        top = _legend(svg, names, colors, top)
+        top = _legend(svg, option, names, colors, top)
     center = item.get("center") or ["50%", "50%"]
     cx = _size(center[0], svg.width, svg.width / 2)
     cy = top + _size(center[1], svg.height - top, (svg.height - top) / 2)
@@ -485,6 +557,12 @@ def _pie(svg: _Svg, option: dict, item: dict, top: float):
     r_out = _size(outer, space, space * 0.75)
     r_in = _size(inner, space, 0)
     total = sum(max(_num(d), 0) for d in data) or 1
+    label = {"color": _ink(option), "fontSize": 12, "formatter": "{b}", **_label(item)}
+    border = item.get("itemStyle") or {}
+    edge = escape(str(border.get("borderColor") or "#fff"))
+    edge_width = _num(border.get("borderWidth", 1))
+    size = _num(label["fontSize"]) or 12
+    sides: dict[bool, list[tuple[float, float, str, str]]] = {True: [], False: []}
     angle = 0.0
     for d, name, color in zip(data, names, colors):
         sweep = max(_num(d), 0) / total * math.tau
@@ -508,25 +586,44 @@ def _pie(svg: _Svg, option: dict, item: dict, top: float):
         else:
             path += f"L{cx:.1f},{cy:.1f}Z"
         svg.items.append(
-            f'<path d="{path}" fill="{color}" stroke="#fff" stroke-width="1"/>'
+            f'<path d="{path}" fill="{color}" stroke="{edge}" '
+            f'stroke-width="{edge_width:g}"/>'
         )
         middle = angle + sweep / 2
-        sx, sy = _polar(cx, cy, r_out, middle)
-        ex, ey = _polar(cx, cy, r_out + 16, middle)
-        right = math.sin(middle) >= 0
-        tx = ex + (16 if right else -16)
-        svg.items.append(
-            f'<path d="M{sx:.1f},{sy:.1f}L{ex:.1f},{ey:.1f}L{tx:.1f},{ey:.1f}" '
-            f'fill="none" stroke="{color}" stroke-width="1"/>'
-        )
-        svg.text(
-            tx + (4 if right else -4),
-            ey,
-            name,
-            {"color": "#333", "fontSize": 12},
-            "start" if right else "end",
+        value = _num(d)
+        text = _label_text(label, name, value, value / total * 100)
+        sides[math.sin(middle) >= 0].append(
+            (_polar(cx, cy, r_out + 12, middle)[1], middle, text, color)
         )
         angle += sweep
+    line, ring = size * 1.35, r_out + 12
+    for right, labels in sides.items():
+        labels.sort()
+        ys: list[float] = []
+        for y, *_ in labels:
+            ys.append(max(y, ys[-1] + line) if ys else y)
+        # 往下挤出画布时整体从底部往上排
+        limit = svg.height - line / 2
+        for i in range(len(ys) - 1, -1, -1):
+            ys[i] = min(ys[i], limit)
+            limit = ys[i] - line
+        for ey, (_, middle, text, color) in zip(ys, labels):
+            # 引线沿圆环外侧绕到文字旁边，不穿过扇区
+            turn = math.acos(min(max((cy - ey) / ring, -1), 1))
+            turn = turn if right else math.tau - turn
+            sx, sy = _polar(cx, cy, r_out, middle)
+            mx, my = _polar(cx, cy, ring, middle)
+            ex, y = _polar(cx, cy, ring, turn)
+            tx = ex + (14 if right else -14)
+            svg.items.append(
+                f'<path d="M{sx:.1f},{sy:.1f}L{mx:.1f},{my:.1f}'
+                f"A{ring:.1f},{ring:.1f} 0 0 {int(turn > middle)} {ex:.1f},{y:.1f}"
+                f'L{tx:.1f},{ey:.1f}" fill="none" stroke="{color}" '
+                f'stroke-width="2"/>'
+            )
+            side = ("start", 5) if right else ("end", -5)
+            text = _truncate(text, size, (svg.width - tx if right else tx) - 5)
+            svg.text(tx + side[1], ey, text, label, side[0])
 
 
 def _radar(svg: _Svg, option: dict, series: list[dict], top: float):
@@ -543,7 +640,7 @@ def _radar(svg: _Svg, option: dict, series: list[dict], top: float):
     ]
     names = [str(entry.get("name") or "") for entry, _ in entries]
     if len(entries) > 1 and all(names):
-        top = _legend(svg, names, colors, top)
+        top = _legend(svg, option, names, colors, top)
     maxima = []
     for index, indicator in enumerate(indicators):
         found = [
@@ -553,8 +650,10 @@ def _radar(svg: _Svg, option: dict, series: list[dict], top: float):
         ]
         maxima.append(_num(indicator.get("max")) or max([*found, 1]))
     cx, cy = svg.width / 2, top + (svg.height - top) / 2
-    radius = min(svg.width, svg.height - top) / 2 * 0.65
+    radius = min(svg.width, svg.height - top) / 2 * 0.75
     step = math.tau / len(indicators)
+    grid = (radar.get("splitLine") or {}).get("lineStyle") or {}
+    grid_color = grid.get("color") or "#ccc"
     name_style = {"color": AXIS_COLOR, "fontSize": 12}
     name_style.update((radar.get("name") or {}).get("textStyle") or {})
     name_style.update(radar.get("axisName") or {})
@@ -564,13 +663,14 @@ def _radar(svg: _Svg, option: dict, series: list[dict], top: float):
             for i in range(len(indicators))
         )
         svg.items.append(
-            f'<polygon points="{points}" fill="none" stroke="#ccc" stroke-width="1"/>'
+            f'<polygon points="{points}" fill="none" '
+            f'stroke="{grid_color}" stroke-width="1"/>'
         )
     for i, indicator in enumerate(indicators):
         ex, ey = _polar(cx, cy, radius, step * i)
         svg.items.append(
             f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
-            f'stroke="#ccc" stroke-width="1"/>'
+            f'stroke="{grid_color}" stroke-width="1"/>'
         )
         lx, ly = _polar(cx, cy, radius + 16, step * i)
         sin = math.sin(step * i)

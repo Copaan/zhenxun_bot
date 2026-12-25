@@ -55,6 +55,14 @@ __plugin_meta__ = PluginMetadata(
         version="0.1",
         required_platform_capabilities={"scoped_management"},
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "群组管理": [
+                ("修改等级", "修改群等级 〈等级〉 〈群号〉"),
+                ("加白名单", "添加群白名单 〈群号〉"),
+                ("移出名单", "删除群白名单 〈群号〉"),
+                ("详细用法", "帮助 {plugin}"),
+            ]
+        },
     ).to_dict(),
 )
 

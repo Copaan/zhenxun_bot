@@ -290,6 +290,10 @@ class PluginExtraData(BaseModel):
     """技能被动"""
     superuser_help: str | None = None
     """超级用户帮助"""
+    admin_guide: dict[str, list[tuple[str, str, str]]] = Field(default_factory=dict)
+    """群管速查：主题 -> (操作、指令、说明)。未声明时使用插件详情入口。"""
+    superuser_guide: dict[str, list[tuple[str, str]]] = Field(default_factory=dict)
+    """超级用户速查：主题 -> (操作、指令)。不参与命令注册和权限判断。"""
     aliases: set[str] = Field(default_factory=set)
     """额外名称"""
     sql_list: list[str] | None = None

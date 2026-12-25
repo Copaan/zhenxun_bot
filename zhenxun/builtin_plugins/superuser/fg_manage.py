@@ -21,6 +21,11 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "账号与群组": [
+                ("查看群组", "群组列表"),
+            ]
+        },
     ).to_dict(),
 )
 

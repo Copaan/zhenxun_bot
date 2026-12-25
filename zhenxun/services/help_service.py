@@ -1,6 +1,5 @@
 from collections import defaultdict
 import contextlib
-from datetime import datetime
 from functools import cache
 import math
 import re
@@ -13,8 +12,10 @@ from pydantic import BaseModel, ConfigDict
 from zhenxun import ui
 from zhenxun.configs.config import BotConfig, Config
 from zhenxun.configs.path_config import FONT_PATH
+from zhenxun.configs.utils import PluginExtraData
 from zhenxun.models.plugin_info import PluginInfo
 from zhenxun.models.task_info import TaskInfo
+from zhenxun.services.renderer.night import is_night_mode
 from zhenxun.services.renderer.result_cache import RenderResultMemoryCache
 from zhenxun.ui.models import (
     HelpBlock,
@@ -40,31 +41,10 @@ class PluginData(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
 
-def is_night_mode(now: datetime | None = None) -> bool:
-    """判断帮助、插件商店等图片是否使用夜间配色
-
-    参数:
-        now: 判断用的时间，默认为当前时间
-
-    返回:
-        bool: 开启了自动切换且处于夜间时段时为 True
-    """
-    if not Config.get_config("help", "AUTO_NIGHT_MODE", True):
-        return False
-    start, end = 19, 7
-    hours = str(Config.get_config("help", "NIGHT_HOURS", "19-7"))
-    with contextlib.suppress(ValueError):
-        start, end = (int(value) % 24 for value in hours.split("-"))
-    hour = (now or datetime.now()).hour
-    if start > end:
-        return hour >= start or hour < end
-    return start <= hour < end
-
-
 async def _get_plugins_by_types(plugin_types: list[PluginType]) -> list[PluginData]:
     """根据指定的插件类型列表获取插件数据"""
     plugin_list = await PluginInfo.get_plugins(
-        load_status=None,
+        load_status=True,
         filter_parent=False,
         plugin_type__in=plugin_types,
     )
@@ -76,27 +56,24 @@ async def _get_plugins_by_types(plugin_types: list[PluginType]) -> list[PluginDa
     return data_list
 
 
-async def _get_task_category() -> dict:
-    """获取被动技能帮助类别"""
-    task_items = []
-    if task_list := await TaskInfo.get_tasks(load_status=True):
-        task_names = "\n".join([task.name for task in task_list])
-        task_items.append(
-            {
-                "name": "被动技能",
-                "description": "控制群组中的被动技能状态",
-                "usage": "通过 开启/关闭群被动 来控制群被动\n"
-                + " 示例：开启/关闭群被动早晚安\n 示例：开启/关闭全部群被动"
-                + " \n ---------- \n "
-                + task_names,
-            }
-        )
-
-    return {
-        "title": "被动技能管理",
-        "icon_svg_path": "M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z",
-        "items": task_items,
-    }
+def _build_guide(
+    plugins: list[PluginData], superuser: bool, nickname: str
+) -> dict[str, list[HelpItem]]:
+    """汇总当前角色的插件速查项，完整帮助仍由原插件元数据提供。"""
+    guide: dict[str, list[HelpItem]] = defaultdict(list)
+    for data in plugins:
+        plugin = data.plugin
+        extra = PluginExtraData.from_extra(data.metadata.extra, plugin.module)
+        topics = extra.superuser_guide if superuser else extra.admin_guide
+        for title, rows in topics.items():
+            for action, command, *notes in rows:
+                usage = command.replace("{bot}", nickname).replace(
+                    "{plugin}", plugin.name
+                )
+                guide[title].append(
+                    HelpItem(name=action, usage=usage, description="".join(notes))
+                )
+    return dict(guide)
 
 
 _COLUMNS = 3
@@ -269,6 +246,7 @@ async def create_plugin_help_image(
         menu_type = data.plugin.menu_type or "功能"
         grouped_plugins[menu_type].append(
             HelpItem(
+                plugin_id=data.plugin.id,
                 name=data.plugin.name,
                 description=format_usage_for_markdown(data.metadata.description),
                 usage=format_usage_for_markdown(data.metadata.usage),
@@ -287,20 +265,30 @@ async def create_plugin_help_image(
             )
         )
 
-    task_category_data = await _get_task_category()
-    if task_category_data["items"]:
-        task_items = [HelpItem(**item) for item in task_category_data["items"]]
+    task_names = [task.name for task in await TaskInfo.get_tasks(load_status=True)]
+    if task_names:
         categories.append(
             HelpCategory(
-                title=task_category_data["title"],
-                icon_svg_path=task_category_data["icon_svg_path"],
-                items=task_items,
+                title="被动技能管理",
+                icon_svg_path="M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z",
+                items=[
+                    HelpItem(
+                        name="被动技能",
+                        description="控制群组中的被动技能状态",
+                        usage="开启被动 / 关闭被动 〈被动名〉\n\n---\n\n"
+                        + "  \n".join(task_names),
+                    )
+                ],
             )
         )
 
-    # 直接实例化 Data Model
+    superuser = PluginType.SUPERUSER in plugin_types
+    nickname = BotConfig.self_nickname or "真寻"
     page_data = PluginHelpPageData(
-        bot_nickname=BotConfig.self_nickname,
+        bot_nickname=nickname,
+        style_name="super" if superuser else "group",
+        guide=_build_guide(plugins_data, superuser, nickname),
+        task_names=task_names,
         page_title=page_title,
         categories=categories,
         sections=_layout(categories),

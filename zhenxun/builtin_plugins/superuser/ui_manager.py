@@ -31,6 +31,13 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "配置与主题": [
+                ("主题列表", "主题列表"),
+                ("切换主题", "切换主题 〈主题名〉"),
+                ("刷新资源", "重载主题"),
+            ]
+        },
         configs=[
             RegisterConfig(
                 module="UI",

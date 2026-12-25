@@ -44,6 +44,16 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.2",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "插件商店": [
+                ("浏览商店", "插件商店"),
+                ("查找插件", "搜索插件 〈关键词〉"),
+                ("安装插件", "添加插件 〈插件名〉"),
+                ("更新插件", "更新插件 〈编号〉"),
+                ("批量更新", "更新全部插件"),
+                ("卸载插件", "移除插件 〈编号〉"),
+            ]
+        },
     ).to_dict(),
 )
 

@@ -20,6 +20,11 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.ADMIN,
+        admin_guide={
+            "功能与被动": [
+                ("查看功能", "@{bot} 帮助", "查看功能名称与状态"),
+            ]
+        },
         admin_level=1,
         introduction="""这是 群主/群管理 的帮助列表，里面记录了群组内开关功能的
         方法帮助以及群管特权方法，建议首次时在群组中发送 '管理员帮助' 查看""",
@@ -35,7 +40,7 @@ async def build_html_help() -> bytes:
     """构建管理员帮助图片"""
     return await create_plugin_help_image(
         plugin_types=[PluginType.ADMIN, PluginType.SUPER_AND_ADMIN],
-        page_title="群管理员帮助手册",
+        page_title="群管理员手册",
     )
 
 

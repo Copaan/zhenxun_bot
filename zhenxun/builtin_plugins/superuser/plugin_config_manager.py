@@ -72,6 +72,13 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="1.0",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "配置与主题": [
+                ("可配插件", "pconf list"),
+                ("查看配置", "pconf list -p 〈插件名〉"),
+                ("详细用法", "帮助 {plugin}"),
+            ]
+        },
         configs=[
             RegisterConfig(
                 module="plugin_config_manager",
@@ -251,7 +258,7 @@ async def handle_list(arp: Arparma, bot: Bot, event: Event):
             )
             table.set_headers(headers).add_rows(rows)
 
-            viewport_width = 300 + len(config_keys) * 280
+            viewport_width = min(300 + len(config_keys) * 280, 1200)
             img = await renderer_service.render(
                 table, viewport={"width": viewport_width, "height": 10}
             )

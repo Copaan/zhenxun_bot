@@ -28,6 +28,11 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.3",
         plugin_type=PluginType.SUPERUSER,
+        superuser_guide={
+            "系统维护": [
+                ("运行状态", "自检"),
+            ]
+        },
         configs=[
             RegisterConfig(
                 key="type",

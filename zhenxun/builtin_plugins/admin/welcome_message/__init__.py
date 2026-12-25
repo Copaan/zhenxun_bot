@@ -44,6 +44,14 @@ __plugin_meta__ = PluginMetadata(
         author="HibiKier",
         version="0.1",
         plugin_type=PluginType.ADMIN,
+        admin_guide={
+            "入群欢迎": [
+                ("添加欢迎语", "设置欢迎消息 〈内容〉", "支持文字和图片"),
+                ("提及新人", "设置欢迎消息 欢迎你 -at", "入群时自动 @ 新人"),
+                ("查看消息", "查看欢迎消息", "末尾加编号可查单条"),
+                ("删除消息", "删除欢迎消息 〈编号〉", "如：删除欢迎消息 2"),
+            ]
+        },
         admin_level=1,
     ).to_dict(),
 )

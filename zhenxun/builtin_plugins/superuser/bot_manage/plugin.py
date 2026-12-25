@@ -1,6 +1,7 @@
 from nonebot_plugin_alconna import AlconnaMatch, Match
 from nonebot_plugin_uninfo import Uninfo
 
+from zhenxun import ui
 from zhenxun.builtin_plugins.superuser.bot_manage.command import (
     bot_manage,
     detach_notice,
@@ -8,43 +9,13 @@ from zhenxun.builtin_plugins.superuser.bot_manage.command import (
 from zhenxun.models.bot_console import BotConsole
 from zhenxun.models.plugin_info import PluginInfo
 from zhenxun.services.log import logger
-from zhenxun.utils._build_image import BuildImage
-from zhenxun.utils._image_template import ImageTemplate, RowStyle
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.message import MessageUtils
-
-
-def task_row_style(column: str, text: str) -> RowStyle:
-    """被动技能文本风格
-
-    参数:
-        column: 表头
-        text: 文本内容
-
-    返回:
-        RowStyle: RowStyle
-    """
-    style = RowStyle()
-    if column in {"全局状态"}:
-        style.font_color = "#67C23A" if text == "开启" else "#F56C6C"
-    return style
 
 
 @bot_manage.assign("plugin.list")
 async def bot_plugin(session: Uninfo, bot_id: Match[str] = AlconnaMatch("bot_id")):
     logger.info("获取全部 bot 的所有可用插件", "bot_manage.plugin", session=session)
-    column_name = [
-        "ID",
-        "模块",
-        "名称",
-        "全局状态",
-        "禁用类型",
-        "加载状态",
-        "菜单分类",
-        "作者",
-        "版本",
-        "金币花费",
-    ]
     if bot_id.available:
         data_dict = {
             bot_id.result: await BotConsole.get_plugins(
@@ -58,33 +29,39 @@ async def bot_plugin(session: Uninfo, bot_id: Match[str] = AlconnaMatch("bot_id"
         filter_parent=False,
         plugin_type__not=PluginType.HIDDEN,
     )
-    img_list = []
-    for __bot_id, tk in data_dict.items():
-        column_data = [
-            [
-                plugin.id,
-                plugin.module,
-                plugin.name,
-                "开启" if plugin.module not in tk else "关闭",
-                plugin.block_type,
-                "SUCCESS" if plugin.load_status else "ERROR",
-                plugin.menu_type,
-                plugin.author,
-                plugin.version,
-                plugin.cost_gold,
-            ]
+    images = []
+    for account, blocked in data_dict.items():
+        rows = [
+            {
+                "id": plugin.id,
+                "name": plugin.name,
+                "module": plugin.module,
+                "type": plugin.menu_type,
+                "on": plugin.module not in blocked,
+                "block": plugin.block_type.value if plugin.block_type else "",
+                "loaded": plugin.load_status,
+                "author": plugin.author,
+                "version": plugin.version,
+                "gold": plugin.cost_gold,
+            }
             for plugin in db_plugin_list
         ]
-        img = await ImageTemplate.table_page(
-            f"{__bot_id}插件列表",
-            None,
-            column_name,
-            column_data,
-            text_style=task_row_style,
+        opened = sum(row["on"] for row in rows)
+        images.append(
+            await ui.render_template(
+                "pages/builtin/plugin_status",
+                data={
+                    "bot": account,
+                    "counts": [
+                        ("全部", len(rows)),
+                        ("开启", opened),
+                        ("关闭", len(rows) - opened),
+                    ],
+                    "rows": rows,
+                },
+            )
         )
-        img_list.append(img)
-    result = await BuildImage.auto_paste(img_list, 3)
-    await MessageUtils.build_message(result).finish()
+    await MessageUtils.build_message(images or "没有可用的 Bot...").finish()
 
 
 @bot_manage.assign("plugin.enable")

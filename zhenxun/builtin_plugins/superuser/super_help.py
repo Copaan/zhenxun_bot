@@ -28,7 +28,7 @@ async def build_html_help() -> bytes:
     """构建超级用户帮助图片"""
     return await create_plugin_help_image(
         plugin_types=[PluginType.SUPERUSER, PluginType.SUPER_AND_ADMIN],
-        page_title="超级用户帮助手册",
+        page_title="超级用户手册",
     )
 
 

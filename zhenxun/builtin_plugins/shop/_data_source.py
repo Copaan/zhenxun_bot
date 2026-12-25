@@ -33,6 +33,7 @@ from zhenxun.services.business_identity import (
     official_group_business_keys,
     resolve_business_identity,
 )
+from zhenxun.services.help_service import is_night_mode
 from zhenxun.services.hot_query_cache import get_group_user_ids, get_member_names
 from zhenxun.services.log import logger
 from zhenxun.ui.models import ImageCell, TextCell
@@ -40,7 +41,7 @@ from zhenxun.utils.enum import GoldHandle, PropHandle
 from zhenxun.utils.platform import PlatformUtils
 from zhenxun.utils.pydantic_compat import model_dump
 
-from .config import ICON_PATH, PLATFORM_PATH
+from .config import ICON_PATH
 
 
 class Goods(BaseModel):
@@ -136,7 +137,7 @@ async def gold_rank(session: Uninfo, group_id: str | None, num: int) -> bytes | 
     if not user_list:
         return "当前还没有人拥有金币哦..."
     own = await query.filter(user_id=own_key).values_list("gold", flat=True)
-    index = await query.filter(gold__gt=own[0]).count() + 1 if own else "-1（未统计）"
+    index = await query.filter(gold__gt=own[0]).count() + 1 if own else None
     user_id_list = [user[0] for user in user_list]
     friend_user = await FriendUser.filter(user_id__in=user_id_list).values_list(
         "user_id", "user_name"
@@ -144,42 +145,34 @@ async def gold_rank(session: Uninfo, group_id: str | None, num: int) -> bytes | 
     uid2name = {user[0]: user[1] for user in friend_user}
     if diff_id := set(user_id_list).difference(set(uid2name.keys())):
         uid2name.update(await get_member_names(diff_id))
-    column_name = ["排名", "-", "名称", "金币", "平台"]
-    data_list = []
+    rows = []
     platform = PlatformUtils.get_platform(session)
-    for i, user in enumerate(user_list):
-        # 身份层记录的是协议域 qq_client / qq_api，头像与图标按 qq 平台处理
-        user_platform = user[2] or platform
+    for user_id, gold, user_platform in user_list:
+        # 身份层记录的是协议域 qq_client / qq_api，头像按 qq 平台处理
+        user_platform = user_platform or platform
         avatar_path = await avatar_service.get_avatar_path(
-            "qq" if user_platform == "qq_client" else user_platform, user[0]
+            "qq" if user_platform == "qq_client" else user_platform, user_id
         )
-        if user_platform.startswith("qq"):
-            user_platform = "qq"
-        data_list.append(
-            [
-                TextCell(content=f"{i + 1}"),
-                ImageCell(
-                    src=avatar_path.as_uri() if avatar_path else "", shape="circle"
-                )
-                if avatar_path
-                else TextCell(content=""),
-                TextCell(content=uid2name.get(user[0]) or user[0]),
-                TextCell(content=str(user[1]), bold=True),
-                ImageCell(src=platform_path.resolve().as_uri())
-                if (platform_path := PLATFORM_PATH.get(user_platform))
-                else TextCell(content=""),
-            ]
+        rows.append(
+            {
+                "name": uid2name.get(user_id) or user_id,
+                "value": gold,
+                "avatar": avatar_path.as_uri() if avatar_path else "",
+            }
         )
-    if group_id:
-        title = "金币群组内排行"
-        tip = f"你的排名在本群第 {index} 位哦!"
-    else:
-        title = "金币全局排行"
-        tip = f"你的排名在全局第 {index} 位哦!"
-
-    table = ui.table(title, tip)
-    table.set_headers(column_name).add_rows(data_list)
-    return await ui.render(table)
+    return await ui.render_template(
+        "pages/builtin/gold_rank",
+        data={
+            "title": "金币群组内排行" if group_id else "金币全局排行",
+            "scope": "本群里" if group_id else "全局",
+            "own": index,
+            "rows": rows,
+            "night": is_night_mode(),
+        },
+        clip_selector=".wrapper",
+        clip_padding=0,
+        disable_animations=True,
+    )
 
 
 class ShopManage:
@@ -623,7 +616,7 @@ class ShopManage:
         table.set_headers(column_name).add_rows(table_rows)
         table.set_column_widths([70, 80, 150, 80, "auto"])
         table.set_column_alignments(["center", "center", "left", "center", "left"])
-        return await ui.render(table)
+        return await ui.render(table.with_style("yellow"))
 
     @classmethod
     async def my_cost(cls, user_id: str, platform: str | None = None) -> int:

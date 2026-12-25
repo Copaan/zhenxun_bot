@@ -175,7 +175,10 @@ class JinjaTemplateEngine:
             return html_fragment
 
         if not kwargs.get("frameless", False):
-            base_template = self.env.get_template("partials/_base.html")
+            is_core = str(component.template_name).startswith("components/")
+            base_template = self.env.get_template(
+                "partials/_component.html" if is_core else "partials/_base.html"
+            )
             page_context = {
                 "data": component,
                 "theme_css": theme_css_content,
@@ -213,7 +216,7 @@ class ComponentRenderStrategy(RenderStrategy):
 
         component_template_identifier = str(
             getattr(component, "template_path", None) or component.template_name
-        )
+        ).replace("\\", "/")
         variant = getattr(component, "variant", None)
         manifest_options = {}
         if manifest := await context.theme_manager.get_template_manifest(
@@ -224,6 +227,12 @@ class ComponentRenderStrategy(RenderStrategy):
         final_render_options = component_render_options.copy()
         final_render_options.update(manifest_options)
         final_render_options.update(context.render_options)
+        # 页面模板按固定宽度排版，调用方给的宽度不合适时会裁掉内容
+        if (
+            component_template_identifier.startswith("pages/")
+            and "viewport" in manifest_options
+        ):
+            final_render_options["viewport"] = manifest_options["viewport"]
 
         if getattr(component, "is_page", False):
             final_render_options["frameless"] = True
