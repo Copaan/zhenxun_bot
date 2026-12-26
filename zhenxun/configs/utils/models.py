@@ -178,7 +178,7 @@ class PluginSetting(BaseModel):
     default_status: bool = True
     """进群默认开关状态"""
     limit_superuser: bool = False
-    """是否限制超级用户"""
+    """是否仅限超级用户调用"""
     cost_gold: int = 0
     """调用插件花费金币"""
     impression: float = 0.0

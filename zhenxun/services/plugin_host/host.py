@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Collection
 from contextlib import AsyncExitStack
+from contextvars import Context
 from dataclasses import dataclass
 import importlib
 from importlib.util import find_spec
@@ -1406,7 +1407,8 @@ class PluginHost:
         if self._sync_task is not None and not self._sync_task.done():
             self._sync_again = True
             return
-        self._sync_task = asyncio.create_task(self._sync_later())
+        # 后台任务不能继承请求的事务连接、缓存发布状态或运行时变更所有权。
+        self._sync_task = Context().run(asyncio.create_task, self._sync_later())
 
     async def _sync_later(self) -> None:
         self._sync_again = True

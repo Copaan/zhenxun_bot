@@ -39,7 +39,7 @@ class UpdatePlugin(BaseModel):
     default_status: bool
     """是否默认开启"""
     limit_superuser: bool
-    """是否限制超级用户"""
+    """是否仅限超级用户调用"""
     level: int
     """等级"""
     cost_gold: int
@@ -77,7 +77,7 @@ class PluginInfo(BaseModel):
     default_status: bool
     """是否默认开启"""
     limit_superuser: bool
-    """是否限制超级用户"""
+    """是否仅限超级用户调用"""
     level: int
     """等级"""
     cost_gold: int

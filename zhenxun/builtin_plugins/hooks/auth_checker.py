@@ -335,7 +335,7 @@ async def _run_auth(
         await _check_ban(prep, matcher, session)
     if _check_policy(prep, event):
         return
-    if _AUTH_PDP.superuser_exempt(prep.snapshot):
+    if prep.snapshot.is_superuser:
         raise IsSuperuserException()
     bot_filter(session, context=prep.permission_context)
     if prep.profile.has_limit:

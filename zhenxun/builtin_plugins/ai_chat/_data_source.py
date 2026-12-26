@@ -177,15 +177,15 @@ class AIChatManager:
 
     @classmethod
     async def blocked(
-        cls, bot: Bot, group_id: str, user_id: str | None, *, event=None
+        cls, bot: Bot, group_id: str | None, user_id: str | None, *, event=None
     ) -> bool:
-        """群聊消息是否不应进入 AI 聊天：全局总开关关闭、群停用 AI 聊天、
-        插件在该群不可用，或用户、群被 ban（QQ 官方适配器不检查 ban）
+        """检查 AI 总开关、发起人所在场景的插件策略以及群聊停用与封禁。
 
         参数:
             bot: Bot
-            group_id: 群号
+            group_id: 群号，私聊为空
             user_id: 发送者，Bot 自己的发言为空
+            event: 交互消息事件，后台插话与 Bot 自身消息不继承用户权限
 
         返回:
             bool: 是否拦截
@@ -196,10 +196,26 @@ class AIChatManager:
             scoped_group_id,
             scoped_user_id,
         )
+        from zhenxun.services.scheduler.engine import _plugin_blocked
 
         from ._sessions import Conversations
 
         scope = PlatformUtils.get_platform_scope(bot)
+        is_superuser = False
+        if event is not None and user_id:
+            if scope == "qq_api":
+                from zhenxun.adapters.qq_official.context import official_superusers
+
+                is_superuser = user_id in await official_superusers(bot)
+            else:
+                is_superuser = PlatformUtils.is_superuser(bot, user_id)
+        context = SimpleNamespace(group_id=group_id, user_id=user_id)
+        if await _plugin_blocked(
+            PLUGIN_MODULE, bot, context, is_superuser=is_superuser
+        ):
+            return True
+        if not group_id:
+            return False
         scene = f"{MODULE}:{bot.self_id}:{scoped_group_id(group_id, scope)}"
         if event is not None and scope == "qq_api":
             address = ChatAddress.resolve(bot, event)
@@ -215,11 +231,6 @@ class AIChatManager:
                     scene, f"{MODULE}:{bot.self_id}:{legacy}", group_id
                 )
         if await Conversations.disabled(scene):
-            return True
-        from zhenxun.services.scheduler.engine import _plugin_blocked
-
-        context = SimpleNamespace(group_id=group_id, user_id=None)
-        if await _plugin_blocked(PLUGIN_MODULE, bot, context):
             return True
         if scope == "qq_api" or (user_id and user_id in bot.config.superusers):
             return False
@@ -1165,18 +1176,11 @@ class AIChatManager:
                 return parts[1:], persona
             return prepared.content, persona
 
+        actor_event = event if proactive is None else None
+
         async def check_delivery():
             try:
-                if not await cls.is_globally_enabled():
-                    blocked = True
-                elif group_id:
-                    blocked = await cls.blocked(bot, group_id, user_id)
-                else:
-                    from zhenxun.services.scheduler.engine import _plugin_blocked
-
-                    blocked = await _plugin_blocked(
-                        PLUGIN_MODULE, bot, SimpleNamespace(user_id=user_id)
-                    )
+                blocked = await cls.blocked(bot, group_id, user_id, event=actor_event)
                 if personal and not blocked:
                     from zhenxun.services.ai.utils.runtime import PermissionUtils
 
@@ -1207,9 +1211,7 @@ class AIChatManager:
             await Conversations.check(snapshot)
             if not turn.current:
                 raise asyncio.CancelledError("会话已重置")
-            if not await cls.is_globally_enabled():
-                raise asyncio.CancelledError("内置 AI 已停用")
-            if group_id and await cls.blocked(bot, group_id, user_id):
+            if await cls.blocked(bot, group_id, user_id, event=actor_event):
                 raise asyncio.CancelledError("当前会话已停用")
             if proactive is None and (
                 notice := await cls._check_quota(

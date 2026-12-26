@@ -33,7 +33,12 @@ async def sort_type() -> dict[str, list[PluginInfo]]:
 
 
 async def classify_plugin(
-    session: Uninfo, group_id: str | None, is_detail: bool, handle: Callable
+    session: Uninfo,
+    group_id: str | None,
+    is_detail: bool,
+    handle: Callable,
+    *,
+    is_superuser: bool = False,
 ) -> dict[str, list]:
     """对插件进行分类并判断状态
 
@@ -42,6 +47,7 @@ async def classify_plugin(
         group_id: 群组id
         is_detail: 是否详细帮助
         handle: 回调方法
+        is_superuser: 当前查看者是否为超级用户
 
     返回:
         dict[str, list[Item]]: 分类插件数据
@@ -58,9 +64,6 @@ async def classify_plugin(
     channel_id = getattr(getattr(session, "channel", None), "id", None)
     for menu, value in sort_data.items():
         for plugin in value:
-            if not classify.get(menu):
-                classify[menu] = []
-            item = handle(plugin, is_detail)
             reason = plugin_policy_service.availability(
                 plugin,
                 bot,
@@ -69,7 +72,11 @@ async def classify_plugin(
                 platform_scope=scope,
                 group_id=group_id,
                 channel_id=channel_id,
+                is_superuser=is_superuser,
             )
+            if reason == "superuser_required":
+                continue
+            item = handle(plugin, is_detail)
             item["status"] = (
                 3
                 if reason and reason.startswith("global_")
@@ -80,7 +87,7 @@ async def classify_plugin(
                 else 0
             )
             item["blocked_by"] = reason
-            classify[menu].append(item)
+            classify.setdefault(menu, []).append(item)
     for value in classify.values():
         value.sort(key=lambda x: int(x["id"]))
     return classify

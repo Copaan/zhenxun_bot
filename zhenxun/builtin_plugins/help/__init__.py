@@ -128,11 +128,13 @@ async def _(
             logger.info(
                 f"查看帮助详情失败，未找到: {name.result}", "帮助", session=session
             )
-    elif session.group and (gid := session.group.id):
-        image_bytes = await create_help_img(session, gid, is_detail.result)
-        await MessageUtils.build_message(image_bytes).finish()
     else:
-        image_bytes = await create_help_img(session, None, is_detail.result)
+        image_bytes = await create_help_img(
+            session,
+            session.group.id if session.group else None,
+            is_detail.result,
+            is_superuser=_is_superuser,
+        )
         await MessageUtils.build_message(image_bytes).finish()
 
 

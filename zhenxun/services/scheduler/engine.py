@@ -327,8 +327,10 @@ async def _run_dependent_task(
     return await dependent(bot=bot, state=state)
 
 
-async def _plugin_blocked(owner: str | None, bot: Bot, context) -> bool:
-    """定时任务所属插件在目标场景是否不可用
+async def _plugin_blocked(
+    owner: str | None, bot: Bot, context, *, is_superuser: bool = False
+) -> bool:
+    """检查所属插件在目标场景是否不可用
 
     全局关闭（超级群豁免）对所有任务生效；有目标群或用户时，另按统一判定检查
     账号与群聊/私聊禁用。
@@ -337,6 +339,7 @@ async def _plugin_blocked(owner: str | None, bot: Bot, context) -> bool:
         owner: 任务函数所属模块或插件 id
         bot: Bot
         context: ScheduleContext，可能为空
+        is_superuser: 仅交互消息传入发起人身份，定时任务不继承目标用户的权限
 
     返回:
         bool: 是否不可用
@@ -387,6 +390,7 @@ async def _plugin_blocked(owner: str | None, bot: Bot, context) -> bool:
             bot_id=bot_id,
             platform_scope=scope,
             group_id=group_id,
+            is_superuser=is_superuser,
         )
     )
 

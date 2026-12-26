@@ -79,7 +79,7 @@ class PluginAuthProfile:
 
     @property
     def superuser_only(self) -> bool:
-        return self.plugin_type == PluginType.SUPERUSER
+        return self.limit_superuser or self.plugin_type == PluginType.SUPERUSER
 
 
 def _int_attr(plugin, name: str) -> int:

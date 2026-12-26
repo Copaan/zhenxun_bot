@@ -269,15 +269,9 @@ class PluginPolicyService:
         """
         from zhenxun.services.bot_group_policy import bot_group_policy_service as scoped
 
+        if not task and not is_superuser and getattr(profile, "limit_superuser", False):
+            return "superuser_required"
         kind = "tasks" if task else "plugins"
-        superuser_exempt = (
-            not task
-            and is_superuser
-            and (
-                not getattr(profile, "limit_superuser", False)
-                or getattr(profile, "plugin_type", None) == PluginType.SUPERUSER
-            )
-        )
         forced, local = scoped.scene_blocks(
             bot_id,
             platform_scope,
@@ -296,7 +290,7 @@ class PluginPolicyService:
             local=local,
             super_group=bool(group is not None and getattr(group, "is_super", False)),
         )
-        if superuser_exempt:
+        if not task and is_superuser:
             reasons = [
                 reason
                 for reason in reasons
@@ -335,7 +329,7 @@ class PluginPolicyService:
     def owner_blocked(
         self, owner: str | None, *, super_group: bool = False, is_superuser=False
     ) -> bool:
-        """所属插件（含上级插件）是否因全局关闭而不可用
+        """检查所属插件的全局开关及上级插件的仅限超级用户设置
 
         超级群不受全部关闭影响，超级用户豁免规则同 availability。
 
@@ -351,16 +345,21 @@ class PluginPolicyService:
             PluginPolicyNotReady: 插件策略尚未就绪
         """
         disabled = self.global_disabled_rows()
-        if not owner:
+        if not owner or is_superuser:
             return False
         identity = _module_identity(owner)
+        # 子插件的权限快照不含父插件设置，按 NoneBot 的父级标识补查。
+        if ":" in owner or "." in identity:
+            from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
+
+            parts = owner.split(":") if ":" in owner else identity.split(".")
+            for name in parts[:-1]:
+                parent = PluginInfoMemoryCache.peek_by_module(name)
+                if parent and parent.limit_superuser:
+                    return True
         for module, row in disabled:
             name = _module_identity(module)
             if identity != name and not identity.startswith(f"{name}."):
-                continue
-            if is_superuser and (
-                not row.limit_superuser or row.plugin_type == PluginType.SUPERUSER
-            ):
                 continue
             block_type = getattr(row.block_type, "value", row.block_type)
             if super_group and block_type == "ALL":
@@ -457,9 +456,14 @@ class PluginPolicyService:
                     fields.append("policy_revision")
                     await row.save(using_db=connection, update_fields=fields)
         if not default:
-            from zhenxun.services.plugin_host import plugin_host
+            # set_global_settings 等调用方可能仍持有外层事务，回滚时不应唤醒插件。
+            async def _sync_host() -> None:
+                from zhenxun.services.plugin_host import plugin_host
 
-            plugin_host.schedule_sync_disabled()
+                plugin_host.schedule_sync_disabled()
+
+            if not defer(("plugin_host", "sync_disabled"), _sync_host):
+                await _sync_host()
         state = await self.global_state(task=task)
         if not task and not default and module in (None, "ai_chat"):
             if state["switches"].get("ai_chat") is not None:

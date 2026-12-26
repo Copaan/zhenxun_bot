@@ -38,24 +38,6 @@ class PolicyContext:
 class PolicyDecisionPoint:
     """基于权限快照的无副作用权限判定，限制、金币等副作用由 auth_checker 处理"""
 
-    @staticmethod
-    def superuser_exempt(snapshot: AuthSnapshot) -> bool:
-        """超级用户是否免除账号休眠、群组与管理员权限、限制与金币检查
-
-        超级用户插件或未开启 limit_superuser 的插件免除；插件全局关闭与账号屏蔽仍由
-        decide_plugin 判断，账号或群组数据缺失时仍拒绝。
-
-        参数:
-            snapshot: 权限快照
-
-        返回:
-            bool: 是否免除
-        """
-        profile = snapshot.profile
-        return snapshot.is_superuser and (
-            profile.plugin_type == PluginType.SUPERUSER or not profile.limit_superuser
-        )
-
     def decide(self, context: PolicyContext) -> PolicyDecision:
         snapshot = context.snapshot
         profile = snapshot.profile
@@ -72,7 +54,7 @@ class PolicyDecisionPoint:
         if (
             not bot_data.status
             and not context.allow_sleep_bypass
-            and not self.superuser_exempt(context.snapshot)
+            and not context.snapshot.is_superuser
         ):
             return PolicyDecision("deny", "bot_sleeping")
         return PolicyDecision("allow", "bot_allowed")
@@ -84,15 +66,11 @@ class PolicyDecisionPoint:
         group = snapshot.group
         if group is None:
             return PolicyDecision("deny", "group_not_found")
-        if self.superuser_exempt(snapshot):
+        if snapshot.is_superuser:
             return PolicyDecision("allow", "superuser")
         if group.level < 0:
             return PolicyDecision("deny", "group_blacklisted")
-        if (
-            not group.status
-            and not context.allow_group_sleep_bypass
-            and not snapshot.is_superuser
-        ):
+        if not group.status and not context.allow_group_sleep_bypass:
             return PolicyDecision("deny", "group_sleeping")
         if snapshot.profile.level > group.level:
             return PolicyDecision("deny", "group_level_low")
@@ -124,16 +102,13 @@ class PolicyDecisionPoint:
         profile = snapshot.profile
         if not profile.need_admin:
             return PolicyDecision("skip", "admin_not_required")
-        if profile.plugin_type in {PluginType.SUPERUSER, PluginType.SUPER_AND_ADMIN}:
-            if snapshot.is_superuser:
-                return PolicyDecision("allow", "superuser")
-            if profile.plugin_type == PluginType.SUPERUSER:
-                return PolicyDecision("deny", "superuser_required")
-        if self.superuser_exempt(snapshot):
+        if snapshot.is_superuser:
             return PolicyDecision("allow", "superuser")
+        if profile.plugin_type == PluginType.SUPERUSER:
+            return PolicyDecision("deny", "superuser_required")
         if not profile.admin_level:
             return PolicyDecision("skip", "admin_level_empty")
-        if not (snapshot.is_superuser or snapshot.is_group_admin):
+        if not snapshot.is_group_admin:
             return PolicyDecision("deny", "admin_level_low")
         return PolicyDecision("allow", "admin_allowed")
 

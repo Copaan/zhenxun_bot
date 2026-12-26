@@ -71,13 +71,21 @@ def _create_plugin_menu_item(plugin: PluginInfo, is_detail: bool) -> dict:
 
 
 async def create_help_img(
-    session: Uninfo, group_id: str | None, is_detail: bool
+    session: Uninfo,
+    group_id: str | None,
+    is_detail: bool,
+    *,
+    is_superuser: bool = False,
 ) -> str | bytes:
     """使用渲染服务生成帮助图片"""
     try:
         classified_data = await _read_db(
             lambda: classify_plugin(
-                session, group_id, is_detail, _create_plugin_menu_item
+                session,
+                group_id,
+                is_detail,
+                _create_plugin_menu_item,
+                is_superuser=is_superuser,
             ),
             "Help.classify_plugin",
         )
@@ -189,6 +197,7 @@ async def get_plugin_help(
 
     if (
         plugin
+        and (is_superuser or not plugin.limit_superuser)
         and plugin.load_status
         and startup_load_planner.plugin_available(plugin.module_path)
     ):
