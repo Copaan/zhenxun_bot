@@ -11,7 +11,11 @@ import nonebot
 
 from zhenxun.services.lifecycle import ComponentSpec, LifecycleError, lifecycle_kernel
 from zhenxun.services.log import logger
-from zhenxun.services.startup import StartupStage, startup_coordinator
+from zhenxun.services.startup import (
+    StartupCheckError,
+    StartupStage,
+    startup_coordinator,
+)
 from zhenxun.utils.enum import PriorityLifecycleType
 from zhenxun.utils.exception import HookPriorityException
 
@@ -304,12 +308,18 @@ def _build_start_component(
                     owner, f"plugin_lifecycle_failed:{type(error).__name__}"
                 )
             elif spec.failure_policy != "fatal":
+                code = (
+                    error.code
+                    if isinstance(error, StartupCheckError)
+                    else type(error).__name__
+                )
                 startup_coordinator.record_error(
                     spec.stage,
-                    f"{component_id}:{type(error).__name__}",
+                    f"{component_id}:{code}",
                     source_type="component",
                     source_id=component_id,
                     display_name=component_id,
+                    error=error,
                 )
             raise
 

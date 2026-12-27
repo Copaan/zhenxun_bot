@@ -46,6 +46,16 @@ class StartupDiagnostic:
     error_type: str
     summary: str
     details: dict[str, Any]
+    resolved_at: str | None = None
+
+
+class StartupCheckError(RuntimeError):
+    """启动检查对管理面公开的稳定错误码和安全说明。"""
+
+    def __init__(self, code: str, summary: str):
+        super().__init__(code)
+        self.code = code
+        self.summary = summary
 
 
 _WINDOWS_PATH_PATTERN = re.compile(r"(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n\t\"'<>|]+")
@@ -69,6 +79,8 @@ def _diagnostic_payload(
     if error is None:
         return "StartupDegradation", f"启动能力降级：{code}", {}
     error_type = type(error).__name__
+    if isinstance(error, StartupCheckError):
+        return error_type, _sanitize_diagnostic_text(error.summary), {}
     if isinstance(error, ModuleNotFoundError):
         module = _sanitize_diagnostic_text(error.name or "unknown", limit=120)
         return error_type, f"缺少 Python 模块：{module}", {"missing_module": module}
@@ -274,7 +286,7 @@ class StartupCoordinator:
                 self._set_event(self._runtime_event)
             if stage == "warmup":
                 self._set_event(self._warmup_event)
-        reason = dict(self._degraded_reasons[-1]) if added else None
+            reason = dict(self._degraded_reasons[-1]) if added else None
         if added:
             self._log_degraded_reason(reason or {}, error=error)
 
@@ -318,23 +330,30 @@ class StartupCoordinator:
             self._load_planner = planner
 
     def clear_plugin_failures(self, owners: set[str]) -> None:
-        """移除已恢复插件的降级原因，全部恢复后回到 warmup_ready
+        """插件热重载提交成功后解除对应告警。"""
+        self.resolve_failures("plugin", owners)
 
-        参数:
-            owners: 已恢复的插件 id
-        """
+    def resolve_failures(
+        self, source_type: Literal["plugin", "component"], ids: set[str]
+    ) -> None:
+        """仅解除实际恢复的来源，本次启动的诊断记录仍可追溯。"""
         with self._lock:
+            resolved = {
+                reason["diagnostic_id"]
+                for reason in self._degraded_reasons
+                if reason["source_type"] == source_type and reason["source_id"] in ids
+            }
+            if not resolved:
+                return
             self._degraded_reasons = [
                 reason
                 for reason in self._degraded_reasons
-                if reason["source_type"] != "plugin"
-                or reason["source_id"] not in owners
+                if reason["diagnostic_id"] not in resolved
             ]
-            self._diagnostics = [
-                item
-                for item in self._diagnostics
-                if item.source_type != "plugin" or item.source_id not in owners
-            ]
+            now = datetime.now(timezone.utc).isoformat()
+            for item in self._diagnostics:
+                if item.diagnostic_id in resolved:
+                    item.resolved_at = now
             if (
                 self._state == "degraded"
                 and not self._degraded_reasons
@@ -362,7 +381,9 @@ class StartupCoordinator:
                 display_name=display_name,
                 error=error,
             )
-        reason = dict(self._degraded_reasons[-1]) if added else None
+            if added and self._state == "warmup_ready":
+                self._state = "degraded"
+            reason = dict(self._degraded_reasons[-1]) if added else None
         if added:
             self._log_degraded_reason(reason or {}, error=error)
 
@@ -404,6 +425,8 @@ class StartupCoordinator:
         occurred_at = datetime.now(timezone.utc).isoformat()
         diagnostic_id = f"diag-{uuid.uuid4().hex[:12]}"
         error_type, summary, details = _diagnostic_payload(error, str(error_code))
+        if isinstance(error, StartupCheckError):
+            reason["summary"] = summary
         reason["diagnostic_id"] = diagnostic_id
         reason["occurred_at"] = occurred_at
         self._degraded_reasons.append(reason)
@@ -610,8 +633,8 @@ class StartupCoordinator:
             return result
 
     def report(self) -> dict[str, Any]:
-        result = self.snapshot()
         with self._lock:
+            result = self.snapshot()
             result["operations"] = [asdict(item) for item in self._operations]
             result["diagnostics"] = [asdict(item) for item in self._diagnostics]
         return result
@@ -619,4 +642,9 @@ class StartupCoordinator:
 
 startup_coordinator = StartupCoordinator()
 
-__all__ = ["StartupCoordinator", "StartupDiagnostic", "startup_coordinator"]
+__all__ = [
+    "StartupCheckError",
+    "StartupCoordinator",
+    "StartupDiagnostic",
+    "startup_coordinator",
+]

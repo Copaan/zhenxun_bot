@@ -1,6 +1,7 @@
 from typing import ClassVar
 
 from tortoise import fields
+from tortoise.indexes import Index
 
 from zhenxun.services.db_context import Model
 from zhenxun.services.db_context.schema_ops import AlterColumnType, RenameColumn
@@ -28,6 +29,10 @@ class Statistics(Model):
             ("group_id", "plugin_name"),
             ("plugin_name", "create_time"),
             ("user_id", "create_time"),
+            Index(
+                fields=["user_id", "group_id", "bot_id"],
+                name="idx_statistics_user_id_group_id_bot_id",
+            ),
             ("create_time",),
             ("bot_id", "create_time"),
         ]

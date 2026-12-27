@@ -15,6 +15,9 @@ import time
 import uuid
 
 from filelock import FileLock, Timeout
+from packaging.specifiers import SpecifierSet
+from packaging.tags import Tag, sys_tags
+from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 import psutil
 
@@ -29,12 +32,40 @@ from zhenxun.services.installer_network import (
 from zhenxun.services.log import logger
 from zhenxun.utils.atomic_json import read_json_locked, write_json_locked
 
-SDK_VERSION = "0.3.0rc2"
+SDK_VERSION = "0.3.0rc2"  # 首次安装的已验证基线，不跟随独立发布的 CLI。
+SDK_PACKAGES = ("deepseek-harness-sdk", "deepseek-harness-runtime-bin")
 ACTIVE_PHASES = {"checking", "creating", "installing", "verifying", "stopping"}
 
 
 class SdkInstallError(RuntimeError):
     """安装无法安全继续，保留旧安装及明确诊断。"""
+
+
+def _compatible_versions(releases: dict, tags: set[Tag]) -> set[Version]:
+    """按托管安装使用的解释器和平台筛选正式版及 RC 二进制包。"""
+    versions = set()
+    for name, files in releases.items():
+        if not re.fullmatch(r"0\.[34]\.\d+(?:rc\d+)?", name):
+            continue
+        version = Version(name)
+        if version < Version(SDK_VERSION):
+            continue
+        for file in files:
+            if file.get("yanked") or file.get("packagetype") != "bdist_wheel":
+                continue
+            try:
+                _, wheel_version, _, wheel_tags = parse_wheel_filename(file["filename"])
+                python = SpecifierSet(file.get("requires_python") or "")
+            except (KeyError, ValueError):
+                continue
+            if (
+                wheel_version == version
+                and not tags.isdisjoint(wheel_tags)
+                and python.contains(platform.python_version())
+            ):
+                versions.add(version)
+                break
+    return versions
 
 
 class SdkInstaller:
@@ -56,23 +87,16 @@ class SdkInstaller:
 
         from zhenxun.services.network_proxy import ManagedAsyncClient, ProxyPolicyError
 
+        tags = set(sys_tags())
         try:
             async with ManagedAsyncClient(timeout=10) as client:
-                response = await client.get(
-                    "https://pypi.org/pypi/deepseek-harness-sdk/json"
-                )
-                response.raise_for_status()
-                releases = response.json()["releases"]
-                series = ".".join(SDK_VERSION.split(".")[:2])
-                latest = max(
-                    Version(name)
-                    for name, files in releases.items()
-                    if re.fullmatch(rf"{re.escape(series)}\.\d+(?:rc\d+)?", name)
-                    and any(
-                        not f.get("yanked") and f["packagetype"] == "bdist_wheel"
-                        for f in files
+                available = []
+                for package in SDK_PACKAGES:
+                    response = await client.get(f"https://pypi.org/pypi/{package}/json")
+                    response.raise_for_status()
+                    available.append(
+                        _compatible_versions(response.json()["releases"], tags)
                     )
-                )
         except (
             httpx.HTTPError,
             ProxyPolicyError,
@@ -82,7 +106,12 @@ class SdkInstaller:
             AttributeError,
         ) as exc:
             raise SdkInstallError("无法从 PyPI 确认 SDK 更新，请稍后重试。") from exc
-        self.latest = str(max(Version(SDK_VERSION), latest))
+        common = set.intersection(*available)
+        if not common:
+            raise SdkInstallError(
+                "当前平台和 Python 版本没有配套的 SDK 与运行时安装包。"
+            )
+        self.latest = str(max(common))
         return self.status()
 
     def managed(self, executable: str) -> bool:
@@ -622,8 +651,7 @@ class SdkInstaller:
                     "--python",
                     str(python),
                     *uv_binary_options(wheels_only=True),
-                    "deepseek-harness-sdk==" + target,
-                    "deepseek-harness-runtime-bin==" + target,
+                    *(f"{package}=={target}" for package in SDK_PACKAGES),
                 ),
                 environment,
             )

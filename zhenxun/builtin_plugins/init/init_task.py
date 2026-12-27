@@ -12,7 +12,12 @@ from zhenxun.services.log import logger
 from zhenxun.utils.common_utils import CommonUtils
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 
-from .utils import commit_reconcile, payload_fingerprint, reconcile_matches
+from .utils import (
+    commit_reconcile,
+    payload_fingerprint,
+    reconcile_matches,
+    startup_policy_scope,
+)
 
 driver: Driver = nonebot.get_driver()
 
@@ -139,10 +144,14 @@ async def create_schedule(task: Task):
     component_id="runtime:reconcile_tasks",
     depends_on=("runtime:reconcile_plugins",),
 )
+async def reconcile_tasks_on_startup():
+    """启动时同步被动任务，热重载直接调用下层函数，不继承迁移权限。"""
+    with startup_policy_scope():
+        await reconcile_task_runtime()
+
+
 async def reconcile_task_runtime():
-    """
-    初始化插件数据配置
-    """
+    """同步被动任务声明及新增任务的群策略。"""
     task_list: list[Task] = []
     task_info_list: list[tuple[bool, TaskInfo]] = []
     for plugin in get_loaded_plugins():

@@ -125,10 +125,10 @@ async def _dependencies(request: dict, package: Path, choices: policy.Choices) -
     from . import backup, restore_deps
 
     phase(request, "dependencies")
+    database = json.loads((package / "database/manifest.json").read_text("utf-8"))
+    tables = database["tables"]
     if not request.get("dependencies"):
         saved = json.loads((package / backup.DEPENDENCIES).read_text("utf-8"))
-        database = json.loads((package / "database/manifest.json").read_text("utf-8"))
-        tables = database["tables"]
         selected = policy.selected_tables({**request, "excluded_tables": []}, tables)
         excluded = set()
         associations = {}
@@ -193,6 +193,8 @@ async def _dependencies(request: dict, package: Path, choices: policy.Choices) -
             omissions=choices.omissions,
         )
     checkpoint(request)
+    if not choices.pending:
+        preflight.check_plugin_sources(request, package, tables)
     child = _child(request)
     if child is None:
         return

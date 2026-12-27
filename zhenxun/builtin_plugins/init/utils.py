@@ -1,5 +1,7 @@
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +9,31 @@ from zhenxun.configs.config import BotConfig
 from zhenxun.utils.atomic_json import mutate_json_locked, read_json_locked
 
 _STATE_PATH = Path("data/runtime/startup-reconcile-v1.json")
+
+
+@contextmanager
+def startup_policy_scope():
+    """仅允许迁移任务绑定的启动进程在同步策略时使用父任务的写入权限。"""
+    from zhenxun.services.migration import state
+
+    request = state.load()
+    if not request or request["state"] not in {
+        "preparing",
+        "verifying",
+        "rollback_verifying",
+    }:
+        yield
+        return
+    identity_key = (
+        "preparation_startup_id"
+        if request["state"] == "preparing"
+        else "expected_worker_startup_id"
+    )
+    startup_id = os.environ.get("ZHENXUN_WORKER_STARTUP_ID")
+    if not startup_id or startup_id != request.get(identity_key):
+        raise RuntimeError("migration_worker_identity_changed")
+    with state.owned(request):
+        yield
 
 
 def payload_fingerprint(payload: Any) -> str:

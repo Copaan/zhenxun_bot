@@ -26,6 +26,9 @@ import zlib
 from packaging.utils import canonicalize_name
 import pyzipper
 
+from zhenxun.services.message_load import signal_sqlite_damage, sqlite_damage
+from zhenxun.services.sqlite_health import is_corruption
+
 from . import data, deps, policy
 from .paths import io_path, is_link, local_state
 
@@ -417,7 +420,10 @@ async def export_backup(
     if unknown := set(categories) - set(CATEGORIES):
         raise BackupError(f"未知的备份分类: {', '.join(sorted(unknown))}")
     root = (root or Path.cwd()).resolve()
+    current = not db_url
     db_url = db_url or _current_db_url()
+    if current and db_url.startswith("sqlite") and sqlite_damage() is not None:
+        raise BackupError("SQLite 疑似损坏，请先在聊天记录页检查数据库完整性。")
     excluded_paths = _selection_paths(excluded_paths)
     now = datetime.now()
     destination = (
@@ -471,6 +477,14 @@ async def export_backup(
         with _open(destination, "r", password) as archive:
             manifest["archive_summary"] = _archive_summary(archive)
             manifest["archive_summary"]["archive_bytes"] = destination.stat().st_size
+    except Exception as exc:
+        if is_corruption(exc):
+            if current:
+                signal_sqlite_damage(exc)
+            raise BackupError(
+                "SQLite 完整性异常，未生成备份。请保留原库并检查。"
+            ) from exc
+        raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
         part.unlink(missing_ok=True)

@@ -186,6 +186,38 @@ def validate_data(directory: Path, db=None, request: dict | None = None) -> dict
     return {"manifest": manifest, "deferred": deferred, "maxima": maxima}
 
 
+def check_plugin_sources(request: dict, package: Path, tables: dict) -> None:
+    """在重启前识别选中但本机与待恢复文件中都没有源码的外置插件表。"""
+    from . import data
+
+    selected = policy.selected_tables(request, tables)
+    selected.difference_update(data._table_key(model) for model in data._models())
+    roots = [tasks.mutation.INSTANCE_ROOT / "zhenxun/plugins"]
+    if "plugins" in request["categories"]:
+        roots.append(io_path(package / "files/zhenxun/plugins"))
+    missing: dict[str, list[str]] = {}
+    for name in sorted(selected):
+        parts = str(tables[name].get("model", "")).split(".")
+        # 只判断可定位的源码入口；动态模型和依赖层插件仍由新 worker 核验。
+        if len(parts) < 4 or parts[:2] != ["zhenxun", "plugins"]:
+            continue
+        plugin = parts[2]
+        if plugin.isidentifier() and not any(
+            (root / plugin / "__init__.py").is_file()
+            or (root / f"{plugin}.py").is_file()
+            for root in roots
+        ):
+            missing.setdefault(plugin, []).append(name)
+    if missing:
+        detail = "；".join(
+            f"{plugin}（{'、'.join(names)}）" for plugin, names in missing.items()
+        )
+        raise RuntimeError(
+            f"所选数据表缺少插件源码：{detail}。请先安装对应插件，"
+            "或中止本次任务，重新选择恢复插件文件或取消勾选相关表。"
+        )
+
+
 def files_check(
     request: dict, package: Path, choices: policy.Choices | None = None, progress=None
 ) -> dict:

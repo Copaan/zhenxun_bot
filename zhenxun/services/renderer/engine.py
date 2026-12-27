@@ -983,5 +983,11 @@ class EngineManager:
             self._instance = None
         self._init_task = self._warmup_task = None
 
+    def reopen(self) -> None:
+        """仅在上一代引擎完成清理后允许再次预热。"""
+        if self._instance or self._init_task or self._warmup_task:
+            raise RuntimeError("renderer_closing")
+        self._closing = False
+
 
 engine_manager = EngineManager()

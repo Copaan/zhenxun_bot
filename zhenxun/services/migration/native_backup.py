@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 
 from zhenxun.configs.database import DatabaseConnection
+from zhenxun.services.sqlite_health import SQLiteCorruptionError, verify_integrity
 
 from . import data_guard as guard
 
@@ -145,8 +146,10 @@ def _sqlite_backup(endpoint, destination):
         closing(sqlite3.connect(destination)) as target,
     ):
         source.backup(target)
-        if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise RuntimeError("migration_native_backup_invalid")
+        try:
+            verify_integrity(target)
+        except SQLiteCorruptionError as exc:
+            raise RuntimeError("migration_native_backup_invalid") from exc
 
 
 async def create(

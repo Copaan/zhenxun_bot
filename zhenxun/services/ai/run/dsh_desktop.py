@@ -34,6 +34,10 @@ class DesktopSessionMissing(DshUnavailable):
 
 
 MIN_CONTROLLER_VERSION = "0.2.2-rc.3"
+LEGACY_EXECUTOR = {
+    "id": "native-executor",
+    "name": "@deepseek-ai/dsh-tool-executor-native",
+}
 _NUMBER = r"(0|[1-9][0-9]*)"
 _LABELS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 _PACKAGE_VERSION = re.compile(
@@ -55,6 +59,11 @@ def _controller_version_key(version: str | None):
 
 
 _MIN_CONTROLLER_KEY = _controller_version_key(MIN_CONTROLLER_VERSION)
+
+
+def controller_series(version: str) -> tuple[int, int]:
+    """按会话控制器的主次版本选择预设，RC 与正式版使用同一组成。"""
+    return _controller_version_key(version)[:2]
 
 
 def desktop_version_issue(version: str | None) -> str | None:

@@ -13,6 +13,7 @@ from zhenxun.services.lifecycle.deadline import (
     WORKER_SHUTDOWN_SECONDS,
 )
 from zhenxun.services.log import logger
+from zhenxun.services.message_load import bind_sqlite_health
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 
 from .base_model import Model
@@ -151,6 +152,7 @@ async def init():
         _orm_context = await Tortoise.init(
             config=get_config(endpoint), **context_options
         )
+        bind_sqlite_health(endpoint.database if endpoint.engine == "sqlite" else None)
         if endpoint.engine == "mysql" and endpoint.tls != "DISABLED":
             await asyncio.wait_for(
                 inspect_database_tls(endpoint, Tortoise.get_connection("default")),

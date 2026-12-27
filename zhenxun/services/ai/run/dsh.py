@@ -29,8 +29,10 @@ from zhenxun.services.ai.core.messages import (
     VideoPart,
 )
 from zhenxun.services.ai.run.dsh_desktop import (
+    LEGACY_EXECUTOR,
     DesktopClient,
     DshUnavailable,
+    controller_series,
     desktop_version_issue,
     discover_desktop,
 )
@@ -468,8 +470,11 @@ class DshRuntime:
     _turns: ClassVar[dict[str, _Turn]] = {}
 
     @staticmethod
-    def _compaction_group() -> dict:
+    def _compaction_group(version: str) -> dict:
         """生成仅作用于真寻聊天预设的原生压缩组件。"""
+        config = {"maxOverflowRetries": 0}
+        if controller_series(version) < (0, 4):
+            config["compactionRetries"] = 0
         return {
             "id": "compaction",
             "name": "cordis:group",
@@ -479,7 +484,7 @@ class DshRuntime:
                 {
                     "id": "compaction-basic",
                     "name": "@deepseek-ai/dsh-compaction-basic",
-                    "config": {"compactionRetries": 0, "maxOverflowRetries": 0},
+                    "config": config,
                 },
                 {
                     "id": "tool-result-pruner",
@@ -494,19 +499,20 @@ class DshRuntime:
         }
 
     @staticmethod
-    def desktop_entries() -> tuple[dict, dict]:
+    def desktop_entries(version: str) -> tuple[dict, dict]:
         """生成绑定当前真寻目录与守卫修订的聊天预设和顶层转发组件。"""
         guard = INTEGRATION.resolve()
         revision = hashlib.sha256(guard.read_bytes()).hexdigest()
         plugins = [
-            DshRuntime._compaction_group(),
-            {"id": "native-executor", "name": "@deepseek-ai/dsh-tool-executor-native"},
+            DshRuntime._compaction_group(version),
             {
                 "id": "zhenxun-guard",
                 "name": f"{guard.as_uri()}?revision={revision}",
                 "config": {"root": str(DSH_PATH.resolve()), "mode": "chat"},
             },
         ]
+        if controller_series(version) < (0, 3):
+            plugins.insert(1, LEGACY_EXECUTOR.copy())
         preset = {
             "id": "preset-zhenxun-chat",
             "name": "@deepseek-ai/dsh-agent-preset",
@@ -523,20 +529,24 @@ class DshRuntime:
         }
 
     @classmethod
-    def chat_preset_patch(cls) -> str:
+    def chat_preset_patch(cls, version: str) -> str:
         """返回普通聊天预设的 YAML 表示。"""
-        return yaml.safe_dump([{"insert": [cls.desktop_entries()[0]]}], sort_keys=False)
+        return yaml.safe_dump(
+            [{"insert": [cls.desktop_entries(version)[0]]}], sort_keys=False
+        )
 
     @staticmethod
-    def verify_preset(document: dict) -> str:
+    def verify_preset(document: dict, version: str) -> str:
         """核对聊天专用预设的完整组成与守卫文件修订，不接受同名替代能力。"""
         try:
             rows = yaml.safe_load(document["content"])
             if isinstance(rows, list):
-                group = DshRuntime._compaction_group()
+                group = DshRuntime._compaction_group(version)
                 if group in rows:
                     rows.remove(group)
-            wanted = {"native-executor", "zhenxun-guard"}
+            wanted = {"zhenxun-guard"}
+            if controller_series(version) < (0, 3):
+                wanted.add(LEGACY_EXECUTOR["id"])
             if (
                 not isinstance(rows, list)
                 or len(rows) != len(wanted)
@@ -547,8 +557,8 @@ class DshRuntime:
                 if set(row) - {"id", "name", "config"}:
                     raise ValueError
                 name, config = row["name"], row.get("config") or {}
-                if row["id"] == "native-executor":
-                    if name != "@deepseek-ai/dsh-tool-executor-native":
+                if row["id"] == LEGACY_EXECUTOR["id"]:
+                    if row != LEGACY_EXECUTOR:
                         raise ValueError
                 else:
                     uri = urlsplit(name)
@@ -626,14 +636,14 @@ class DshRuntime:
                 "agentPresets/read", args={"agentPreset": CHAT_PRESET}
             )
             try:
-                cls.verify_preset(document)
+                cls.verify_preset(document, client.version)
             except DshUnavailable:
                 ready["presets"]["chat"] = False
                 ready["chat_preset_issue"] = "普通聊天预设与当前真寻守卫不一致。"
             else:
-                ready["chat_compaction_declared"] = (
-                    cls._compaction_group() in yaml.safe_load(document["content"])
-                )
+                ready["chat_compaction_declared"] = cls._compaction_group(
+                    client.version
+                ) in yaml.safe_load(document["content"])
                 if not ready["chat_compaction_declared"]:
                     ready["chat_preset_issue"] = (
                         "普通聊天可用，当前预设未声明原生压缩。"
@@ -796,7 +806,7 @@ class DshRuntime:
                 from .dsh_profile import desktop_profile
 
                 try:
-                    entries = cls.desktop_entries()
+                    entries = cls.desktop_entries(client.version)
                     profile.update(
                         await asyncio.to_thread(desktop_profile, client.home, entries)
                     )
@@ -837,7 +847,7 @@ class DshRuntime:
                     ready.get("chat_compaction_declared") and ready["native_ready"]
                 )
             if result.get("chat_preset_issue"):
-                result["chat_preset_patch"] = cls.chat_preset_patch()
+                result["chat_preset_patch"] = cls.chat_preset_patch(client.version)
             result["reason"] = (
                 "桌面已连接，每轮执行前会再次校验授权。"
                 if result["logged_in"]
@@ -1072,7 +1082,7 @@ class DshRuntime:
             )
             if binding["preset"] != CHAT_PRESET:
                 raise DshUnavailable("此会话不是真寻聊天预设，请新建会话。")
-            preset_revision = cls.verify_preset(document)
+            preset_revision = cls.verify_preset(document, client.version)
             if (
                 binding["created"]
                 and not binding.get("inherited")

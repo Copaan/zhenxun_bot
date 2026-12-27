@@ -154,6 +154,7 @@ class ChatHistoryMaintenance(Model):
 class ChatHistory(Model):
     maintenance_lock: ClassVar = asyncio.Lock()
     maintenance_boot: ClassVar = uuid.uuid4().hex
+    unsaved_status: ClassVar[dict[str, tuple[str, str]]] = {}
 
     id = fields.IntField(pk=True, generated=True, auto_increment=True)
     """自增id"""
@@ -186,7 +187,11 @@ class ChatHistory(Model):
             Index(fields=["bot_id", "group_id", "message_id"], name="zx_chat_message"),
             ("user_id", "create_time"),
             ("group_id", "create_time"),
-            ("user_id", "group_id"),
+            # 用户和群仍是左前缀；个人发言总数和日期分组可直接读取索引。
+            Index(
+                fields=["user_id", "group_id", "bot_id", "is_bot", "create_time"],
+                name="idx_chat_history_user_id_group_id_bot_id_is_bot_create_time",
+            ),
             ("bot_id", "group_id", "create_time"),
             ("bot_id", "create_time"),
             ("is_bot", "create_time"),
@@ -229,12 +234,18 @@ class ChatHistory(Model):
         """按到期时间取下一批候选；已提交的记录不再满足筛选条件。"""
         from zhenxun.services.hot_query_cache import invalidate_chat_history
         from zhenxun.services.lifecycle import lifecycle_kernel
-        from zhenxun.services.message_load import should_pause_db_tasks
+        from zhenxun.services.log import logger
+        from zhenxun.services.message_load import (
+            should_pause_db_tasks,
+            signal_sqlite_damage,
+            sqlite_damage,
+        )
         from zhenxun.utils.time_utils import TimeUtils
 
         deadline = time.monotonic() + budget
         cleared = deleted = batches = scanned = 0
         state = "completed"
+        failed = False
         try:
             for kind, selection in operations:
                 query = selection.filter(id__lte=high)
@@ -244,6 +255,9 @@ class ChatHistory(Model):
                 while True:
                     if lifecycle_kernel.shutdown_requested or (stop and stop.is_set()):
                         state = "interrupted"
+                        break
+                    if sqlite_damage() is not None:
+                        state = "sqlite_corrupt"
                         break
                     if should_pause_db_tasks() or time.monotonic() >= deadline:
                         state = "db_pressure" if should_pause_db_tasks() else "budget"
@@ -286,18 +300,39 @@ class ChatHistory(Model):
                 if state != "completed":
                     break
         except asyncio.CancelledError:
+            failed = True
             state = "interrupted"
             raise
-        except Exception:
-            state = "failed"
+        except Exception as exc:
+            from zhenxun.services.sqlite_health import is_locked
+
+            failed = True
+            state = "sqlite_corrupt" if signal_sqlite_damage(exc) else "failed"
+            if state == "failed" and is_locked(exc):
+                state = "locked"
             raise
         finally:
             changes = {"last_success": TimeUtils.now()} if state == "completed" else {}
-            await ChatHistoryMaintenance.filter(run_id=job.run_id).update(
-                status=state, updated=TimeUtils.now(), **changes
-            )
-            if deleted:
-                await invalidate_chat_history()
+            try:
+                await ChatHistoryMaintenance.filter(run_id=job.run_id).update(
+                    status=state, updated=TimeUtils.now(), **changes
+                )
+            except Exception as exc:
+                # 不用可能已经回滚的内存计数覆盖同事务提交的进度。
+                if signal_sqlite_damage(exc):
+                    state = "sqlite_corrupt"
+                elif state == "completed":
+                    state = "unconfirmed"
+                cls.unsaved_status[job.slot] = (job.run_id, state)
+                logger.error("聊天维护状态写入失败", "chat_history", e=exc)
+                if not failed:
+                    raise
+            finally:
+                if deleted:
+                    try:
+                        await invalidate_chat_history()
+                    except Exception as exc:
+                        logger.warning("聊天记录缓存清理失败", "chat_history", e=exc)
         return CleanupResult(
             cleared, deleted, "" if state == "completed" else state, batches, scanned
         )
@@ -319,6 +354,7 @@ class ChatHistory(Model):
                 "scanned": 0,
             },
         )
+        cls.unsaved_status.pop(slot, None)
         return job
 
     @classmethod
@@ -330,8 +366,11 @@ class ChatHistory(Model):
     @classmethod
     async def cleanup(cls, segment_days: int, retention_days: int, *, progress=None):
         """限时清理已到期的消息和结构化段；压力解除后可继续。"""
+        from zhenxun.services.message_load import signal_sqlite_damage, sqlite_damage
         from zhenxun.utils.time_utils import TimeUtils
 
+        if sqlite_damage() is not None:
+            return CleanupResult(0, 0, "sqlite_corrupt", 0, 0)
         if cls.maintenance_lock.locked() or max(segment_days, retention_days) <= 0:
             return CleanupResult(
                 0, 0, "busy" if cls.maintenance_lock.locked() else "disabled", 0, 0
@@ -343,16 +382,20 @@ class ChatHistory(Model):
                 for kind, days in [("rows", retention_days), ("segments", segment_days)]
                 if days > 0
             ]
-            high = await cls.high_water()
-            job = await cls.maintenance_job(
-                "auto",
-                "scheduler",
-                {
-                    "segment_days": segment_days,
-                    "retention_days": retention_days,
-                    "high": high,
-                },
-            )
+            try:
+                high = await cls.high_water()
+                job = await cls.maintenance_job(
+                    "auto",
+                    "scheduler",
+                    {
+                        "segment_days": segment_days,
+                        "retention_days": retention_days,
+                        "high": high,
+                    },
+                )
+            except Exception as exc:
+                signal_sqlite_damage(exc)
+                raise
             result = await cls.prune(ops, high, job)
             if progress is not None:
                 progress.update(

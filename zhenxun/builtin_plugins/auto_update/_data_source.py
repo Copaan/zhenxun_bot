@@ -8,6 +8,7 @@ from packaging.version import InvalidVersion, Version
 
 from zhenxun.configs.repo_config import GITHUB_REPOS, aliyun_mirrored
 from zhenxun.services.log import logger
+from zhenxun.services.resource_install import resource_updates_disabled
 from zhenxun.services.update.update_service import (
     UpdateComponent,
     UpdateSource,
@@ -60,20 +61,20 @@ class UpdateManager:
         bot_commit_date_task = cls._get_latest_commit_date(
             "bot", "__version__", provider
         )
-        res_commit_date_task = cls._get_latest_commit_date(
-            "resource", "__version__", provider
-        )
+        disabled = resource_updates_disabled()
+        tasks = [release_task, dev_version_task, bot_commit_date_task]
+        if not disabled:
+            tasks.append(
+                cls._get_latest_commit_date("resource", "__version__", provider)
+            )
 
         (
             release_data,
             dev_version_text,
             bot_commit_date,
-            res_commit_date,
+            *resource_dates,
         ) = await asyncio.gather(
-            release_task,
-            dev_version_task,
-            bot_commit_date_task,
-            res_commit_date_task,
+            *tasks,
             return_exceptions=True,
         )
 
@@ -113,6 +114,11 @@ class UpdateManager:
             f"{bot_update_hint}"
         )
 
+        if disabled:
+            return (
+                f"『绪山真寻 Bot』\n{bot_update_info}\n\n『真寻资源』\n已关闭资源更新"
+            )
+        res_commit_date = resource_dates[0]
         res_version_file = ZhenxunRepoConfig.RESOURCE_PATH / "__version__"
         res_cur_version = "未找到"
         if res_version_file.exists():
@@ -191,6 +197,8 @@ class UpdateManager:
         返回:
             str: 返回消息
         """
+        if resource_updates_disabled():
+            return "已关闭资源更新，如需更新请先在 WebUI 高级设置中开启。"
         if not source:
             result = await ZhenxunRepoManager.resources_zip_update(force=force)
         else:
@@ -261,7 +269,7 @@ class UpdateManager:
                 else "本地已包含所选源的提交，无需重启。"
             )
         resource_warning = ""
-        if version_type == "main":
+        if version_type == "main" and not resource_updates_disabled():
             try:
                 spec_content = Path("resources.spec").read_text(encoding="utf-8")
                 required_spec_str = None

@@ -18,8 +18,10 @@ from zhenxun.configs.repo_config import GITHUB_REPOS, aliyun_mirrored, github_ur
 from zhenxun.services.log import logger
 from zhenxun.services.network_proxy import core_network_operation
 from zhenxun.services.resource_install import (
+    RESOURCE_UPDATE_LOCK,
     ResourceTransaction,
     extract_resources_zip,
+    resource_updates_disabled,
     resources_ready,
 )
 from zhenxun.utils.github_utils import GithubUtils
@@ -34,7 +36,6 @@ from zhenxun.utils.repo_utils.utils import (
 )
 
 LOG_COMMAND = "ZhenxunRepoManager"
-_RESOURCE_UPDATE_LOCK = asyncio.Lock()
 
 
 class ZhenxunUpdateException(Exception):
@@ -365,7 +366,9 @@ class ZhenxunRepoManagerClass:
         return changed, transaction.version, repair
 
     async def resources_unzip(self, force: bool = False):
-        async with _RESOURCE_UPDATE_LOCK:
+        async with RESOURCE_UPDATE_LOCK:
+            if resource_updates_disabled():
+                raise ZhenxunUpdateException("已在 WebUI 高级设置中关闭资源更新")
             work = self.config.RESOURCE_ZIP_FILE.parent / ("resource-" + uuid4().hex)
             work.mkdir(parents=True)
             staged = await asyncio.to_thread(
@@ -393,7 +396,7 @@ class ZhenxunRepoManagerClass:
         fallback: bool = False,
     ) -> RepoUpdateResult:
         use_aliyun = source == "ali" and aliyun_mirrored("resource")
-        async with _RESOURCE_UPDATE_LOCK:
+        async with RESOURCE_UPDATE_LOCK:
             result = RepoUpdateResult(
                 repo_type=RepoType.ALIYUN if use_aliyun else RepoType.GITHUB,
                 repo_name="zhenxun-bot-resources",
@@ -401,6 +404,9 @@ class ZhenxunRepoManagerClass:
                 old_version="",
                 new_version="",
             )
+            if resource_updates_disabled():
+                result.error_message = "已在 WebUI 高级设置中关闭资源更新"
+                return result
             work = self.config.RESOURCE_ZIP_FILE.parent / ("resource-" + uuid4().hex)
             work.mkdir(parents=True)
             try:

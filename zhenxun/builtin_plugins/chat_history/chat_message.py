@@ -232,9 +232,13 @@ async def _continue_chat_cleanup():
     from zhenxun.models.chat_history import ChatHistoryMaintenance
     from zhenxun.services.message_load import should_pause_db_tasks
 
-    if should_pause_db_tasks() or ChatHistory.maintenance_lock.locked():
+    if should_pause_db_tasks(maintenance=True) or ChatHistory.maintenance_lock.locked():
         return
-    if await ChatHistoryMaintenance.filter(
-        slot="auto", status__in=["budget", "db_pressure"]
-    ).exists():
+    if await with_db_timeout(
+        ChatHistoryMaintenance.filter(
+            slot="auto", status__in=["budget", "db_pressure"]
+        ).exists(),
+        operation="ChatHistoryMaintenance.resume",
+        source="chat_history",
+    ):
         await _cleanup_chat_history()

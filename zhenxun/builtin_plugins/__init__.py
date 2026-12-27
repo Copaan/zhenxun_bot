@@ -149,12 +149,33 @@ from bag_users t1
     component_id="warmup:resources",
 )
 async def _prepare_resources():
-    from zhenxun.services.resource_install import resources_ready
+    from zhenxun.services.resource_install import (
+        ResourceInstallError,
+        resource_updates_disabled,
+        validate_resource_files,
+        validate_resources,
+    )
+    from zhenxun.services.startup import StartupCheckError
 
-    if not await asyncio.to_thread(
-        resources_ready, Path("resources"), Path("resources.spec")
-    ):
-        raise RuntimeError("resources_waiting_for_update")
+    try:
+        if resource_updates_disabled():
+            await asyncio.to_thread(validate_resource_files, Path("resources"))
+        else:
+            await asyncio.to_thread(
+                validate_resources, Path("resources"), Path("resources.spec")
+            )
+    except ResourceInstallError as exc:
+        code = str(exc).partition(":")[0]
+        summary = exc.summary or {
+            "resource_link_forbidden": "资源目录包含不支持的链接",
+            "resource_special_file_forbidden": "资源目录包含特殊文件",
+            "resource_entry_limit": "资源目录文件数量超限",
+        }.get(code, "资源包校验失败")
+        raise StartupCheckError(code, summary) from exc
+    except OSError as exc:
+        raise StartupCheckError(
+            "resource_read_failed", "无法读取资源文件，请检查磁盘和访问权限"
+        ) from exc
 
 
 @PriorityLifecycle.on_startup(

@@ -60,7 +60,7 @@ class Launcher:
         self.worker: subprocess.Popen | None = None
         self.ingress: subprocess.Popen | None = None
         self.ingress_signature: tuple | None = None
-        self.transactions = PluginTransactions()
+        self.transactions: PluginTransactions
         self.pending_bot_verification = False
         self.qq_settings: Any = None
         self.webui_tls: Any = None
@@ -175,6 +175,8 @@ class Launcher:
         """应用插件事务并按最新配置调整附属进程"""
         from zhenxun.services.runtime_mutation import clear_stale_runtime_owner
 
+        # 验证标记只属于本轮。恢复回滚后可能跳过 apply，不能沿用旧 worker 的标记。
+        self.transactions = PluginTransactions()
         if clear_stale_runtime_owner():
             launcher_log("已清除上次运行遗留的变更归属记录")
         await self.apply_restore()
@@ -377,7 +379,12 @@ class Launcher:
                 return False
             self.transactions.verify_nonebot = False
             self.transactions.verify_source = False
-        if self.transactions.needs_verification:
+        elif pending and pending["state"] == "recovery_required":
+            launcher_log(
+                "迁移回滚尚未确认，保留管理服务。请在 WebUI 备份恢复中核对失败原因，"
+                "不要删除任务记录或回滚文件。"
+            )
+        elif self.transactions.needs_verification:
             launcher_log("waiting for managed plugin transaction verification")
             ready = await sidecars.wait_worker_ready(
                 worker, self.qq_settings, scheme=scheme, require_warmup=True

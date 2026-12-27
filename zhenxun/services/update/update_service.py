@@ -35,10 +35,13 @@ from zhenxun.configs.repo_config import (
 from zhenxun.services.lifecycle import lifecycle_kernel
 from zhenxun.services.network_proxy import ManagedAsyncClient
 from zhenxun.services.resource_install import (
+    RESOURCE_UPDATE_DISABLED,
+    RESOURCE_UPDATE_LOCK,
     ResourceInstallError,
     ResourceTransaction,
     extract_resources_zip,
     prepare_resource_overlay,
+    resource_updates_disabled,
     resources_ready,
     validate_resources,
 )
@@ -360,10 +363,14 @@ async def _remote_versions(
         except Exception:
             return None, sha
 
-    resource_text, (webui_manifest_text, webui_sha) = await asyncio.gather(
-        _repo_text("resource", "main", "__version__", source),
-        _webui_manifest_and_commit(),
-    )
+    if resource_updates_disabled():
+        resource_text = ""
+        webui_manifest_text, webui_sha = await _webui_manifest_and_commit()
+    else:
+        resource_text, (webui_manifest_text, webui_sha) = await asyncio.gather(
+            _repo_text("resource", "main", "__version__", source),
+            _webui_manifest_and_commit(),
+        )
     resource_version = resource_text.split(":", 1)[-1].strip() or "unknown"
     webui_version = "unknown"
     webui_manifest = False
@@ -478,12 +485,14 @@ async def check_updates(
     global _STATUS_CACHE
     async with _STATUS_LOCK:
         now = time.monotonic()
+        disabled = resource_updates_disabled()
         if (
             not refresh
             and _STATUS_CACHE is not None
             and now - _STATUS_CACHE[0] < _STATUS_CACHE_SECONDS
             and _STATUS_CACHE[1].get("channel") == channel
             and _STATUS_CACHE[1].get("source") == source
+            and _STATUS_CACHE[1].get("resource_updates_disabled") == disabled
         ):
             return {
                 **_STATUS_CACHE[1],
@@ -493,7 +502,9 @@ async def check_updates(
             }
 
         bot_current = _read_version_file(_ROOT / "__version__")
-        resource_current = _read_version_file(_ROOT / "resources" / "__version__")
+        resource_current = "unknown"
+        with suppress(OSError, UnicodeError):
+            resource_current = _read_version_file(_ROOT / "resources" / "__version__")
         webui_current, webui_commit = _read_webui_version()
         errors: list[str] = []
         try:
@@ -514,6 +525,7 @@ async def check_updates(
             "checked_at": _now_iso(),
             "cache_ttl_seconds": _STATUS_CACHE_SECONDS,
             "launcher_managed": bool(os.getenv("ZHENXUN_LAUNCHER_PID")),
+            "resource_updates_disabled": disabled,
             "components": {
                 "bot": _component_status(
                     "bot", bot_current, None, remote["bot"], channel
@@ -597,6 +609,8 @@ def job_status(job_id: str) -> dict[str, Any]:
             progress=100,
             apply_mode="failed",
         )
+    if job.get("startup_resource") and _resource_retry_paused(job):
+        return {**job, "next_retry_at": None, "retry_paused": True}
     if job.get("startup_resource") and job.get("next_retry_at"):
         latest = resource_startup_status()
         if latest and latest["job_id"] != job_id:
@@ -1097,6 +1111,28 @@ def _save_webui_check(check: dict, **changes: Any) -> bool:
     )
 
 
+async def set_resource_updates_disabled(disabled: bool) -> None:
+    """保存实例级资源策略，不打断正在写入或等待重启的资源事务。"""
+    async with _JOB_LOCK:
+        if disabled:
+            active = _ACTIVE_TASK is not None and not _ACTIVE_TASK.done()
+            if (
+                RESOURCE_UPDATE_LOCK.locked()
+                or (pending_job() or {}).get("component") == "resource"
+                or (
+                    active
+                    and _ACTIVE_JOB_ID
+                    and read_job(_ACTIVE_JOB_ID)["component"] == "resource"
+                )
+            ):
+                raise UpdateServiceError("resource_update_busy")
+            RESOURCE_UPDATE_DISABLED.parent.mkdir(parents=True, exist_ok=True)
+            RESOURCE_UPDATE_DISABLED.touch()
+            await stop_resource_update()
+        else:
+            RESOURCE_UPDATE_DISABLED.unlink(missing_ok=True)
+
+
 def resource_update_required(root: Path | None = None) -> bool:
     """判断资源是否过旧、缺失或不满足本体要求。"""
     root = root or _ROOT / "resources"
@@ -1111,6 +1147,16 @@ def resource_update_required(root: Path | None = None) -> bool:
         return True
 
 
+def _resource_retry_paused(job: dict[str, Any]) -> bool:
+    """已停止的启动任务不再向管理页预告重试。"""
+    waiting = (job.get("state") == "failed" and job.get("next_retry_at")) or (
+        job.get("state") == "completed" and not job.get("runtime_ready")
+    )
+    return bool(waiting) and (
+        _RESOURCE_STARTUP_TASK is None or _RESOURCE_STARTUP_TASK.done()
+    )
+
+
 def resource_startup_status() -> dict[str, Any] | None:
     """读取自动资源更新的持久化任务，供已授权管理页面续查。"""
     pointer = _JOBS_ROOT.parent / "resource-startup.json"
@@ -1118,7 +1164,8 @@ def resource_startup_status() -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(pointer.read_text("utf-8"))
-        return read_job(value["job_id"])
+        job = read_job(value["job_id"])
+        return None if _resource_retry_paused(job) else job
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UpdateServiceError("resource_startup_record_invalid") from exc
 
@@ -1127,8 +1174,7 @@ async def _recover_resource_components() -> None:
     """资源可用后依次恢复资源检查和被阻塞的渲染组件。"""
     if lifecycle_kernel.shutdown_requested:
         raise asyncio.CancelledError
-    await lifecycle_kernel.start_components({"warmup:resources"})
-    await lifecycle_kernel.start_components({"warmup:renderer"})
+    await lifecycle_kernel.start_components({"warmup:resources", "warmup:renderer"})
     lifecycle_kernel.component_context("warmup:renderer")
 
 
@@ -1144,7 +1190,7 @@ async def _retry_resource_update() -> None:
         _update_job(previous["job_id"], state="recovery_required", next_retry_at=None)
         logger.error("资源更新结果待核验，已暂停自动覆盖：%s", previous["job_id"])
         return
-    while not lifecycle_kernel.shutdown_requested:
+    while not lifecycle_kernel.shutdown_requested and not resource_updates_disabled():
         job_id = None
         started = time.monotonic()
         try:
@@ -2254,6 +2300,8 @@ async def create_update_job(
         if _PENDING_FILE.exists() or (component == "bot" and applied_update_pending()):
             raise UpdateServiceError("pending_update_exists")
         if component == "resource":
+            if resource_updates_disabled():
+                raise UpdateServiceError("resource_update_disabled")
             previous = resource_startup_status()
             if previous and previous["state"] in {"applying", "recovery_required"}:
                 raise UpdateServiceError("resource_recovery_required")
@@ -2669,6 +2717,8 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
             blocked = "update_package_changed"
         elif not job.get("force") and _git_dirty() is not False:
             blocked = "working_tree_dirty"
+    elif component == "resource" and resource_updates_disabled():
+        blocked = "resource_update_disabled"
     if blocked:
         _update_job(
             job_id,
@@ -2680,7 +2730,7 @@ def apply_pending_update(project_root: Path | None = None) -> bool:
         )
         _PENDING_FILE.unlink(missing_ok=True)
         _remove_tree(_STAGING_ROOT / job_id)
-        logger.warning("本体更新复核未通过，未应用更新: %s", blocked)
+        logger.warning("更新复核未通过，未应用更新: %s", blocked)
         return False
     backup = _BACKUP_ROOT / job_id / component
     dependencies_synced = False

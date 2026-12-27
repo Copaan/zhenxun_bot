@@ -12,7 +12,7 @@ from filelock import FileLock, Timeout
 from ruamel.yaml import YAML, YAMLError
 from ruamel.yaml.comments import CommentedSeq
 
-from .dsh_desktop import DshUnavailable
+from .dsh_desktop import LEGACY_EXECUTOR, DshUnavailable
 
 _BRIDGE_IDS = {"zhenxun-forwarding-retry", "zhenxun-bridge"}
 
@@ -85,8 +85,15 @@ def _is_standard_compaction(node: dict, wanted: dict) -> bool:
         or not all(isinstance(p, dict) for p in items)
     ):
         return False
-    allowed = {p["id"] for p in wanted["config"]}
-    return {p.get("id") for p in items}.issubset(allowed)
+    # 只迁移真寻生成过的默认项，不因 ID 相同而覆写自定义压缩策略。
+    basic, pruner = wanted["config"]
+    defaults = {"maxOverflowRetries": 0, "compactionRetries": 0}
+    allowed = [
+        pruner,
+        {**basic, "config": defaults},
+        {**basic, "config": {"maxOverflowRetries": 0}},
+    ]
+    return all(item in allowed for item in items)
 
 
 def _update_chat(row: dict, wanted: dict) -> bool:
@@ -101,7 +108,9 @@ def _update_chat(row: dict, wanted: dict) -> bool:
         or not all(isinstance(p, dict) for p in plugins)
     ):
         raise _conflict()
-    compaction, executor, guard = wanted["config"]["plugins"]
+    expected = wanted["config"]["plugins"]
+    compaction, guard = expected[0], expected[-1]
+    executor = LEGACY_EXECUTOR
     by_id = {p.get("id"): p for p in plugins}
     existing_compaction = by_id.get(compaction["id"])
     if (
@@ -117,8 +126,11 @@ def _update_chat(row: dict, wanted: dict) -> bool:
     ):
         raise _conflict()
     changed = _update_guard(by_id[guard["id"]], guard)
-    if executor["id"] not in by_id:
-        plugins.insert(0, executor)
+    if executor in expected and executor["id"] not in by_id:
+        plugins.insert(0, executor.copy())
+        changed = True
+    elif executor not in expected and executor["id"] in by_id:
+        plugins.remove(by_id[executor["id"]])
         changed = True
     if existing_compaction is None:
         plugins.insert(0, compaction)

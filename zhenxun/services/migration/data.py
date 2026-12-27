@@ -228,6 +228,13 @@ async def export_data(
     async with context as db:
         if transaction is None and client.capabilities.dialect == "postgres":
             await db.execute_query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        if transaction is None and client.capabilities.dialect == "sqlite":
+            # 逻辑导出可能绕开坏索引，在同一读快照上确认源库完整性。
+            from zhenxun.services.sqlite_health import SQLiteCorruptionError
+
+            _, result = await db.execute_query("PRAGMA integrity_check(1)")
+            if not result or result[0][0] != "ok":
+                raise SQLiteCorruptionError("SQLite 完整性检查未通过")
         source_identity = await export_origins(db, directory)
         for model in models:
             meta = model._meta
@@ -650,7 +657,7 @@ async def import_data(
     if included_tables is not None:
         unexpected &= included_tables
     if strict_tables and unexpected:
-        raise DataError("目标模型缺失，未导入：" + ", ".join(sorted(skipped)))
+        raise DataError("目标模型缺失，未导入：" + ", ".join(sorted(unexpected)))
     report = {
         "tables": {},
         "skipped_tables": skipped,

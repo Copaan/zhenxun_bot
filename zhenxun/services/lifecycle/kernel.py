@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from strenum import StrEnum
 
+from zhenxun.services.startup import StartupCheckError, startup_coordinator
+
 from .deadline import remaining_timeout, shutdown_budget, worker_shutdown_seconds
 
 LifecycleStage = Literal["management", "runtime", "warmup"]
@@ -66,6 +68,8 @@ class LifecycleOperationResult:
 
 
 def _error_code(error: BaseException) -> str:
+    if isinstance(error, StartupCheckError):
+        return error.code
     if isinstance(error, LifecycleError) and str(error):
         return str(error)
     return type(error).__name__
@@ -227,7 +231,8 @@ class _Registration:
 
 
 class LifecycleKernel:
-    def __init__(self) -> None:
+    def __init__(self, *, on_ready: Callable[[set[str]], None] | None = None) -> None:
+        self._on_ready = on_ready
         self._registrations: dict[str, _Registration] = {}
         self._start_order: list[str] = []
         self._operation_lock = asyncio.Lock()
@@ -391,7 +396,7 @@ class LifecycleKernel:
                             "component_dependencies_not_ready:"
                             f"{','.join(sorted(pending))}"
                         )
-                    return
+                    break
                 done, _ = await asyncio.wait(
                     running, return_when=asyncio.FIRST_COMPLETED
                 )
@@ -417,11 +422,22 @@ class LifecycleKernel:
                     if running[task] in self._start_order:
                         started.append(running[task])
 
+        # 整批启动成功后再解除告警，避免致命错误回滚时提前报恢复。
+        if self._on_ready and started:
+            self._on_ready(
+                {
+                    name
+                    for name in started
+                    if self._registrations[name].state is ComponentState.READY
+                }
+            )
+
     def _block_failed_dependants(self, pending: set[str]) -> None:
         for component_id in sorted(pending):
             registration = self._registrations[component_id]
             if not any(
-                self._registrations[dependency].state
+                dependency not in pending
+                and self._registrations[dependency].state
                 in {ComponentState.DEGRADED, ComponentState.FAILED}
                 for dependency in registration.spec.depends_on
             ):
@@ -763,4 +779,6 @@ class LifecycleKernel:
         return sorted(self._dependent_closure(direct)) if direct else []
 
 
-lifecycle_kernel = LifecycleKernel()
+lifecycle_kernel = LifecycleKernel(
+    on_ready=lambda ids: startup_coordinator.resolve_failures("component", ids)
+)

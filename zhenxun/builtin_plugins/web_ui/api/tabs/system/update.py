@@ -4,8 +4,9 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
+from zhenxun.services.resource_install import resource_updates_disabled
 from zhenxun.services.update.update_service import (
     UpdateServiceError,
     cancel_update,
@@ -13,6 +14,7 @@ from zhenxun.services.update.update_service import (
     create_update_job,
     job_status,
     request_update_apply,
+    set_resource_updates_disabled,
 )
 
 from ....base_model import Result
@@ -25,6 +27,10 @@ router = APIRouter(prefix="/update")
 class UpdateCheckRequest(BaseModel):
     channel: Literal["main", "release"] = "main"
     source: Literal["github", "aliyun"] = "aliyun"
+
+
+class ResourcePolicyRequest(BaseModel):
+    disabled: StrictBool
 
 
 class UpdateJobRequest(BaseModel):
@@ -40,6 +46,12 @@ def _service_error(error: UpdateServiceError) -> HTTPException:
     code = str(error)
     if code == "job_not_found":
         return HTTPException(status_code=404, detail="更新任务不存在。")
+    if code == "resource_update_disabled":
+        return HTTPException(status_code=409, detail="请先在高级设置中开启资源更新。")
+    if code == "resource_update_busy":
+        return HTTPException(
+            status_code=409, detail="请先取消资源更新或等待任务完成，再关闭资源更新。"
+        )
     if code in {"update_in_progress", "pending_update_exists"}:
         return HTTPException(status_code=409, detail="已有更新任务正在进行。")
     if code in {"resource_recovery_required", "resource_startup_record_invalid"}:
@@ -95,6 +107,33 @@ async def update_check(payload: UpdateCheckRequest) -> Result:
             channel=payload.channel, source=payload.source, refresh=True
         )
     )
+
+
+@router.get(
+    "/resource-policy",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def read_resource_policy() -> Result:
+    """只读取本机策略，不等待远端版本检查。"""
+    return Result.ok({"resource_updates_disabled": resource_updates_disabled()})
+
+
+@router.post(
+    "/resource-policy",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def update_resource_policy(payload: ResourcePolicyRequest) -> Result:
+    try:
+        await set_resource_updates_disabled(payload.disabled)
+    except UpdateServiceError as error:
+        raise _service_error(error) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=500, detail="资源设置保存失败，请检查配置目录写入权限。"
+        ) from error
+    return await read_resource_policy()
 
 
 @router.post(

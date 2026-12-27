@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -27,10 +28,19 @@ RESOURCE_ENTRIES = (
 
 
 class ResourceInstallError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, summary: str = ""):
+        super().__init__(message)
+        self.summary = summary
 
 
 _INSTALL_STATE = ".zhenxun-resource-state.json"
+RESOURCE_UPDATE_LOCK = asyncio.Lock()
+RESOURCE_UPDATE_DISABLED = Path("data/configs/resource-update.disabled")
+
+
+def resource_updates_disabled() -> bool:
+    """本机自管资源时不允许官方更新覆盖，标记独立于资源包和本体。"""
+    return RESOURCE_UPDATE_DISABLED.exists()
 
 
 def _baseline(target: Path) -> dict[str, str]:
@@ -130,7 +140,8 @@ def _digest(path: Path) -> str | None:
     return digest.hexdigest()
 
 
-def validate_resources(root: Path, spec: Path | None = None) -> str:
+def validate_resource_files(root: Path) -> None:
+    """检查本地渲染必需的文件与目录安全，不限定资源来源。"""
     files = list(_files(root))
     if not any(
         path.relative_to(root).parts[0] == "font"
@@ -138,16 +149,30 @@ def validate_resources(root: Path, spec: Path | None = None) -> str:
         and path.stat().st_size > 0
         for path in files
     ):
-        raise ResourceInstallError("resource_font_missing")
+        raise ResourceInstallError(
+            "resource_font_missing", summary="资源包缺少可用字体，请检查 font 目录"
+        )
     for name in ("palette.json", "theme.css.jinja", "partials/_base.html"):
         path = root / "themes" / "default" / name
         _safe(path)
         if not path.is_file() or not 0 < path.stat().st_size <= 8 * 1024 * 1024:
-            raise ResourceInstallError(f"resource_theme_missing: {name}")
+            raise ResourceInstallError(
+                f"resource_theme_missing: {name}",
+                summary=f"默认主题文件 {name} 缺失或大小异常",
+            )
     try:
         palette = json.loads((root / "themes/default/palette.json").read_text("utf-8"))
         if not isinstance(palette, dict) or not palette:
             raise ValueError("empty palette")
+    except ValueError as error:
+        raise ResourceInstallError(
+            "resource_metadata_invalid", summary="默认主题 palette.json 内容无效"
+        ) from error
+
+
+def validate_resources(root: Path, spec: Path | None = None) -> str:
+    validate_resource_files(root)
+    try:
         version_file = root / "__version__"
         if not version_file.is_file() or version_file.stat().st_size > 4096:
             raise ValueError("version missing")
@@ -160,10 +185,15 @@ def validate_resources(root: Path, spec: Path | None = None) -> str:
                 if line.strip().startswith("require_resources_version:"):
                     requirement = line.split(":", 1)[1].strip().strip("'\"")
         if Version(version) not in SpecifierSet(requirement):
-            raise ResourceInstallError("resource_version_incompatible")
+            raise ResourceInstallError(
+                "resource_version_incompatible",
+                summary=f"当前资源版本 {version}，本体要求 {requirement}",
+            )
         return version
-    except (ValueError, OSError) as error:
-        raise ResourceInstallError("resource_metadata_invalid") from error
+    except ValueError as error:
+        raise ResourceInstallError(
+            "resource_metadata_invalid", summary="资源版本记录或本体版本要求无效"
+        ) from error
 
 
 def resources_ready(root: Path, spec: Path | None = None) -> bool:

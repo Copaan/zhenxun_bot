@@ -215,7 +215,29 @@ export function chatTools(ctx, desktopChat = false) {
     Object.assign(state, {signature, inputId:messageId, userData})
     return result
   }
-  return {admit,bind,clear,verify,clearRun:(agent,id)=>{if(active.get(agent)?.lease.runId===id) clear(agent)},has,nativeSearch:agent=>active.get(agent)?.nativeSearch===true}
+  /** 0.4 桌面会在 Agent 本层追加电脑操作工具，restrict 只过滤继承项。
+   * 仅在真寻聊天作用域向模型和执行器提供本轮注册的原始工具对象。 */
+  function isolate(agent) {
+    const tools = agent.ctx.tools
+    tools.restrict({ allow: [] })
+    if (typeof tools.setRoot !== 'function') return
+    let source
+    const owned = def => def && active.get(agent)?.definitions.get(def.name) === def
+    tools.setRoot({
+      include(registry) { source = registry; return () => { source = undefined } },
+      register() { throw new Error('Register through scoped tools') },
+      get(name, scope) {
+        const def = source?.get(name, scope)
+        return owned(def) ? def : undefined
+      },
+      getAll(scope) { return source?.getAll(scope).filter(owned) ?? [] }
+    })
+    agent.ctx.on('system-prompt/assemble', async (_, context, next) => {
+      const prompt = await next()
+      return {...prompt, sections: prompt.sections.filter(s => s.name !== 'computer-use:dsh-cua')}
+    })
+  }
+  return {admit,bind,clear,verify,isolate,clearRun:(agent,id)=>{if(active.get(agent)?.lease.runId===id) clear(agent)},has,nativeSearch:agent=>active.get(agent)?.nativeSearch===true}
 }
 
 function bindDesktopInput(ctx, config, bridge, native) {
@@ -388,7 +410,7 @@ export async function apply(ctx, config) {
   }
 
   ctx.on('agent/created', async ({ agent, signal }) => {
-    agent.ctx.tools.restrict({ allow: [] })
+    bridge.isolate(agent)
     await authorize(agent, undefined, signal)
   })
   ctx.on('agent/pre-step', async (payload, next) => {

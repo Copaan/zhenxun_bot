@@ -121,11 +121,19 @@ def ensure_webui_secret() -> bool:
         return False
     if Config.get_config("web-ui", "secret"):
         return False
-    persist_webui_credentials(
-        username,
-        password_hash,
-        secrets.token_urlsafe(32),
-    )
+    from zhenxun.services.migration.restore import business_blocked
+    from zhenxun.services.migration.state import write_startup_configuration
+
+    secret = secrets.token_urlsafe(32)
+    if business_blocked():
+        # 导入时由父任务记录两份配置；回滚或待人工核对时只在内存中启用密钥。
+        simple, plugins = _credential_documents(username, password_hash, secret)
+        if write_startup_configuration(PLUGIN_CONFIG, plugins.decode("utf-8")):
+            if not write_startup_configuration(SIMPLE_CONFIG, simple.decode("utf-8")):
+                raise RuntimeError("migration_record_changed")
+        Config.set_config("web-ui", "secret", secret)
+    else:
+        persist_webui_credentials(username, password_hash, secret)
     return True
 
 

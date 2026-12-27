@@ -2,17 +2,27 @@
 
 import asyncio
 from datetime import date, datetime, timedelta
+from pathlib import Path
 import secrets
+import sqlite3
 import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
+from tortoise import Tortoise
 from tortoise.expressions import Q
 
 from zhenxun.configs.config import Config
 from zhenxun.models.chat_history import ChatHistory, ChatHistoryMaintenance
+from zhenxun.services.db_context.utils import db_dialect
 from zhenxun.services.log import logger
+from zhenxun.services.message_load import (
+    confirm_sqlite_integrity,
+    signal_sqlite_damage,
+    sqlite_damage,
+)
+from zhenxun.services.sqlite_health import check_file, wal_version_risk
 from zhenxun.utils.time_utils import TimeUtils
 
 from ....base_model import Result
@@ -23,6 +33,8 @@ router = APIRouter(prefix="/history", dependencies=[authentication()])
 _previews = {}
 _active = {}
 _tasks = set()
+_check: dict[Path, dict] = {}
+_DAMAGED = "SQLite 文件或索引疑似损坏，已暂停清理。请保留原库并检查完整性。"
 
 
 class Retention(BaseModel):
@@ -115,6 +127,65 @@ async def _read(query, operation):
         return await webui_db_call(query, operation)
     except (TimeoutError, asyncio.TimeoutError) as exc:
         raise HTTPException(503, "数据库繁忙，请稍后重试") from exc
+    except Exception as exc:
+        if signal_sqlite_damage(exc):
+            raise HTTPException(503, _DAMAGED) from exc
+        raise
+
+
+def _sqlite_path() -> Path | None:
+    """只检查实际运行中的 SQLite 文件，不接受前端指定路径。"""
+    if db_dialect() != "sqlite":
+        return None
+    filename = Tortoise.get_connection("default").filename
+    return Path(filename).resolve() if filename != ":memory:" else None
+
+
+def _ensure_cleanup_allowed():
+    if sqlite_damage() is not None:
+        raise HTTPException(409, _DAMAGED)
+
+
+@router.post("/integrity")
+async def check_integrity():
+    """在已有维护锁内异步执行一次只读检查，通过状态接口续查。"""
+    path = _sqlite_path()
+    if path is None:
+        raise HTTPException(409, "仅支持文件型 SQLite 数据库")
+    lock = ChatHistory.maintenance_lock
+    if lock.locked():
+        raise HTTPException(409, "已有维护任务正在运行")
+    await lock.acquire()
+    previous = sqlite_damage()
+    result = _check[path] = {"state": "checking", "updated": None}
+    _previews.clear()
+
+    async def work():
+        outcome = "inconclusive"
+        try:
+            check = asyncio.create_task(asyncio.to_thread(check_file, path))
+            try:
+                await asyncio.shield(check)
+            except asyncio.CancelledError:
+                await asyncio.gather(check, return_exceptions=True)
+                raise
+            if path == _sqlite_path() and confirm_sqlite_integrity(previous):
+                outcome = "ok"
+        except Exception as exc:
+            if path == _sqlite_path() and signal_sqlite_damage(exc):
+                outcome = "corrupt"
+            else:
+                logger.warning(
+                    f"SQLite 检查未完成：{type(exc).__name__}", "chat_history"
+                )
+        finally:
+            result.update(state=outcome, updated=TimeUtils.now())
+            lock.release()
+
+    task = asyncio.create_task(work())
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return Result.ok(dict(result))
 
 
 def _policy():
@@ -126,17 +197,44 @@ def _policy():
 
 @router.get("/status")
 async def history_status():
-    jobs = await _read(ChatHistoryMaintenance.all().values(), "History.maintenance")
+    path = _sqlite_path()
+    jobs_error = None
+    try:
+        jobs = await _read(ChatHistoryMaintenance.all().values(), "History.maintenance")
+    except HTTPException as exc:
+        if path is None or exc.status_code != 503:
+            raise
+        jobs = []
+        jobs_error = "维护记录暂不可读，已提交数量待确认。"
     for job in jobs:
-        if job["status"] == "running" and job["boot"] != ChatHistory.maintenance_boot:
-            job["status"] = "interrupted"
+        if job["status"] == "running":
+            fallback = ChatHistory.unsaved_status.get(job["slot"])
+            if fallback and fallback[0] == job["run_id"]:
+                job["status"] = fallback[1]
+            elif (
+                job["boot"] != ChatHistory.maintenance_boot
+                or not ChatHistory.maintenance_lock.locked()
+            ):
+                job["status"] = "interrupted"
         job.pop("boot")
+    sqlite = None
+    if path is not None:
+        sqlite = {
+            **_check.get(path, {"state": "unchecked", "updated": None}),
+            "version": sqlite3.sqlite_version,
+            "wal_risk": wal_version_risk(sqlite3.sqlite_version_info),
+            "damaged": sqlite_damage() is not None,
+        }
+        if sqlite["damaged"] and sqlite["state"] in {"ok", "unchecked"}:
+            sqlite.update(state="corrupt", updated=None)
     return Result.ok(
         {
             "policy": _policy(),
             "recording": Config.get_config("chat_history", "FLAG", True),
             "timezone": str(TimeUtils.zone()),
             "jobs": jobs,
+            "jobs_error": jobs_error,
+            "sqlite": sqlite,
         }
     )
 
@@ -183,6 +281,7 @@ async def browse(selection: Browse):
 @router.post("/preview")
 async def preview(selection: Preview, request: Request):
     subject = _subject(request)
+    _ensure_cleanup_allowed()
     query = selection.query(True)
     if selection.action == "segments":
         query = query.filter(segments__isnull=False)
@@ -213,6 +312,7 @@ async def preview(selection: Preview, request: Request):
 @router.post("/execute")
 async def execute(confirm: Confirm, request: Request):
     subject = _subject(request)
+    _ensure_cleanup_allowed()
     record = _previews.get(confirm.token)
     if not record or record[0] <= time.monotonic() or record[1] != subject:
         raise HTTPException(409, "预览已失效，请重新预览")
@@ -249,8 +349,10 @@ async def execute(confirm: Confirm, request: Request):
         task = asyncio.create_task(work())
         _tasks.add(task)
         task.add_done_callback(_tasks.discard)
-    except BaseException:
+    except BaseException as exc:
         lock.release()
+        if signal_sqlite_damage(exc):
+            raise HTTPException(503, _DAMAGED) from exc
         raise
     return Result.ok({"run_id": job.run_id})
 

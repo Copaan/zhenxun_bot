@@ -9,7 +9,9 @@ from zhenxun.services.message_load import (
     is_db_unhealthy,
     signal_db_recovered,
     signal_db_unhealthy,
+    signal_sqlite_damage,
 )
+from zhenxun.services.sqlite_health import is_locked
 
 from .config import (
     DB_TIMEOUT_SECONDS,
@@ -26,12 +28,6 @@ _DB_UNHEALTHY_TIMEOUT_SECONDS = 30.0
 _SQLITE_STALL_TIMEOUT_SECONDS = 60.0
 _DB_RECOVERY_STREAK = 0
 _DB_RECOVERY_STREAK_REQUIRED = 3
-_SQLITE_LOCK_PATTERNS = (
-    "database is locked",
-    "database is busy",
-    "database table is locked",
-    "database table is busy",
-)
 
 
 def db_dialect(connection: Any = None) -> Dialect:
@@ -131,24 +127,25 @@ async def with_db_timeout(
         return result
     except asyncio.TimeoutError:
         reason = f"{operation or 'database_operation'} from {source or '-'}"
-        if db_dialect() == "sqlite":
-            _signal_unhealthy(_SQLITE_STALL_TIMEOUT_SECONDS, reason, source)
-            logger.warning(
-                "SQLite 数据库操作超时，疑似 aiosqlite worker/连接被锁等待卡住",
-                LOG_COMMAND,
-            )
-        else:
-            _signal_unhealthy(_DB_UNHEALTHY_TIMEOUT_SECONDS, reason, source)
-        if operation:
-            logger.error(
-                f"数据库操作超时: {operation} (>{timeout}s) 来源: {source}",
-                LOG_COMMAND,
-            )
+        dialect = db_dialect()
+        duration = (
+            _SQLITE_STALL_TIMEOUT_SECONDS
+            if dialect == "sqlite"
+            else _DB_UNHEALTHY_TIMEOUT_SECONDS
+        )
+        _signal_unhealthy(duration, reason, source)
+        logger.error(
+            f"数据库操作超时: {operation or '-'} 来源: {source or '-'} "
+            f"dialect={dialect} elapsed={loop.time() - start_time:.3f}s "
+            f"budget={deadline - start_time:.3f}s",
+            LOG_COMMAND,
+        )
         raise
     except Exception as exc:
-        message = str(exc).casefold()
-        if db_dialect() == "sqlite" and any(
-            pattern in message for pattern in _SQLITE_LOCK_PATTERNS
+        if (
+            db_dialect() == "sqlite"
+            and not signal_sqlite_damage(exc)
+            and is_locked(exc)
         ):
             _signal_unhealthy(
                 _SQLITE_STALL_TIMEOUT_SECONDS,

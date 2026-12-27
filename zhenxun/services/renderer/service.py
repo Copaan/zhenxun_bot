@@ -158,9 +158,13 @@ class RendererService:
         except TemplateNotFound:
             return f"<!-- Asset not found: {namespaced_path} -->"
 
-    async def initialize(self):
+    async def initialize(self, *, restart: bool = False):
         if self._closed:
-            raise RuntimeError("renderer_closing")
+            # 仅生命周期重试可重新打开已清理的实例，普通渲染请求不能唤醒它。
+            if not restart or self._initialization_task is not None:
+                raise RuntimeError("renderer_closing")
+            engine_manager.reopen()
+            self._closed = False
         if self._initialized:
             return
         if self._initialization_task is None:

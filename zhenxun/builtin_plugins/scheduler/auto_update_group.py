@@ -33,7 +33,7 @@ async def _refresh_accounts(task, refresh):
 
     async with core_task_run(task) as run:
         run.update(unit="accounts", failed=0, skipped=0)
-        if should_pause_db_tasks():
+        if should_pause_db_tasks(maintenance=True):
             run.update(status="skipped", reason="db_pressure")
             return
         bots = list(nonebot.get_bots().values())
@@ -64,7 +64,7 @@ async def _prune_stale_tags():
     from zhenxun.services.scheduler.lifecycle import core_task_run
 
     async with core_task_run("static_group_tags_cleanup") as run:
-        if should_pause_db_tasks():
+        if should_pause_db_tasks(maintenance=True):
             run.update(status="skipped", reason="db_pressure")
             return
         result = await tag_manager.prune_stale_group_links_report()

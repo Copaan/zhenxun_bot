@@ -117,6 +117,7 @@ def _sqlite_paths(orm_module: Any) -> tuple[list[Path], bool]:
 
 def _backup_sqlite(paths: list[Path], revision: str) -> Path:
     from zhenxun.services.migration.state import sqlite_fingerprint
+    from zhenxun.services.sqlite_health import verify_integrity
 
     root = _backup_root(revision)
     root.mkdir(parents=True, exist_ok=True)
@@ -158,6 +159,7 @@ def _backup_sqlite(paths: list[Path], revision: str) -> Path:
             ):
                 source.backup(target)
         with closing(sqlite3.connect(backup)) as database:
+            verify_integrity(database)
             fingerprint = sqlite_fingerprint(database)
         entries.append(
             {

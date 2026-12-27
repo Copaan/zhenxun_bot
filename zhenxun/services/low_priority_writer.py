@@ -8,7 +8,11 @@ import time
 from typing import Any
 
 from zhenxun.services.log import logger
-from zhenxun.services.message_load import should_pause_db_tasks, signal_db_unhealthy
+from zhenxun.services.message_load import (
+    should_pause_db_tasks,
+    signal_db_unhealthy,
+    signal_sqlite_damage,
+)
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 
 LOG_COMMAND = "LowPriorityWriter"
@@ -292,7 +296,10 @@ def _mark_failure(state: _WriterState, reason: str, exc: Exception) -> None:
         state.config.backoff_max_seconds,
     )
     state.backoff_until = time.monotonic() + backoff
-    signal_db_unhealthy(_DB_UNHEALTHY_SECONDS, reason=f"{state.config.name}:{reason}")
+    if not signal_sqlite_damage(exc):
+        signal_db_unhealthy(
+            _DB_UNHEALTHY_SECONDS, reason=f"{state.config.name}:{reason}"
+        )
     logger.warning(
         f"{reason}写入 {state.config.name} 失败, "
         f"backoff={backoff:.0f}s, backlog={len(state.buffer)}",

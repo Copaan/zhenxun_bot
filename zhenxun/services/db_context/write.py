@@ -360,6 +360,15 @@ async def write_scope(connection=None):
     scope_token = _scope.set(batch)
     try:
         yield
+    except Exception as exc:
+        if own and getattr(connection, "connection_name", "default") == "default":
+            from zhenxun.services.message_load import signal_sqlite_damage
+
+            from .utils import db_dialect
+
+            if db_dialect(connection) == "sqlite":
+                signal_sqlite_damage(exc)
+        raise
     finally:
         try:
             if own:

@@ -55,7 +55,7 @@ def _inactive_guard(bot, scope, group_id, last_message_at, channel_id=None):
             else activity.observed_since,
         )
         return (
-            not should_pause_db_tasks()
+            not should_pause_db_tasks(maintenance=True)
             and bool(Config.get_config("chat_history", "FLAG"))
             and bool(Config.get_config("chat_check", "STATUS"))
             and time.monotonic() - observed > _INACTIVE_SECONDS
@@ -74,7 +74,7 @@ async def check_inactive_groups():
         run.update(
             failed=0, examined=0, no_history=0, not_eligible=0, empty_directories=0
         )
-        if should_pause_db_tasks():
+        if should_pause_db_tasks(maintenance=True):
             run.update(status="skipped", reason="db_pressure")
             return
         if not Config.get_config("chat_history", "FLAG"):

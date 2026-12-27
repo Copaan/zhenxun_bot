@@ -894,12 +894,15 @@ def _native_snapshot(identity: dict, destination: Path) -> dict | None:
     from contextlib import closing
     import sqlite3
 
+    from zhenxun.services.sqlite_health import verify_integrity
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     with (
         closing(sqlite3.connect(identity["file"], timeout=3)) as source,
         closing(sqlite3.connect(destination)) as target,
     ):
         source.backup(target)
+        verify_integrity(target)
         fingerprint = tasks.sqlite_fingerprint(target)
     return {
         "file": identity["file"],
