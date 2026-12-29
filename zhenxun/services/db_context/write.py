@@ -21,7 +21,15 @@ from tortoise.backends.sqlite import client as sqlite_client
 from tortoise.connection import connections
 from tortoise.exceptions import TransactionManagementError
 
+from zhenxun.services.platform_identity import (
+    CURRENT_PLATFORM_SCOPE,
+    LEGACY_IDENTITY_TABLES,
+    UnsafeLegacyIdentityWrite,
+    is_isolated_scope,
+)
 from zhenxun.utils.exception import DependencyUnavailable
+
+from .utils import entering_transaction
 
 Effect = Callable[[], Awaitable[Any]]
 _scope: ContextVar[WriteBatch | None] = ContextVar("cache_write_batch", default=None)
@@ -148,10 +156,15 @@ def _install_transaction_hooks() -> None:
                 async def ensure_locked_connection():
                     nonlocal acquired
                     acquired = True
+                    if timing is not None:
+                        timing.lock_wait = time.perf_counter() - started
                     await ensure_connection()
 
                 track_lock = not pooled and hasattr(context, "_trxlock")
                 if track_lock:
+                    timing = entering_transaction.get()
+                    if timing is not None:
+                        started = time.perf_counter()
                     context.ensure_connection = ensure_locked_connection
                 try:
                     if getattr(
@@ -457,9 +470,17 @@ async def notify_bulk_write(model) -> None:
 class WriteQuery:
     """Preserve lazy ORM execution while observing QuerySet writes."""
 
-    def __init__(self, query, model):
+    def __init__(self, query, model, guard: Callable[[], None]):
         self.query = query
         self.model = model
+        self.guard = None
+        if (
+            model.requires_business_identity
+            or model._meta.db_table in LEGACY_IDENTITY_TABLES
+        ):
+            guard()
+            self.guard = guard
+            self.platform_scope = CURRENT_PLATFORM_SCOPE.get()
 
     def __getattr__(self, name):
         return getattr(self.query, name)
@@ -468,6 +489,14 @@ class WriteQuery:
         return self._execute().__await__()
 
     async def _execute(self):
+        # 惰性查询可能在另一个任务或授权范围外才执行。
+        if self.guard is not None:
+            if (
+                is_isolated_scope(self.platform_scope)
+                and self.platform_scope != CURRENT_PLATFORM_SCOPE.get()
+            ):
+                raise UnsafeLegacyIdentityWrite("跨平台执行延迟写入")
+            self.guard()
         async with write_scope(getattr(self.query, "_db", None)):
             result = await self.query
             await notify_bulk_write(self.model)

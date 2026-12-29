@@ -7,11 +7,11 @@ from nonebot import on_message
 from nonebot.adapters import Bot
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot_plugin_alconna import At, Hyper, Image, Text, UniMsg
-from nonebot_plugin_uninfo import Uninfo
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from zhenxun.models.group_member_info import GroupInfoUser
 from zhenxun.utils.depends import UserName
+from zhenxun.utils.dispatch import EventUninfo
 
 from ....config import AVA_URL
 from ....security import (
@@ -120,7 +120,7 @@ async def _(
     bot: Bot,
     message: UniMsg,
     event: MessageEvent,
-    session: Uninfo,
+    session: EventUninfo,
     uname: str = UserName(),
 ):
     global ID2NAME, ID_LIST

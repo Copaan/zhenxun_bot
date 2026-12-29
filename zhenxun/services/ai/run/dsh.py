@@ -312,8 +312,14 @@ class _Turn:
         flight = self.binding.get("inflight") or {}
         if flight.get("run_id") != self.context.run.run_id:
             raise DshUnavailable("运行归属已变化，未提交输入。")
-        await self.update_binding(inflight={**flight, "submission": phase})
-        self.context.run.operations.setdefault("dsh", {})["submission"] = phase
+        diagnostics = self.context.run.operations.setdefault("dsh", {})
+        changes: dict[str, Any] = {"inflight": {**flight, "submission": phase}}
+        if self.binding.get("pending_recovery"):
+            diagnostics["recovery_submission"] = phase
+            if phase == "accepted":
+                changes["pending_recovery"] = None
+        await self.update_binding(**changes)
+        diagnostics["submission"] = phase
 
     @property
     def lease_path(self) -> Path:
@@ -1048,28 +1054,22 @@ class DshRuntime:
                 quarantine = binding.get("quarantined")
                 if activity is Foreground.MISSING:
                     await rotate("missing")
-                elif not agent and quarantine in ROTATE_QUARANTINES:
-                    await rotate(quarantine)
                 else:
-                    await clear_stale()
-                    observed = await client.rpc(
-                        "session/projections", {"sessionId": binding["remote_id"]}
+                    observed = await Foreground.desktop_projection(
+                        client, binding["remote_id"]
                     )
-                    if (
-                        isinstance(observed, dict)
-                        and observed.get("kind") == "migration-required"
-                    ):
-                        await rotate("unreadable")
+                    if not agent and quarantine in ROTATE_QUARANTINES:
+                        await rotate(quarantine)
                     elif not binding.get("created"):
                         await rotate("partial_create")
+                    else:
+                        await clear_stale()
             else:
                 await clear_stale()
             if (
                 not binding.get("created")
                 and binding.get("creation") != "before_prompt"
-                and await client.rpc(
-                    "session/projections", {"sessionId": binding["remote_id"]}
-                )
+                and await Foreground.desktop_projection(client, binding["remote_id"])
                 is not None
             ):
                 # 桌面对已存在且不可复用的同名会话会另起新 ID，先换用新会话 ID。
@@ -1207,9 +1207,7 @@ class DshRuntime:
                 cwd=str(workspace.resolve()),
             )
         if observed is None:
-            observed = await client.rpc(
-                "session/projections", {"sessionId": binding["remote_id"]}
-            )
+            observed = await Foreground.desktop_projection(client, binding["remote_id"])
         if not observed or observed.get("kind") != "sequenced":
             raise DshUnavailable("原会话不存在或需要桌面处理格式升级。")
         info = DshControl.describe(
@@ -1233,8 +1231,8 @@ class DshRuntime:
             "workspace/unarchiveSession", {"sessionId": binding["remote_id"]}
         )
         if not state["active"]:
-            refreshed = await client.rpc(
-                "session/projections", {"sessionId": binding["remote_id"]}
+            refreshed = await Foreground.desktop_projection(
+                client, binding["remote_id"]
             )
             turn.cold_revision = None
             turn.check_cold_inbox(refreshed, info["preset"])

@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import AsyncIterator, Hashable
+from collections.abc import AsyncIterator, Callable, Hashable
 import contextlib
+from contextlib import closing
+from contextvars import copy_context
 from functools import partial
 import hashlib
 from html.parser import HTMLParser
@@ -9,7 +11,8 @@ import io
 import math
 from pathlib import Path
 import re
-from typing import Any
+from threading import Lock
+from typing import Any, TypeVar
 from urllib.parse import urljoin, urlparse
 from urllib.request import url2pathname
 
@@ -48,6 +51,11 @@ _MAX_SIDE = 16000
 """单张图片的最大物理边长，blitz 上限为 16384"""
 _MAX_PIXELS = 60_000_000
 """单张图片的最大物理像素数，blitz 上限为 64M"""
+_LARGE_PIXELS = 4 * 1024**2
+"""单份 RGBA 缓冲达到 16 MiB 时限制大图并发。"""
+_RENDER_SLOTS = 3
+_LARGE_SLOTS = 1
+_T = TypeVar("_T")
 _MAX_DEPTH = 512
 _JPEG_MAX_SIDE = 65000
 _ROOT_ID = "zx-render-root"
@@ -348,8 +356,11 @@ def _encode(image: Image.Image, image_type: str, quality: int) -> bytes:
     buffer = io.BytesIO()
     if image_type == "png":
         image.save(buffer, "PNG")
+    elif image.mode == "RGB":
+        image.save(buffer, "JPEG", quality=quality, subsampling=0)
     else:
-        image.convert("RGB").save(buffer, "JPEG", quality=quality, subsampling=0)
+        with closing(image.convert("RGB")) as rgb:
+            rgb.save(buffer, "JPEG", quality=quality, subsampling=0)
     return buffer.getvalue()
 
 
@@ -386,18 +397,25 @@ def stitch_pages(pages: list[bytes]) -> bytes:
     """
     if len(pages) == 1:
         return pages[0]
-    images = [Image.open(io.BytesIO(page)) for page in pages]
-    width = max(image.width for image in images)
-    height = sum(image.height for image in images)
-    image_type = (
-        "png" if height > _JPEG_MAX_SIDE or images[0].format == "PNG" else "jpeg"
-    )
-    canvas = Image.new("RGB", (width, height), "#ffffff")
-    top = 0
-    for image in images:
-        canvas.paste(image.convert("RGB"), (0, top))
-        top += image.height
-    return _encode(canvas, image_type, 90)
+    with contextlib.ExitStack() as stack:
+        # Pillow 此时仅读取文件头，粘贴时才逐页解码。
+        images = [stack.enter_context(Image.open(io.BytesIO(page))) for page in pages]
+        width = max(image.width for image in images)
+        height = sum(image.height for image in images)
+        image_type = (
+            "png" if height > _JPEG_MAX_SIDE or images[0].format == "PNG" else "jpeg"
+        )
+        with closing(Image.new("RGB", (width, height), "#ffffff")) as canvas:
+            top = 0
+            for image in images:
+                if image.mode == "RGB":
+                    canvas.paste(image, (0, top))
+                else:
+                    with closing(image.convert("RGB")) as rgb:
+                        canvas.paste(rgb, (0, top))
+                top += image.height
+                image.close()
+            return _encode(canvas, image_type, 90)
 
 
 class _RenderGate:
@@ -405,13 +423,21 @@ class _RenderGate:
 
     def __init__(self) -> None:
         self.active = 0
+        self._slots = asyncio.Semaphore(_RENDER_SLOTS)
+        self._large = asyncio.Semaphore(_LARGE_SLOTS)
         self._idle = asyncio.Event()
         self._idle.set()
         self._open = asyncio.Event()
         self._open.set()
 
+    def _leave(self) -> None:
+        self.active -= 1
+        if not self.active:
+            self._idle.set()
+
     @contextlib.asynccontextmanager
     async def track(self) -> AsyncIterator[None]:
+        """资源更新按完整作业排空，网络等待不占用工作线程许可。"""
         while not self._open.is_set():
             await self._open.wait()
         self.active += 1
@@ -419,9 +445,52 @@ class _RenderGate:
         try:
             yield
         finally:
-            self.active -= 1
-            if not self.active:
-                self._idle.set()
+            self._leave()
+
+    async def run(self, work: Callable[[], _T], *, large: bool = False) -> _T:
+        """取消与线程入口竞争领取作业；已领取的作业必须等线程实际结束。"""
+        lock = Lock()
+        pending: Callable[[], _T] | None = partial(copy_context().run, work)
+
+        def take() -> Callable[[], _T] | None:
+            nonlocal pending
+            with lock:
+                claimed, pending = pending, None
+                return claimed
+
+        def execute() -> _T:
+            claimed = take()
+            if claimed is None:
+                raise asyncio.CancelledError
+            return claimed()
+
+        with contextlib.ExitStack() as stack:
+            # 大图先排队，避免占住普通任务的名额。
+            if large:
+                await self._large.acquire()
+                stack.callback(self._large.release)
+            await self._slots.acquire()
+            stack.callback(self._slots.release)
+            future = asyncio.get_running_loop().run_in_executor(None, execute)
+            owned = stack.pop_all()
+
+        def finish(done: asyncio.Future[_T]) -> None:
+            owned.close()
+            if not done.cancelled():
+                done.exception()
+
+        future.add_done_callback(finish)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # 调用方将退出 track，未结束的线程仍须计入排空等待。
+            if take() is not None:
+                future.cancel()
+            elif not future.done():
+                self.active += 1
+                self._idle.clear()
+                future.add_done_callback(lambda _: self._leave())
+            raise
 
     async def wait_idle(self) -> None:
         await self._idle.wait()
@@ -437,6 +506,19 @@ class _RenderGate:
 
 
 _GATE = _RenderGate()
+
+
+def rendering_busy() -> bool:
+    """是否仍有渲染、分页拼接或调用者已取消的在途工作。"""
+    return _GATE.active > 0
+
+
+async def join_pages(pages: list[bytes]) -> bytes:
+    """两处单图出口共用大图额度，单页直接返回。"""
+    if len(pages) == 1:
+        return pages[0]
+    async with _GATE.track():
+        return await _GATE.run(partial(stitch_pages, pages), large=True)
 
 
 @contextlib.asynccontextmanager
@@ -479,6 +561,7 @@ class _RenderJob:
         self.uses_vh = False
         self.body_out_of_flow = False
         self.overflow: list[tuple[str, int, str]] = []
+        self.boxes: dict[str, tuple[float, ...]] | None = None
         self.images: list[tuple[str, str]] = []
         self.urls: list[str] = []
         self.css: list[str] = [_NO_ANIMATION_CSS]
@@ -563,14 +646,11 @@ class _RenderJob:
 class BlitzEngine(BaseScreenshotEngine):
     """使用 blitz 将 HTML 渲染为图片的截图引擎"""
 
-    _MAX_CONCURRENT_RENDER = 3
-
     def __init__(self) -> None:
         self._blitz: Any = None
-        self._semaphore = asyncio.Semaphore(self._MAX_CONCURRENT_RENDER)
 
     def busy(self) -> bool:
-        return _GATE.active > 0
+        return rendering_busy()
 
     async def initialize(self) -> None:
         global _fonts_registered
@@ -596,9 +676,10 @@ class BlitzEngine(BaseScreenshotEngine):
 
     async def warmup(self) -> None:
         await self.initialize()
-        await asyncio.to_thread(
-            self._blitz.render_jpeg, "<p>真寻</p>", width=100, height=40
-        )
+        async with _GATE.track():
+            await _GATE.run(
+                partial(self._blitz.render_jpeg, "<p>真寻</p>", width=100, height=40)
+            )
 
     async def close(self) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
@@ -670,30 +751,26 @@ class BlitzEngine(BaseScreenshotEngine):
         if not job.blurs:
             return self._layer(job, height, scale, css)
         image = self._layer(job, height, scale, css + _BLUR_BASE_CSS)
+        layer = partial(self._layer, job, height, scale, transparent=True)
         for radius in job.blurs:
-            blurred = self._layer(
-                job,
-                height,
-                scale,
-                css + _blur_css(radius, False),
-                transparent=True,
-                blur=radius,
-            )
-            mask = self._layer(
-                job, height, scale, css + _blur_css(radius, True), transparent=True
-            )
-            alpha = ImageChops.multiply(blurred.getchannel("A"), mask.getchannel("A"))
-            blurred.putalpha(alpha)
-            image.alpha_composite(blurred)
-        front = self._layer(job, height, scale, css + _BLUR_FRONT_CSS, transparent=True)
-        image.alpha_composite(front)
+            with closing(layer(css + _blur_css(radius, False), blur=radius)) as blurred:
+                with closing(layer(css + _blur_css(radius, True))) as mask:
+                    alpha = ImageChops.multiply(
+                        blurred.getchannel("A"), mask.getchannel("A")
+                    )
+                with closing(alpha):
+                    blurred.putalpha(alpha)
+                image.alpha_composite(blurred)
+        with closing(layer(css + _BLUR_FRONT_CSS)) as front:
+            image.alpha_composite(front)
         return image
 
     def _render(self, job: _RenderJob, height: int | None, scale: float) -> bytes:
         if job.blurs:
             if height is None:
                 height = self._page_height(job, None)
-            return _encode(self._rgba(job, height, scale), job.image_type, job.quality)
+            with closing(self._rgba(job, height, scale)) as image:
+                return _encode(image, job.image_type, job.quality)
         options = self._options(job)
         if job.image_type == "png":
             return self._blitz.render_png(
@@ -799,17 +876,10 @@ class BlitzEngine(BaseScreenshotEngine):
             **self._options(job),
         )
 
-    def _box(self, job: _RenderJob, element_id: str) -> tuple[float, ...]:
-        return self._layout(job).get_box(element_id)
-
     def _render_clip(
-        self, job: _RenderJob, boxes: dict[str, tuple[float, ...]] | None
+        self, job: _RenderJob, bounds: tuple[float, ...]
     ) -> list[bytes] | None:
-        assert job.clip_id
-        if boxes and job.clip_id in boxes:
-            x, y, width, height = boxes[job.clip_id]
-        else:
-            x, y, width, height = self._box(job, job.clip_id)
+        x, y, width, height = bounds
         if width <= 0 or height <= 0:
             return None
         padding = job.clip_padding
@@ -825,17 +895,11 @@ class BlitzEngine(BaseScreenshotEngine):
             min(math.ceil((x + width + padding) * scale), image.width),
             min(math.ceil(bottom * scale), image.height),
         )
-        return [_encode(image.crop(box), job.image_type, job.quality)]
+        with closing(image), closing(image.crop(box)) as cropped:
+            return [_encode(cropped, job.image_type, job.quality)]
 
-    def _render_pages(self, job: _RenderJob) -> list[bytes]:
-        """渲染整页，超出单图上限时先降低倍率，仍超出则分页
-
-        参数:
-            job: 渲染参数
-
-        返回:
-            list[bytes]: 页面图片
-        """
+    def _prepare_layout(self, job: _RenderJob) -> None:
+        """复用文字裁剪、图片缩放及选区必需的布局，不跨线程持有模板。"""
         template = None
         if job.overflow:
             template = self._layout(job)
@@ -846,13 +910,24 @@ class BlitzEngine(BaseScreenshotEngine):
         boxes = self._shrink_images(job, template) if job.images else None
         if boxes is None and template is not None:
             boxes = template.boxes()
-        if job.clip_id and (clipped := self._render_clip(job, boxes)):
+        if boxes is None:
+            boxes = {}
+        if job.clip_id and job.clip_id not in boxes:
+            boxes[job.clip_id] = self._layout(job).get_box(job.clip_id)
+        job.boxes = boxes
+
+    def _render_pages(self, job: _RenderJob) -> list[bytes]:
+        """渲染整页，超出单图上限时先降低倍率，仍超出则分页。"""
+        if job.boxes is None:
+            self._prepare_layout(job)
+        boxes = job.boxes or {}
+        if job.clip_id and (clipped := self._render_clip(job, boxes[job.clip_id])):
             return clipped
         if not job.full_page:
             height = job.min_height
             return [self._render(job, height, _fit_scale(job.width, height, job.scale))]
         if (
-            boxes is None
+            not boxes
             and not job.body_out_of_flow
             and (not job.min_height or not job.uses_vh)
             and _fits(job.width, 1000, job.scale)
@@ -868,14 +943,15 @@ class BlitzEngine(BaseScreenshotEngine):
         offset = 0.0
         while offset < total - 0.5:
             height = math.ceil(min(page_height, total - offset))
-            image = self._rgba(
-                job, height, scale, f"html{{margin-top:{-offset}px!important}}"
-            )
-            last = offset + height >= total - 0.5
-            cut = image.height if last else _find_cut(image)
-            pages.append(
-                _encode(image.crop((0, 0, image.width, cut)), job.image_type, 90)
-            )
+            css = f"html{{margin-top:{-offset}px!important}}"
+            with closing(self._rgba(job, height, scale, css)) as image:
+                last = offset + height >= total - 0.5
+                cut = image.height if last else _find_cut(image)
+                if cut == image.height:
+                    pages.append(_encode(image, job.image_type, 90))
+                else:
+                    with closing(image.crop((0, 0, image.width, cut))) as cropped:
+                        pages.append(_encode(cropped, job.image_type, 90))
             offset += cut / scale
         logger.debug(f"长页面 {total}px 分为 {len(pages)} 页", "Renderer")
         return pages
@@ -896,7 +972,11 @@ class BlitzEngine(BaseScreenshotEngine):
         """
         await self.initialize()
         job = _RenderJob(html, base_url_path, render_options)
-        await asyncio.to_thread(job.prepare)
+        async with _GATE.track():
+            return await self._render_job(job)
+
+    async def _render_job(self, job: _RenderJob) -> list[bytes]:
+        await _GATE.run(job.prepare)
         if job.urls:
             job.resources.update(await fetch_remote_resources(job.urls))
         job.resources.update(job.extra_resources)
@@ -905,17 +985,26 @@ class BlitzEngine(BaseScreenshotEngine):
                 f"@font-face{{font-family:'{_DEFAULT_FONT}';src:url('{font.absolute().as_uri()}');"
                 f"unicode-range:{EMOJI_UNICODE_RANGE}}}"
             )
-        async with _GATE.track(), self._semaphore:
-            try:
-                return await asyncio.to_thread(self._render_pages, job)
-            except ValueError as error:
-                raise RenderingError(f"页面渲染失败: {error}") from error
+        try:
+            # 模板常以很小的 viewport 高度配合 clip_selector 自适应。
+            height = job.min_height
+            if job.clip_id or job.overflow or job.images:
+                await _GATE.run(partial(self._prepare_layout, job))
+                if job.boxes and job.clip_id:
+                    _, y, _, h = job.boxes[job.clip_id]
+                    height = max(height, math.ceil(y + h + job.clip_padding))
+                elif job.full_page and job.boxes and job.root_id in job.boxes:
+                    height = self._page_height(job, job.boxes)
+            pixels = job.width * height * job.scale * job.scale
+            return await _GATE.run(
+                partial(self._render_pages, job), large=pixels >= _LARGE_PIXELS
+            )
+        except ValueError as error:
+            raise RenderingError(f"页面渲染失败: {error}") from error
 
     async def render(self, html: str, base_url_path: Path, **render_options) -> bytes:
         pages = await self.render_pages(html, base_url_path, **render_options)
-        if len(pages) == 1:
-            return pages[0]
-        return await asyncio.to_thread(stitch_pages, pages)
+        return await join_pages(pages)
 
 
 async def stop_preparation(task: asyncio.Task | None) -> None:

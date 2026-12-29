@@ -10,11 +10,14 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 import json
+import time
 
 from nonebot.adapters.onebot.v11 import Bot as OneBot
 from nonebot.adapters.onebot.v11 import MessageEvent as OneBotMessage
+from tortoise.exceptions import OperationalError
 from tortoise.expressions import F
 from tortoise.transactions import in_transaction
 
@@ -27,6 +30,13 @@ from zhenxun.models.qq_link_authorization import QQLinkAuthorization  # noqa: F4
 from zhenxun.models.qq_link_member import QQLinkMember
 from zhenxun.models.user_console import UserConsole
 from zhenxun.services.cache.bounded_ttl import BoundedTTLCache
+from zhenxun.services.db_context.config import SLOW_QUERY_THRESHOLD
+from zhenxun.services.db_context.utils import DbTiming, is_mysql_deadlock
+from zhenxun.services.db_context.write import (
+    current_connection,
+    defer,
+    in_write_transaction,
+)
 from zhenxun.services.log import logger
 from zhenxun.services.platform_identity import business_write_scope
 from zhenxun.utils.time_utils import TimeUtils
@@ -64,7 +74,7 @@ class BusinessIdentity:
     verified: bool
 
 
-_current: ContextVar[BusinessIdentity | None] = ContextVar(
+_current: ContextVar[tuple[BusinessIdentity, object | None] | None] = ContextVar(
     "business_identity", default=None
 )
 _links = BoundedTTLCache("BUSINESS_IDENTITY", ttl_seconds=30, max_items=2048)
@@ -142,7 +152,7 @@ def business_event_scope():
 @contextmanager
 def business_account_scope(identity: BusinessIdentity | None):
     """Carry a resolved reservation across sibling tasks, never an ORM lock."""
-    token = _current.set(identity)
+    token = _current.set((identity, None) if identity is not None else None)
     try:
         yield
     finally:
@@ -298,7 +308,8 @@ async def official_linked_qq(app_id: str, openid: str) -> str | None:
         str | None: QQ 号，未关联或查询失败时为 None
     """
     key = (app_id, openid)
-    cached = await _linked_qq.get(key)
+    transactional = in_write_transaction()
+    cached = None if transactional else await _linked_qq.get(key)
     if cached is None:
         digest = sha256(openid.encode()).hexdigest()
         try:
@@ -306,7 +317,8 @@ async def official_linked_qq(app_id: str, openid: str) -> str | None:
         except Exception as e:
             logger.warning("查询官方用户关联 QQ 失败", "QQ关联", e=e)
             return None
-        await _linked_qq.set(key, cached)
+        if not transactional:
+            await _linked_qq.set(key, cached)
     return cached or None
 
 
@@ -399,89 +411,142 @@ async def sync_official_binding(
     return changed
 
 
-async def _ensure_link(protocol: ProtocolIdentity, evidence=None):
+async def _ensure_link(protocol: ProtocolIdentity, evidence=None) -> BusinessIdentity:
     cached = await _links.get(protocol.key)
     if cached is not None and cached.verified:
         return cached
+
+    parent = BusinessIdentityLink._meta.db
+    started = time.perf_counter()
+    for attempt in range(3):
+        body_error = None
+        timing = DbTiming()
+        try:
+            async with timing.transaction(in_transaction()) as db:
+                try:
+                    result, repaired = await _link_body(db, protocol, evidence)
+                except OperationalError as exc:
+                    body_error = exc
+                    raise
+            break
+        except OperationalError as exc:
+            # 只有事务体原异常穿过回滚与连接释放后，才可安全重做。
+            if exc is not body_error or not is_mysql_deadlock(parent, exc):
+                raise
+            detail = (
+                f"attempt={attempt + 1} elapsed={time.perf_counter() - started:.3f}s"
+                f"{timing.details()}"
+            )
+            if attempt == 2:
+                logger.error(f"MySQL 身份建链死锁 1213，重试耗尽 {detail}", "业务身份")
+                raise
+            logger.warning(
+                f"MySQL 身份建链死锁 1213，已回滚，重试 {attempt + 1}/2 {detail}",
+                "业务身份",
+            )
+            await asyncio.sleep(0.005 * (attempt + 1))
+
+    elapsed = time.perf_counter() - started
+    if elapsed > SLOW_QUERY_THRESHOLD or attempt:
+        logger.warning(
+            f"身份建链事务完成 dialect={parent.capabilities.dialect} "
+            f"retries={attempt} elapsed={elapsed:.3f}s{timing.details()}",
+            "业务身份",
+        )
+
+    # 同一事务可重复建链，最终映射可以覆盖，先前修复的身份仍须失效。
+    for key in repaired:
+        invalidate = partial(invalidate_identity, key)
+        if not defer(("business_identity_invalidate", key), invalidate):
+            await invalidate()
+
+    async def publish() -> None:
+        await _links.set(protocol.key, result)
+
+    if not defer(("business_identity", protocol.key), publish):
+        await publish()
+    return result
+
+
+async def _link_body(
+    db, protocol: ProtocolIdentity, evidence
+) -> tuple[BusinessIdentity, list[str]]:
+    """在当前事务内核验或创建身份，返回账户映射和待失效的绑定键。"""
     repaired: list[str] = []
-    async with in_transaction() as db:
-        await acquire_sqlite_identity_write(db, [protocol.key])
+    await acquire_sqlite_identity_write(db, [protocol.key])
+    link = (
+        await BusinessIdentityLink.filter(id=protocol.key)
+        .using_db(db)
+        .select_for_update()
+        .get_or_none()
+    )
+    if link is None:
+        with business_write_scope({protocol.original_key}):
+            user, account_created = await UserConsole.get_or_create_user(
+                protocol.original_key, protocol.domain
+            )
+        # Base provenance on the winning row, including a concurrent
+        # creator's row, not a pre-insert existence check.
+        verified = (
+            account_created
+            or (protocol.domain == "qq_api" and user.platform != "qq_client")
+            or (
+                protocol.domain == "qq_client"
+                and user.platform == "qq_client"
+                and evidence is None
+            )
+        )
+        link, created = await BusinessIdentityLink.get_or_create(
+            using_db=db,
+            id=protocol.key,
+            defaults={
+                "domain": protocol.domain,
+                "app_id": protocol.app_id,
+                "scene": protocol.scene,
+                "group_scope": protocol.group_scope,
+                "subject_digest": protocol.subject_digest,
+                "principal_id": protocol.principal_id,
+                "original_account_id": user.id,
+                "account_id": user.id,
+                "verified": verified,
+            },
+        )
+        if created:
+            await AccountBindingChange.create(
+                using_db=db,
+                id=identity_digest("provision", link.id),
+                identity_id=link.id,
+                action="provision",
+                previous_account_id=user.id,
+                account_id=user.id,
+                revision=0,
+                evidence={
+                    "domain": protocol.domain,
+                    "verified": verified,
+                    "existing_account": not account_created,
+                },
+            )
+            if protocol.domain == "qq_api":
+                repaired = await sync_official_binding(
+                    db,
+                    protocol.app_id,
+                    protocol.subject_digest,
+                    {"trigger": "provision"},
+                )
+        # A concurrent creator may have won get_or_create. Lock the winner
+        # before promoting provenance, just as for an existing mapping.
         link = (
             await BusinessIdentityLink.filter(id=protocol.key)
             .using_db(db)
             .select_for_update()
-            .get_or_none()
+            .get()
         )
-        if link is None:
-            with business_write_scope({protocol.original_key}):
-                user, account_created = await UserConsole.get_or_create_user(
-                    protocol.original_key, protocol.domain
-                )
-            # Base provenance on the winning row, including a concurrent
-            # creator's row, not a pre-insert existence check.
-            verified = (
-                account_created
-                or (protocol.domain == "qq_api" and user.platform != "qq_client")
-                or (
-                    protocol.domain == "qq_client"
-                    and user.platform == "qq_client"
-                    and evidence is None
-                )
-            )
-            link, created = await BusinessIdentityLink.get_or_create(
-                using_db=db,
-                id=protocol.key,
-                defaults={
-                    "domain": protocol.domain,
-                    "app_id": protocol.app_id,
-                    "scene": protocol.scene,
-                    "group_scope": protocol.group_scope,
-                    "subject_digest": protocol.subject_digest,
-                    "principal_id": protocol.principal_id,
-                    "original_account_id": user.id,
-                    "account_id": user.id,
-                    "verified": verified,
-                },
-            )
-            if created:
-                await AccountBindingChange.create(
-                    using_db=db,
-                    id=identity_digest("provision", link.id),
-                    identity_id=link.id,
-                    action="provision",
-                    previous_account_id=user.id,
-                    account_id=user.id,
-                    revision=0,
-                    evidence={
-                        "domain": protocol.domain,
-                        "verified": verified,
-                        "existing_account": not account_created,
-                    },
-                )
-                if protocol.domain == "qq_api":
-                    repaired = await sync_official_binding(
-                        db,
-                        protocol.app_id,
-                        protocol.subject_digest,
-                        {"trigger": "provision"},
-                    )
-            # A concurrent creator may have won get_or_create. Lock the winner
-            # before promoting provenance, just as for an existing mapping.
-            link = (
-                await BusinessIdentityLink.filter(id=protocol.key)
-                .using_db(db)
-                .select_for_update()
-                .get()
-            )
-        await _verify_observed_onebot(db, link, protocol, evidence)
-        account = await UserConsole.filter(id=link.account_id).using_db(db).get()
-        result = BusinessIdentity(
-            protocol, account.id, account.user_id, link.revision, link.verified
-        )
-    for key in repaired:
-        await invalidate_identity(key)
-    await _links.set(protocol.key, result)
-    return result
+    await _verify_observed_onebot(db, link, protocol, evidence)
+    account = await UserConsole.filter(id=link.account_id).using_db(db).get()
+    result = BusinessIdentity(
+        protocol, account.id, account.user_id, link.revision, link.verified
+    )
+    return result, repaired
 
 
 def _finished(key, task):
@@ -520,14 +585,21 @@ async def resolve_business_identity(bot, event, session) -> BusinessIdentity:
     if cache is None:
         cache = {}
         object.__setattr__(event, "_zx_business_identities", cache)
+    if protocol.key not in cache:
+        from zhenxun.services.asset_transaction import current_asset_connection
+
+        if current_asset_connection() is not None:
+            raise BusinessIdentityError("请在资产事务开始前解析业务身份")
+        if in_write_transaction():
+            # 不能共享未提交的结果，也不能持有连接等待其他请求的事件锁。
+            resolved = await _load_current(protocol, evidence)
+            _current.set((resolved, current_connection()))
+            return resolved
+
     lock = cache.setdefault(("lock", protocol.key), asyncio.Lock())
     async with lock:
         resolved = cache.get(protocol.key)
         if resolved is None:
-            from zhenxun.services.asset_transaction import current_asset_connection
-
-            if current_asset_connection() is not None:
-                raise BusinessIdentityError("请在资产事务开始前解析业务身份")
             task = _inflight.get(protocol.key)
             if task is None:
                 task = asyncio.create_task(_load_current(protocol, evidence))
@@ -535,7 +607,7 @@ async def resolve_business_identity(bot, event, session) -> BusinessIdentity:
                 task.add_done_callback(lambda done: _finished(protocol.key, done))
             resolved = await asyncio.shield(task)
             cache[protocol.key] = resolved
-    _current.set(resolved)
+    _current.set((resolved, None))
     return resolved
 
 
@@ -586,8 +658,15 @@ async def official_group_business_keys(session) -> list[str]:
 
 
 def current_business_identity() -> BusinessIdentity | None:
-    identity = _current.get()
-    if identity and identity.protocol.domain == "qq_api":
+    active = _current.get()
+    if active is None:
+        return None
+    identity, owner = active
+    if owner is not None and (
+        owner is not current_connection() or getattr(owner, "_finalized", True)
+    ):
+        return None
+    if identity.protocol.domain == "qq_api":
         from zhenxun.adapters.qq_official.context import get_current_official_context
 
         context = get_current_official_context()

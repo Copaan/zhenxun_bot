@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
+from zhenxun.services.orm_columns import column_converters
+
 from . import data
 from . import data_guard as guard
 from .merge_rules import (
@@ -364,7 +366,7 @@ async def import_merge(
             for parent in set(references.values()):
                 await process(parent)
             executor = db.executor_class(model=model, db=db)
-            to_db = data.column_converters(executor)
+            to_db = column_converters(executor)
             columns = executor.regular_columns_all
             pk = meta.pk_attr
             history = name in HISTORY

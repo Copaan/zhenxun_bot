@@ -3,7 +3,6 @@ from dataclasses import dataclass
 import re
 import time
 
-import anyio
 from nonebot.adapters import Bot, Event
 from nonebot.exception import IgnoredException
 from nonebot.matcher import Matcher
@@ -28,6 +27,7 @@ from .auth.context import (
     EventContext,
     PermissionContext,
     get_permission_side_effect_cache,
+    run_permission_write,
     store_permission_context,
 )
 from .auth.exception import (
@@ -286,7 +286,8 @@ async def _reserve_gold(
         raise SkipPluginException(
             f"{module} 无法解析业务身份，已取消执行...", tip_message=str(error)
         ) from None
-    with anyio.CancelScope(shield=True):
+
+    async def reserve_and_register() -> None:
         try:
             reservation = await UserConsole.reserve_gold(
                 identity.storage_key,
@@ -303,6 +304,8 @@ async def _reserve_gold(
         await commit.reserve_gold(
             reservation, amount=cost_gold, metadata={"module": module}
         )
+
+    await run_permission_write(reserve_and_register())
     logger.debug(f"预扣功能花费金币: {cost_gold}", LOGGER_COMMAND, session=session)
 
 
@@ -401,10 +404,10 @@ async def auth(
                     raise SkipPluginException(cached[1] or "auth cached skip")
                 return
             # 同一事件中该插件已预留或已提交限制与金币，不再重复预留
-            if (
-                module in side_effect_cache.commits
-                or module in side_effect_cache.settled
-            ):
+            if pending := side_effect_cache.commits.get(module):
+                pending.participants.add(id(matcher))
+                return
+            if module in side_effect_cache.settled:
                 return
             await _run_auth(
                 matcher, event, bot, session, context, skip_ban, state, commit

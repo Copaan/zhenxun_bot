@@ -232,10 +232,17 @@ class AsyncHttpx:
 
     @classmethod
     async def _single_request(
-        cls, method: str, url: str, *, client: AsyncClient | None = None, **kwargs
+        cls,
+        method: str,
+        url: str,
+        *,
+        client: AsyncClient | None = None,
+        retry: bool = True,
+        **kwargs,
     ) -> Response:
         """
         执行单次HTTP请求的私有方法，内置了默认的重试逻辑。
+        retry: 设为 False 时仅尝试一次，适用于有总时限的非必要请求。
         accept_status_codes: 若提供，这些状态码不视为错误，不调用 raise_for_status。
         """
         client_kwargs, request_kwargs = cls._split_kwargs(kwargs)
@@ -246,9 +253,12 @@ class AsyncHttpx:
         async with cls._get_active_client_context(
             client=client, **client_kwargs
         ) as active_client:
-            response = await cls()._execute_request_inner(
-                active_client, method, url, **request_kwargs
-            )
+            if retry:
+                response = await cls()._execute_request_inner(
+                    active_client, method, url, **request_kwargs
+                )
+            else:
+                response = await active_client.request(method, url, **request_kwargs)
             if (
                 accept_status_codes is None
                 or response.status_code not in accept_status_codes

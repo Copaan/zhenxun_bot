@@ -27,7 +27,21 @@ from zhenxun.configs.path_config import LOG_PATH
 
 driver = nonebot.get_driver()
 
-log_level = driver.config.log_level or "INFO"
+
+def _normalize_log_level(level: str | int) -> str | int:
+    """统一启动和热更新的等级，并在替换日志输出前校验。"""
+    if isinstance(level, str):
+        name = level.strip().upper() or "INFO"
+        if not name.isdecimal():
+            logger_.level(name)
+            return name
+        return int(name)
+    if level < 0:
+        raise ValueError("日志等级不能为负数")
+    return level
+
+
+log_level = _normalize_log_level(driver.config.log_level)
 
 
 def install_asyncio_exception_handler(
@@ -144,36 +158,38 @@ def _win_console(stream: TextIO) -> TextIO:
     return cast(TextIO, AnsiToWin32(stream, convert=True, strip=True).stream)
 
 
-if sys.stdout is not None:
-    with contextlib.suppress(ValueError):
-        logger_.remove(nonebot_logger_id)
-    _console = ConsoleSink(sys.stdout)
-    logger_.add(
+def _add_console(level: str | int) -> int | None:
+    """按等级注册控制台输出，复用原队列和写入线程。"""
+    if _console is None:
+        return None
+    return logger_.add(
         _console,
-        level=0,
+        level=level,
         diagnose=False,
         colorize=_console.isatty(),
         filter=default_filter,
         format=default_format,
     )
 
-_MAIN_LOG_SINK_ID = logger_.add(
-    LOG_PATH / "{time:YYYY-MM-DD}.log",
-    level=log_level,
-    rotation="00:00",
-    format=default_format,
-    filter=default_filter,
-    retention=timedelta(days=30),
-)
 
-_ERROR_LOG_SINK_ID = logger_.add(
-    LOG_PATH / "error_{time:YYYY-MM-DD}.log",
-    level="ERROR",
-    rotation="00:00",
-    format=default_format,
-    filter=default_filter,
-    retention=timedelta(days=30),
-)
+def _add_file(filename: str, level: str | int) -> int:
+    """注册按日轮转的文件日志。"""
+    return logger_.add(
+        LOG_PATH / filename,
+        level=level,
+        rotation="00:00",
+        format=default_format,
+        filter=default_filter,
+        retention=timedelta(days=30),
+    )
+
+
+with contextlib.suppress(ValueError):
+    logger_.remove(nonebot_logger_id)
+_console = ConsoleSink(sys.stdout) if sys.stdout is not None else None
+_CONSOLE_LOG_SINK_ID = _add_console(log_level)
+_MAIN_LOG_SINK_ID = _add_file("{time:YYYY-MM-DD}.log", log_level)
+_ERROR_LOG_SINK_ID = _add_file("error_{time:YYYY-MM-DD}.log", "ERROR")
 
 # 更新服务同时运行在 launcher 中，使用标准日志；这里把它接入真寻日志
 _update_logger = logging.getLogger("zhenxun.services.update")
@@ -207,28 +223,23 @@ def _log_patcher(record: Any) -> None:
 
 
 logger_.configure(patcher=_log_patcher)
+if log_level != driver.config.log_level:
+    logger_.configure(extra={"nonebot_log_level": log_level})
 
 
 def reload_log_level(level: str | int) -> None:
-    """Apply a new runtime log level without replacing unrelated sinks."""
-    global _MAIN_LOG_SINK_ID, log_level
+    """热切换主日志和控制台等级，保留错误日志和独立订阅。"""
+    global _CONSOLE_LOG_SINK_ID, _MAIN_LOG_SINK_ID, log_level
 
-    normalized: str | int = level or "INFO"
-    if isinstance(normalized, str):
-        normalized = normalized.upper()
-        if normalized.isdigit():
-            normalized = int(normalized)
-        else:
-            logger_.level(normalized)
+    normalized = _normalize_log_level(level)
+    if normalized == log_level:
+        return
+    main_sink = _add_file("{time:YYYY-MM-DD}.log", normalized)
     logger_.remove(_MAIN_LOG_SINK_ID)
-    _MAIN_LOG_SINK_ID = logger_.add(
-        LOG_PATH / "{time:YYYY-MM-DD}.log",
-        level=normalized,
-        rotation="00:00",
-        format=default_format,
-        filter=default_filter,
-        retention=timedelta(days=30),
-    )
+    _MAIN_LOG_SINK_ID = main_sink
+    if _CONSOLE_LOG_SINK_ID is not None:
+        logger_.remove(_CONSOLE_LOG_SINK_ID)
+        _CONSOLE_LOG_SINK_ID = _add_console(normalized)
     logger_.configure(extra={"nonebot_log_level": normalized})
     log_level = normalized
 
@@ -237,8 +248,6 @@ def _level_enabled(level: str) -> bool:
     """Avoid building debug context when no sink can accept it."""
     try:
         configured = log_level
-        if isinstance(configured, str) and configured.isdigit():
-            configured = int(configured)
         minimum = (
             logger_.level(configured).no
             if isinstance(configured, str)

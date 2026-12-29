@@ -32,7 +32,8 @@ from zhenxun.utils.exception import RenderingError
 from zhenxun.utils.log_sanitizer import sanitize_for_logging
 from zhenxun.utils.pydantic_compat import _dump_pydantic_obj
 
-from .engine import engine_manager, stitch_pages, stop_preparation
+from .engine import engine_manager, join_pages, stop_preparation
+from .resources import trim_image_caches
 from .theme import ThemeManager
 
 
@@ -461,9 +462,7 @@ class RendererService:
             RenderingError: 当渲染流程中任何步骤（初始化、资源缺失、截图失败）发生错误时抛出
         """  # noqa: E501
         result = await self._render_result(component, use_cache, render_options)
-        return result.image_bytes or await asyncio.to_thread(
-            stitch_pages, result.image_pages
-        )
+        return result.image_bytes or await join_pages(result.image_pages)
 
     async def render_pages(
         self, component: Renderable, use_cache: bool = False, **render_options
@@ -568,10 +567,10 @@ class RendererService:
             raise RuntimeError("ThemeManager尚未初始化。")
         return self._theme_manager.list_available_themes()
 
-    def clear_runtime_caches(self) -> dict[str, int]:
+    def clear_runtime_caches(self, *, keep_hot_images: bool = False) -> dict[str, int]:
         from .template import TemplateFileRenderStrategy
 
-        cleared: dict[str, int] = {}
+        cleared = trim_image_caches(keep_hot=keep_hot_images)
         if self._theme_manager:
             cleared.update(self._theme_manager.clear_runtime_caches())
         if self._template_engine and self._template_engine.env.cache:

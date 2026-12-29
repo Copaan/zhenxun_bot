@@ -2,10 +2,10 @@ from nonebot.adapters import Bot, Event
 from nonebot.internal.rule import Rule
 from nonebot.permission import SUPERUSER
 from nonebot_plugin_session import EventSession
-from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun.configs.config import Config
 from zhenxun.models.group_console import GroupConsole
+from zhenxun.utils.dispatch import EventUninfo
 from zhenxun.utils.platform import PlatformUtils
 
 
@@ -21,7 +21,7 @@ def admin_check(a: int | str = 1, key: str | None = None) -> Rule:
         Rule: Rule
     """
 
-    async def _rule(bot: Bot, event: Event, session: Uninfo) -> bool:
+    async def _rule(bot: Bot, event: Event, session: EventUninfo) -> bool:
         if await SUPERUSER(bot, event):
             return True
         if not (session.group or session.guild):
@@ -34,12 +34,12 @@ def admin_check(a: int | str = 1, key: str | None = None) -> Rule:
     return Rule(_rule)
 
 
-async def ensure_group(session: Uninfo) -> bool:
+async def ensure_group(session: EventUninfo) -> bool:
     """
     是否在群聊中
 
     参数:
-        session: Uninfo
+        session: EventUninfo
 
     返回:
         bool: bool
@@ -86,7 +86,7 @@ def notice_rule(event_type: type | list[type]) -> Rule:
 def is_allowed_call() -> Rule:
     """是否允许调用插件"""
 
-    async def _rule(session: Uninfo) -> bool:
+    async def _rule(session: EventUninfo) -> bool:
         from zhenxun.models.ban_console import BanConsole
 
         group_id = session.group.id if session.group else None

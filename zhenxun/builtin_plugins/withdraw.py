@@ -8,6 +8,7 @@ from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun.configs.utils import Command, PluginExtraData
 from zhenxun.services.log import logger
+from zhenxun.utils.dispatch import EventUninfo
 from zhenxun.utils.manager.message_manager import MessageManager
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import PlatformUtils
@@ -35,7 +36,7 @@ def reply_check() -> Rule:
         Rule: Rule
     """
 
-    async def _rule(bot: Bot, event: Event, session: Uninfo):
+    async def _rule(bot: Bot, event: Event, session: EventUninfo):
         if event.get_type() == "message":
             return (
                 bool(await reply_fetch(event, bot))

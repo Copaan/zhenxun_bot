@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from io import BytesIO
 import os
@@ -5,11 +6,12 @@ from pathlib import Path
 import random
 import re
 
+from nonebot.matcher import current_bot
 from nonebot.utils import is_coroutine_callable, run_sync
 from PIL import Image
 
-from zhenxun.configs.path_config import TEMP_PATH
 from zhenxun.services.log import logger
+from zhenxun.services.network_proxy import proxy_runtime
 from zhenxun.utils.http_utils import AsyncHttpx
 
 from ._build_image import BuildImage, ColorAlias
@@ -330,31 +332,68 @@ def get_img_hash(image_file: str | Path) -> str:
         with Image.open(image_file) as image:
             return average_hash(image)
     except Exception as e:
-        logger.warning("获取图片Hash出错", "禁言检测", e=e)
+        logger.warning("获取图片Hash出错", "图片哈希", e=e)
     return ""
+
+
+_HASH_TIMEOUT = 2.0
+_hash_inflight: dict[tuple, asyncio.Task[str]] = {}
+
+
+def _hash_bytes(content: bytes) -> str:
+    with Image.open(BytesIO(content)) as image:
+        return average_hash(image)
 
 
 async def get_download_image_hash(url: str, mark: str, use_proxy: bool = False) -> str:
-    """下载图片获取哈希值
+    """在内存计算平均哈希，同一 Bot 和网络策略只合并正在处理的同图请求。
 
     参数:
         url: 图片url
-        mark: 随机标志符
+        mark: 调用方标识
+        use_proxy: 是否使用旧版全局代理
 
     返回:
-        str: 哈希值
+        str: 哈希值，下载、解码失败或超时返回空字符串
     """
+    if not url:
+        return ""
+    loop = asyncio.get_running_loop()
+    policy = proxy_runtime.policy_snapshot()
+    legacy = policy.mode == "legacy" and bool(policy.proxy)
+    scope = (
+        loop,
+        id(current_bot.get(None)),
+        policy.revision,
+        proxy_runtime.request_is_forced(),
+        legacy and use_proxy,
+        url,
+    )
+    task = _hash_inflight.get(scope)
+    if task is None:
+        task = loop.create_task(
+            _download_image_hash(url, mark, legacy and not use_proxy)
+        )
+        _hash_inflight[scope] = task
+        task.add_done_callback(lambda _: _hash_inflight.pop(scope, None))
+    return await asyncio.shield(task)
+
+
+async def _download_image_hash(url: str, mark: str, direct: bool) -> str:
+    """单次下载和解码共用请求时限，不受任一调用方的业务超时影响。"""
+
+    async def calculate() -> str:
+        options = {"use_proxy": False} if direct else {}
+        content = await AsyncHttpx.get_content(
+            url, retry=False, timeout=_HASH_TIMEOUT, **options
+        )
+        return await run_sync(_hash_bytes)(content)
+
     try:
-        if await AsyncHttpx.download_file(
-            url, TEMP_PATH / f"compare_download_{mark}_img.jpg", use_proxy=use_proxy
-        ):
-            img_hash = await run_sync(get_img_hash)(
-                TEMP_PATH / f"compare_download_{mark}_img.jpg"
-            )
-            return str(img_hash)
-    except Exception as e:
-        logger.warning("下载读取图片Hash出错", e=e)
-    return ""
+        return await asyncio.wait_for(calculate(), timeout=_HASH_TIMEOUT)
+    except Exception as exc:
+        logger.debug(f"图片哈希获取失败: {mark} {type(exc).__name__}", "图片哈希")
+        return ""
 
 
 def pic2bytes(image) -> bytes:

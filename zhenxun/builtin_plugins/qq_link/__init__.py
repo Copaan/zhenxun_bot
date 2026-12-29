@@ -1,7 +1,9 @@
 from nonebot import on_message
 from nonebot.adapters import Bot, Event
+from nonebot.adapters.qq.event import Event as QQEvent
 from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
+from nonebot.rule import is_type
 from nonebot_plugin_alconna import (
     Alconna,
     Args,
@@ -15,6 +17,7 @@ from nonebot_plugin_uninfo import Uninfo
 from zhenxun.configs.config import Config
 from zhenxun.configs.utils import PluginExtraData, RegisterConfig
 from zhenxun.services.log import logger
+from zhenxun.utils.dispatch import EventUninfo
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.platform import PlatformUtils
 
@@ -313,7 +316,7 @@ async def _(bot: Bot, event: Event):
     await _matcher.finish("\n".join(lines) or "没有待处理的申请、批次或扫码登录")
 
 
-async def _observe_rule(bot: Bot, session: Uninfo) -> bool:
+async def _observe_rule(bot: Bot, session: EventUninfo) -> bool:
     return (
         _enabled()
         and PlatformUtils.get_platform_scope(bot) == "qq_api"
@@ -321,7 +324,7 @@ async def _observe_rule(bot: Bot, session: Uninfo) -> bool:
     )
 
 
-_observer = on_message(rule=_observe_rule, priority=1, block=False)
+_observer = on_message(rule=is_type(QQEvent) & _observe_rule, priority=1, block=False)
 
 
 @_observer.handle()

@@ -3,10 +3,17 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import time
 from typing import Any
 
+from zhenxun.services.db_context.utils import DbTiming
+from zhenxun.services.lifecycle.deadline import (
+    WORKER_SHUTDOWN_SECONDS,
+    remaining_timeout,
+    shutdown_budget,
+)
 from zhenxun.services.log import logger
 from zhenxun.services.message_load import (
     should_pause_db_tasks,
@@ -43,6 +50,7 @@ class _WriterState:
     buffer: deque[Any] = field(default_factory=deque)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     dropped: int = 0
+    uncertain: int = 0
     last_drop_log_at: float = 0.0
     last_flush_at: float = field(default_factory=time.monotonic)
     failures: int = 0
@@ -56,6 +64,14 @@ _FLUSH_LOCK = asyncio.Lock()
 _STOPPING = False
 _LIFECYCLE_ACTIVE = False
 _LIFECYCLE_CONTEXT: Any | None = None
+_BATCH_TIMING: ContextVar[DbTiming | None] = ContextVar("batch_timing", default=None)
+
+
+def batch_timing() -> DbTiming:
+    """让单事务写入回调与当前刷盘批次共享结算结果，独立调用时使用本地计时。"""
+    timing = _BATCH_TIMING.get() or DbTiming()
+    timing.outcome = "not_started"
+    return timing
 
 
 def _wake() -> None:
@@ -64,11 +80,9 @@ def _wake() -> None:
 
 
 def _ensure_worker() -> None:
-    global _STOPPING, _WAKE_EVENT, _WORKER_TASK
-    if not _LIFECYCLE_ACTIVE:
+    global _WAKE_EVENT, _WORKER_TASK
+    if not _LIFECYCLE_ACTIVE or _STOPPING:
         return
-    if _STOPPING:
-        _STOPPING = False
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -143,6 +157,9 @@ async def flush_low_priority_writer(
     if state is None:
         return 0
     async with _FLUSH_LOCK:
+        if _STOPPING:
+            # 空闲回收等单队列请求不得越过停机轮转和剩余预算。
+            return 0
         return await _flush_state(state, reason, force=force)
 
 
@@ -152,9 +169,42 @@ async def flush_all_low_priority_writers(
     force: bool = False,
 ) -> int:
     total = 0
-    async with _FLUSH_LOCK:
-        for state in list(_WRITERS.values()):
-            total += await _flush_state(state, reason, force=force)
+    draining = force and _STOPPING
+    deadline = time.monotonic() + remaining_timeout(WORKER_SHUTDOWN_SECONDS)
+    failed: set[str] = set()
+    if draining and _FLUSH_LOCK.locked():
+        await asyncio.wait_for(
+            _FLUSH_LOCK.acquire(), max(0, deadline - time.monotonic())
+        )
+    else:
+        await _FLUSH_LOCK.acquire()
+    try:
+        while True:
+            before = total
+            for name, state in list(_WRITERS.items()):
+                if name in failed or not state.buffer:
+                    continue
+                if draining and (
+                    time.monotonic() >= deadline
+                    or not remaining_timeout(WORKER_SHUTDOWN_SECONDS)
+                ):
+                    return total
+                total += await _flush_state(state, reason, force=force)
+                if state.failures:
+                    failed.add(name)
+            # 后面的队列刷盘时，前面的队列可能又收到记录。失败批次不循环重试。
+            if (
+                not draining
+                or total == before
+                or not any(
+                    state.buffer and name not in failed
+                    for name, state in _WRITERS.items()
+                )
+            ):
+                break
+            await asyncio.sleep(0)
+    finally:
+        _FLUSH_LOCK.release()
     return total
 
 
@@ -200,6 +250,8 @@ async def _worker_loop() -> None:
             continue
         async with _FLUSH_LOCK:
             for state in list(_WRITERS.values()):
+                if _STOPPING:
+                    return
                 if _state_due_for_flush(state):
                     await _flush_state(state, "低优先队列")
 
@@ -228,32 +280,28 @@ async def _flush_state(
         if time.monotonic() < state.backoff_until:
             return 0
     written = 0
+    batches = 0
+    started = time.perf_counter()
     max_items = state.config.max_items_per_cycle if not force else float("inf")
-    while written < max_items:
+    while written < max_items and (force or not _STOPPING):
         batch = await _take_batch(state)
         if not batch:
             break
-        try:
-            await _write_batch(state, batch, reason)
-        except (TimeoutError, asyncio.TimeoutError) as exc:
-            # asyncio.wait_for timeout only cancels the awaiter. With SQLite/aiosqlite
-            # the worker thread may still finish the SQL later, so restoring this
-            # append-only low priority batch can duplicate rows. Prefer dropping the
-            # uncertain batch; chat history/statistics/logs are lossy by design here.
-            _mark_uncertain_timeout(state, reason, exc, len(batch))
-            break
-        except Exception as exc:
-            await _restore_batch(state, batch)
-            _mark_failure(state, reason, exc)
+        if not await _write_batch(state, batch, reason):
             break
         written += len(batch)
+        batches += 1
         state.failures = 0
         state.backoff_until = 0.0
         state.last_flush_at = time.monotonic()
+        # 每批结算完交还给外层轮转，并在下一批前重新判断关机预算。
+        if _STOPPING:
+            break
     if written:
         logger.debug(
             f"{reason}写入 {state.config.name} {written} 条, "
-            f"backlog={len(state.buffer)}",
+            f"batches={batches} backlog={len(state.buffer)} "
+            f"elapsed={time.perf_counter() - started:.3f}s",
             state.config.log_command,
         )
     return written
@@ -281,15 +329,59 @@ async def _restore_batch(state: _WriterState, batch: list[Any]) -> None:
             _log_drop_if_needed(state)
 
 
-async def _write_batch(
+async def _write_batch(state: _WriterState, batch: list[Any], reason: str) -> bool:
+    """执行并结算单个批次，返回是否已确认写入。"""
+    started = time.perf_counter()
+    timing = DbTiming()
+    token = _BATCH_TIMING.set(timing)
+    try:
+        await state.config.write_batch(batch, reason)
+    except (Exception, asyncio.CancelledError) as exc:
+        if timing.outcome != "committed":
+            await _mark_failure(state, reason, exc, batch, started, timing)
+            return False
+        logger.warning(
+            f"{reason}写入 {state.config.name} 已提交，后续处理异常 "
+            f"batch={len(batch)} error={type(exc).__name__}",
+            state.config.log_command,
+        )
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+    finally:
+        _BATCH_TIMING.reset(token)
+    return True
+
+
+async def _mark_failure(
     state: _WriterState,
-    batch: list[Any],
     reason: str,
+    exc: Exception | asyncio.CancelledError,
+    batch: list[Any],
+    started: float,
+    timing: DbTiming,
 ) -> None:
-    await state.config.write_batch(batch, reason)
-
-
-def _mark_failure(state: _WriterState, reason: str, exc: Exception) -> None:
+    """仅恢复确定未写入的批次；无事务观测的回调保留原超时和取消语义。"""
+    batch_size = len(batch)
+    uncertain = timing.outcome == "unknown" or (
+        timing.outcome is None
+        and isinstance(
+            exc, TimeoutError | asyncio.TimeoutError | asyncio.CancelledError
+        )
+    )
+    if uncertain:
+        state.dropped += batch_size
+        state.uncertain += batch_size
+    else:
+        await _restore_batch(state, batch)
+    if isinstance(exc, asyncio.CancelledError):
+        outcome = "提交结果未知，不自动重放" if uncertain else "未提交，已回队"
+        logger.warning(
+            f"{reason}写入 {state.config.name} 被取消，{outcome} "
+            f"batch={batch_size} backlog={len(state.buffer)} "
+            f"elapsed={time.perf_counter() - started:.3f}s",
+            state.config.log_command,
+        )
+        raise exc
     state.failures += 1
     backoff = min(
         state.config.backoff_base_seconds * (2 ** (state.failures - 1)),
@@ -300,35 +392,15 @@ def _mark_failure(state: _WriterState, reason: str, exc: Exception) -> None:
         signal_db_unhealthy(
             _DB_UNHEALTHY_SECONDS, reason=f"{state.config.name}:{reason}"
         )
+    outcome = "失败"
+    if uncertain:
+        outcome = f"提交结果未知，不自动重放 dropped_uncertain={batch_size}"
     logger.warning(
-        f"{reason}写入 {state.config.name} 失败, "
-        f"backoff={backoff:.0f}s, backlog={len(state.buffer)}",
+        f"{reason}写入 {state.config.name} {outcome} error={type(exc).__name__} "
+        f"transaction={timing.outcome or 'untracked'} "
+        f"batch={batch_size} backlog={len(state.buffer)} failures={state.failures} "
+        f"backoff={backoff:.0f}s elapsed={time.perf_counter() - started:.3f}s",
         state.config.log_command,
-        e=exc,
-    )
-
-
-def _mark_uncertain_timeout(
-    state: _WriterState,
-    reason: str,
-    exc: BaseException,
-    batch_size: int,
-) -> None:
-    state.failures += 1
-    backoff = min(
-        state.config.backoff_base_seconds * (2 ** (state.failures - 1)),
-        state.config.backoff_max_seconds,
-    )
-    state.backoff_until = time.monotonic() + backoff
-    state.dropped += batch_size
-    signal_db_unhealthy(_DB_UNHEALTHY_SECONDS, reason=f"{state.config.name}:{reason}")
-    log_exc = exc if isinstance(exc, Exception) else None
-    logger.warning(
-        f"{reason}写入 {state.config.name} 超时, "
-        f"dropped_uncertain={batch_size}, backoff={backoff:.0f}s, "
-        f"backlog={len(state.buffer)}",
-        state.config.log_command,
-        e=log_exc,
     )
 
 
@@ -339,15 +411,19 @@ def low_priority_writer_backlog() -> dict[str, int]:
 async def stop_low_priority_writer() -> int:
     global _STOPPING, _WORKER_TASK
     _STOPPING = True
-    task = _WORKER_TASK
-    _WORKER_TASK = None
-    if task is not None:
-        task.cancel()
-        try:
-            await task
-        except BaseException:
-            pass
-    return await flush_all_low_priority_writers("关闭", force=True)
+    with shutdown_budget(WORKER_SHUTDOWN_SECONDS):
+        task = _WORKER_TASK
+        if task is not None:
+            # 只唤醒空闲 worker；在途提交由原任务收尾，等待也计入刷盘预算。
+            _wake()
+            _, pending = await asyncio.wait(
+                {task}, timeout=remaining_timeout(WORKER_SHUTDOWN_SECONDS)
+            )
+            if pending:
+                raise asyncio.TimeoutError("低优先写入仍在结算")
+            await asyncio.gather(task, return_exceptions=True)
+            _WORKER_TASK = None
+        return await flush_all_low_priority_writers("关闭", force=True)
 
 
 @PriorityLifecycle.on_startup(
@@ -357,7 +433,8 @@ async def stop_low_priority_writer() -> int:
     pass_context=True,
 )
 async def _start_low_priority_writer(context) -> None:
-    global _LIFECYCLE_ACTIVE, _LIFECYCLE_CONTEXT
+    global _LIFECYCLE_ACTIVE, _LIFECYCLE_CONTEXT, _STOPPING
+    _STOPPING = False
     _LIFECYCLE_ACTIVE = True
     _LIFECYCLE_CONTEXT = context
     _ensure_worker()
@@ -367,5 +444,15 @@ async def _start_low_priority_writer(context) -> None:
 async def _stop_low_priority_writer() -> None:
     global _LIFECYCLE_ACTIVE, _LIFECYCLE_CONTEXT
     _LIFECYCLE_ACTIVE = False
-    await stop_low_priority_writer()
-    _LIFECYCLE_CONTEXT = None
+    try:
+        await stop_low_priority_writer()
+    finally:
+        _LIFECYCLE_CONTEXT = None
+        if remaining := sum(low_priority_writer_backlog().values()):
+            logger.warning(f"关闭时仍有 {remaining} 条低优先记录未写入", LOG_COMMAND)
+        for name, state in _WRITERS.items():
+            if state.uncertain:
+                logger.warning(
+                    f"{name} 累计 {state.uncertain} 条记录提交结果未知，未自动重放",
+                    LOG_COMMAND,
+                )

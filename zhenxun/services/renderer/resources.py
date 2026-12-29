@@ -4,6 +4,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
+from functools import partial
 import hashlib
 from html import escape
 from html.parser import HTMLParser
@@ -64,20 +65,75 @@ _PLACEHOLDER_SUFFIXES = (".webp", ".png", ".jpg", ".jpeg", ".gif")
 _LOCAL_MIN_PIXELS = 256 * 256
 """像素数小于该值的图片解码很快，不转码"""
 _LOCAL_MAX_URLS = 64
+_LOCAL_CACHE_ITEMS = 256
 _LOCAL_CACHE_BYTES = 128 * 1024**2
-_local_cache: OrderedDict[tuple[str, int, int], bytes | None] = OrderedDict()
-_local_cache_bytes = 0
-_local_lock = threading.Lock()
+_SHRINK_CACHE_ITEMS = 64
+_SHRINK_CACHE_BYTES = 32 * 1024**2
+_HOT_DIVISOR = 4
+_ENTRY_DIVISOR = 4
 SHRINK_MIN_SIDE = 128
 """原图长边小于该值时不预先缩小"""
 _SHRINK_RATIO = 0.75
 """所需尺寸不超过原图的该比例时预先缩小"""
-_SHRINK_CACHE_SIZE = 64
-_shrink_cache: OrderedDict[tuple[Hashable, int, int], bytes | None] = OrderedDict()
-_shrink_lock = threading.Lock()
 _IMG_SRC = re.compile(r"""(?<![\w-])src\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""", re.I)
 _emoji_task: asyncio.Task[Path | None] | None = None
 _emoji_retry_at = 0.0
+
+
+class _ImageCache:
+    """渲染线程共用的 LRU；未转码的空结果也占用一个名额。"""
+
+    def __init__(self, items: int, budget: int) -> None:
+        self._items = items
+        self._budget = budget
+        self._data: OrderedDict[Hashable, bytes | None] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def _evict(self, items: int, budget: int) -> None:
+        while len(self._data) > items or self._bytes > budget:
+            _, old = self._data.popitem(last=False)
+            self._bytes -= len(old or b"")
+
+    def get(self, key: Hashable, load: Callable[[], bytes | None]) -> bytes | None:
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+                return self._data[key]
+
+        # 解码期间不持锁，并发写入同一键只计费一次。
+        data = load()
+        size = len(data or b"")
+        if size <= self._budget // _ENTRY_DIVISOR:
+            with self._lock:
+                if key not in self._data:
+                    self._data[key] = data
+                    self._bytes += size
+                    self._evict(self._items, self._budget)
+        return data
+
+    def trim(self, *, keep_hot: bool) -> tuple[int, int]:
+        """空闲回收时保留热项，资源替换时全部失效。"""
+        with self._lock:
+            count, size = len(self._data), self._bytes
+            if keep_hot:
+                self._evict(self._items // _HOT_DIVISOR, self._budget // _HOT_DIVISOR)
+            else:
+                self._data.clear()
+                self._bytes = 0
+            return count - len(self._data), size - self._bytes
+
+
+_local_cache = _ImageCache(_LOCAL_CACHE_ITEMS, _LOCAL_CACHE_BYTES)
+_shrink_cache = _ImageCache(_SHRINK_CACHE_ITEMS, _SHRINK_CACHE_BYTES)
+
+
+def trim_image_caches(*, keep_hot: bool) -> dict[str, int]:
+    """回收本地转码和缩放缓存，返回释放的条目和字节数。"""
+    cleared = {}
+    for name, cache in (("local", _local_cache), ("shrink", _shrink_cache)):
+        cleared[name], cleared[f"{name}_bytes"] = cache.trim(keep_hot=keep_hot)
+    return cleared
 
 
 _SVG_BLOCK = re.compile(r"<svg\b.*?</svg\s*>", re.IGNORECASE | re.DOTALL)
@@ -360,27 +416,12 @@ def local_images(urls: list[str]) -> dict[str, tuple[Hashable, bytes]]:
     返回:
         dict[str, tuple[Hashable, bytes]]: 转码后的图片，键为原地址，值为缓存键与图片
     """
-    global _local_cache_bytes
     images = {}
     for url in list(dict.fromkeys(urls))[:_LOCAL_MAX_URLS]:
         path = _local_path(url, _LOCAL_SUFFIXES)
         if path is None or (key := _file_key(path)) is None:
             continue
-        with _local_lock:
-            cached = key in _local_cache
-            data = _local_cache.get(key)
-            if cached:
-                _local_cache.move_to_end(key)
-        if not cached:
-            data = _transcode(path)
-            size = len(data or b"")
-            with _local_lock:
-                if key not in _local_cache and size <= _LOCAL_CACHE_BYTES // 4:
-                    _local_cache[key] = data
-                    _local_cache_bytes += size
-                    while _local_cache_bytes > _LOCAL_CACHE_BYTES:
-                        _, old = _local_cache.popitem(last=False)
-                        _local_cache_bytes -= len(old or b"")
+        data = _local_cache.get(key, partial(_transcode, path))
         if data is not None:
             images[url] = (key, data)
     return images
@@ -436,18 +477,12 @@ def shrink_image(
     返回:
         bytes | None: 缩小后的图片，无需缩小或无法解码时为 None
     """
-    cache_key = (key, width, height)
-    with _shrink_lock:
-        if cache_key in _shrink_cache:
-            _shrink_cache.move_to_end(cache_key)
-            return _shrink_cache[cache_key]
-    data = load()
-    shrunk = None if data is None else _shrunk_image(data, width, height)
-    with _shrink_lock:
-        _shrink_cache[cache_key] = shrunk
-        while len(_shrink_cache) > _SHRINK_CACHE_SIZE:
-            _shrink_cache.popitem(last=False)
-    return shrunk
+
+    def shrink() -> bytes | None:
+        data = load()
+        return None if data is None else _shrunk_image(data, width, height)
+
+    return _shrink_cache.get((key, width, height), shrink)
 
 
 def replace_img(

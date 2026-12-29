@@ -14,20 +14,19 @@ from nonebot.matcher import Matcher
 from nonebot.message import event_preprocessor, run_postprocessor, run_preprocessor
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import UniMsg
-from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun.services.cache.runtime_cache import is_cache_ready, wait_cache_ready
 from zhenxun.services.log import logger
 from zhenxun.services.message_load import mark_activity
 from zhenxun.services.runtime_bootstrap import register_runtime_bootstrap
+from zhenxun.utils.dispatch import EventUninfo
 from zhenxun.utils.exception import DependencyUnavailable
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
 
 from .auth.config import LOGGER_COMMAND
 from .auth.context import (
-    get_event_context,
+    finish_matcher_reservations,
     get_or_create_event_context,
-    get_permission_side_effect_cache,
     resolve_event_channel_id,
     resolve_event_group_id,
     set_route_modules,
@@ -218,7 +217,7 @@ def event_capabilities(bot: Bot, event: Event, session) -> PlatformCapabilities:
     参数:
         bot: Bot
         event: Event
-        session: Uninfo
+        session: EventUninfo
 
     返回:
         PlatformCapabilities: 可用能力与未确认授权的能力
@@ -507,7 +506,7 @@ async def _auth_preprocessor(
     matcher: Matcher,
     event: Event,
     bot: Bot,
-    session: Uninfo,
+    session: EventUninfo,
     state: T_State,
     message: UniMsg | None = None,
 ):
@@ -603,19 +602,4 @@ async def _unblock_after_matcher(
         state: T_State
         exception: matcher 异常
     """
-    if not matcher.plugin:
-        return
-    context = get_event_context(state)
-    module = matcher.plugin.name
-    side_effects = get_permission_side_effect_cache(
-        state=state,
-        event_cache=context.event_cache if context is not None else None,
-    )
-    commit = side_effects.commits.get(module)
-    if commit is None or commit.committed or commit.owner_matcher_id != id(matcher):
-        return
-    try:
-        if await commit.finish(commit=exception is None, reason="matcher_exception"):
-            side_effects.settled.add(module)
-    finally:
-        side_effects.commits.pop(module, None)
+    await finish_matcher_reservations(matcher, state, exception)

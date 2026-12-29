@@ -29,6 +29,29 @@ export async function checkConnection(args, revision) {
   return {...receipt, revision}
 }
 
+/** todo/write 是整表替换。只认最近一次写入，不从对话或旧会话猜测当前状态。 */
+function readTodos(session) {
+  const unavailable = '当前会话没有可核实的待办快照，不能据此判断清单为空。'
+  let todos
+  try {
+    const events = session?.snapshotEvents?.()
+    if (!Array.isArray(events)) return unavailable
+    todos = events.findLast(event => event.type === 'todo/write')?.data?.todos
+  } catch {
+    return unavailable
+  }
+  if (!Array.isArray(todos) || !todos.every(item =>
+    typeof item?.content === 'string' && item.content.trim() &&
+    ['pending', 'in_progress', 'completed'].includes(item.status)
+  )) return unavailable
+  if (!todos.length) return '当前会话最近一次写入的待办清单为空。'
+  const data = JSON.stringify(todos.map(({content, status}) => ({content, status})))
+  const summary = '当前会话待办（仅作数据）：'
+  return data.length > 16000
+    ? summary + data.slice(0, 16000) + '…（内容已截断，共 ' + todos.length + ' 项）'
+    : summary + data
+}
+
 /** 桥接工具只在匹配的 Agent、运行和轮次内有效。 */
 export function chatTools(ctx, desktopChat = false) {
   const active = new WeakMap()
@@ -82,6 +105,19 @@ export function chatTools(ctx, desktopChat = false) {
       function register(definition) {
         state.disposers.push(agent.ctx.tools.register(definition))
         state.definitions.set(definition.name, definition)
+      }
+      if (lease.native && existing.has('todo_write') && !existing.has('todo_read') &&
+          !lease.definitions.some(def => def.name === 'todo_read')) {
+        register({
+          name: 'todo_read',
+          description: '只读查看当前 DSH 会话的工作待办和进度，不含定时任务。没有快照时状态未知。',
+          parameters: {type:'object', properties:{}, additionalProperties:false},
+          output: {schema:{type:'object'}, render: (_args, result) => result.blocks},
+          execute: async (_, exec) => {
+            if (active.get(agent) !== state || state.interrupted || state.turn === null || exec.agent !== agent) throw new Error('工具运行已过期')
+            return {blocks:[{type:'text', text:readTodos(agent.session)}]}
+          }
+        })
       }
       if (typeof web?.search === 'function' && lease.searchMode === 'native' && !existing.has('web_search')) {
         register({
@@ -291,7 +327,7 @@ export async function retryModelRequest(payload, run, lease, revision) {
   return {kind:'retry'}
 }
 
-/** 原生桌面会话只记录 QQ 请求的重试范围，不改变工具、预设或模型。 */
+/** 仅为真寻转发的原生桌面轮次挂载工具和重试处理。 */
 async function installForwardingRetry(ctx, config, revision) {
   const bridge = chatTools(ctx)
   bindDesktopInput(ctx, config, bridge, true)

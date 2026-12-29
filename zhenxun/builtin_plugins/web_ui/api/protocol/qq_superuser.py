@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from nonebot import on_message
 from nonebot.adapters import Bot, Event
 from nonebot.adapters.qq.event import C2CMessageCreateEvent
+from nonebot.rule import is_type
 from pydantic import BaseModel, Field
 
 from zhenxun.configs.environment import environment_target
@@ -218,7 +219,9 @@ async def _code_rule(bot: Bot, event: Event) -> bool:
     )
 
 
-_code_matcher = on_message(rule=_code_rule, priority=1, block=True)
+_code_matcher = on_message(
+    rule=is_type(C2CMessageCreateEvent) & _code_rule, priority=1, block=True
+)
 
 
 @_code_matcher.handle()

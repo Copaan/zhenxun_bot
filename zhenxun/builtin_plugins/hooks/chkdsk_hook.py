@@ -7,8 +7,9 @@ from nonebot.exception import IgnoredException
 from nonebot.matcher import Matcher
 from nonebot.message import run_preprocessor
 from nonebot.typing import T_State
+from nonebot.utils import run_sync
 from nonebot_plugin_alconna import At
-from nonebot_plugin_session import EventSession
+from nonebot_plugin_session import extract_session
 
 from zhenxun.configs.config import Config
 from zhenxun.models.ban_console import BanConsole
@@ -162,9 +163,7 @@ def _get_positive_config(key: str, cast_type: type[int] | type[float]) -> int | 
 
 # 恶意触发命令检测
 @run_preprocessor
-async def _(
-    matcher: Matcher, bot: Bot, session: EventSession, state: T_State, event: Event
-):
+async def _(matcher: Matcher, bot: Bot, state: T_State, event: Event):
     if is_isolated_scope(PlatformUtils.get_platform_scope(bot)):
         return
     # 提前判断 notice 类型，直接跳过
@@ -194,16 +193,19 @@ async def _(
     if not _should_check_plugin(module, state.get("_zx_passive_matcher") is True):
         return
 
-    user_id = resolve_actor_user_id(event, session.id1)
-    group_id = resolve_event_group_id(event, session.id3 or session.id2)
+    session = None
+    user_id = resolve_actor_user_id(event, None)
+    if not user_id:
+        session = await run_sync(extract_session)(bot, event)
+        user_id = resolve_actor_user_id(event, session.id1)
+    if not user_id:
+        return
+
     # 超级用户豁免恶意检测(A6):与权威权限路径保持一致,避免误封管理者。
-    if user_id:
-        is_superuser = state.get("_zx_is_superuser")
-        if not isinstance(is_superuser, bool):
-            is_superuser = PlatformUtils.is_superuser(bot, user_id)
-        if is_superuser:
-            return
-    else:
+    is_superuser = state.get("_zx_is_superuser")
+    if not isinstance(is_superuser, bool):
+        is_superuser = PlatformUtils.is_superuser(bot, user_id)
+    if is_superuser:
         return
 
     # 同一消息中同插件的多个 matcher 只统计一次，并沿用首次的检测结果
@@ -222,6 +224,9 @@ async def _(
     malicious = _blmt.check(limiter_key)
     _remember_event_plugin(event_key, malicious)
     if malicious:
+        if session is None:
+            session = await run_sync(extract_session)(bot, event)
+        group_id = resolve_event_group_id(event, session.id3 or session.id2)
         await BanConsole.ban(
             user_id,
             group_id,
@@ -238,7 +243,7 @@ async def _(
         await MessageUtils.build_message(
             [
                 At(flag="user", target=user_id),
-                "检测到恶意触发命令，您将被封禁 30 分钟",
+                f"检测到恶意触发命令，您将被封禁 {malicious_ban_time} 分钟",
             ]
         ).send()
         logger.debug(

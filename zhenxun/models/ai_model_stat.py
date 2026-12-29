@@ -8,6 +8,7 @@ from tortoise.timezone import localtime
 from tortoise.transactions import in_transaction
 
 from zhenxun.services.db_context import Model
+from zhenxun.services.orm_columns import column_converters
 
 COUNTERS = ("calls", "failures", "latency", "prompt_tokens", "completion_tokens")
 """按小时累计的计数字段"""
@@ -67,9 +68,7 @@ class AIModelStat(Model):
             ):
                 columns = ("hour", "model", "task", *COUNTERS)
                 executor = connection.executor_class(model=cls, db=connection)
-                converters = getattr(executor, "column_map", None) or {
-                    key: cls._meta.fields_map[key].to_db_value for key in columns
-                }
+                converters = column_converters(executor)
                 fields_sql = ",".join(f'"{key}"' for key in columns)
                 values_sql = ",".join("?" for _ in columns)
                 updates_sql = ",".join(

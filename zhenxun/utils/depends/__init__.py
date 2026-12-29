@@ -7,10 +7,10 @@ from nonebot.matcher import Matcher
 from nonebot.params import Command
 from nonebot.permission import SUPERUSER
 from nonebot_plugin_session import EventSession
-from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun.configs.config import Config
 from zhenxun.services import group_settings_service
+from zhenxun.utils.dispatch import EventUninfo
 from zhenxun.utils.limiters import ConcurrencyLimiter, FreqLimiter, RateLimiter
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.time_utils import TimeUtils
@@ -219,7 +219,7 @@ def UserName():
     用户名称
     """
 
-    async def dependency(user_info: Uninfo):
+    async def dependency(user_info: EventUninfo):
         return user_info.user.nick or user_info.user.name or ""
 
     return Depends(dependency)

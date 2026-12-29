@@ -182,8 +182,9 @@ class SdkInstaller:
         return value
 
     def _save(self, **changes):
-        self.record.update(changes, updated_at=time.time())
-        write_json_locked(self.record_path, self.record)
+        record = {**self.record, **changes, "updated_at": time.time()}
+        write_json_locked(self.record_path, record)
+        self.record = record
 
     @staticmethod
     def _alive(identity):
@@ -205,11 +206,28 @@ class SdkInstaller:
             raise SdkInstallError("安装记录的程序位置不属于真寻管理目录。")
         return path
 
+    def _previous(self, record):
+        """仅允许恢复安装记录中仍存在的上一版托管程序。"""
+        prior = record.get("previous")
+        if not isinstance(prior, dict) or not isinstance(prior.get("path"), str):
+            return None
+        path = Path(prior["path"])
+        if (
+            isinstance(prior.get("version"), str)
+            and re.fullmatch(r"\d+\.\d+\.\d+(?:rc\d+)?", prior["version"])
+            and self.managed(str(path))
+            and path.resolve() == path
+            and path.is_file()
+        ):
+            return prior
+        return None
+
     def status(self):
         """只读取安装证据，不执行用户填写的程序或自动恢复安装。"""
         try:
             record = self._read()
             current = record.get("current") or {}
+            previous = self._previous(record)
             path = self._owned_path(current["path"]) if current else None
             installed = bool(path and path.is_file())
             version = Version(current.get("version", "0"))
@@ -238,6 +256,7 @@ class SdkInstaller:
                 "installed": installed,
                 "path": str(path) if installed else "",
                 "version": current.get("version") if installed else None,
+                "previous_version": previous["version"] if previous else None,
                 "target_version": record.get("target_version", str(target))
                 if active
                 else str(target),
@@ -276,8 +295,9 @@ class SdkInstaller:
         expected_operation: str | None,
         *,
         target_version: str | None = None,
+        rollback: bool = False,
     ):
-        """同一操作查询原任务，新的显式安装使用独立候选目录。"""
+        """安装使用独立候选目录；显式切回仅复用保留的上一版。"""
         if self.closing:
             raise SdkInstallError("Bot 正在关闭，不能开始安装。")
         if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
@@ -288,7 +308,10 @@ class SdkInstaller:
         if not status["can_install"]:
             raise SdkInstallError(status["message"])
         target = target_version or status["version"] or status["target_version"]
-        if target not in {
+        if rollback:
+            if not target_version or target_version != status["previous_version"]:
+                raise SdkInstallError("上一版 SDK 已变化或不可用，请刷新后重试。")
+        elif target not in {
             status["target_version"],
             status["version"],
         } or not re.fullmatch(r"\d+\.\d+\.\d+(?:rc\d+)?", target):
@@ -305,11 +328,16 @@ class SdkInstaller:
                 raise SdkInstallError("安装状态已变化，请刷新后再操作。")
             if self._alive(old.get("child")):
                 raise SdkInstallError("上次安装进程尚未退出，不能重复安装。")
+            previous = self._previous(old)
+            if rollback and (not previous or target != previous["version"]):
+                raise SdkInstallError("上一版 SDK 不可用，未切换。")
             self.lock = lock
             self.record = {
                 "schema": 1,
                 "id": operation_id,
                 "current": old.get("current"),
+                "previous": previous,
+                "rollback": rollback,
                 "target_version": target,
                 "phase": "checking",
                 "message": "正在检查安装环境。",
@@ -397,6 +425,10 @@ class SdkInstaller:
                 references = await asyncio.to_thread(self._environment_references)
                 parent = (self.root / "environments").resolve()
                 current = self._owned_path(self.record["current"]["path"])
+                previous = self._previous(self.record)
+                protected = [current]
+                if previous:
+                    protected.append(self._owned_path(previous["path"]))
                 for candidate in list(parent.iterdir()):
                     if not re.fullmatch(
                         r"(?:\.obsolete-)?[0-9a-f]{32}", candidate.name
@@ -413,7 +445,7 @@ class SdkInstaller:
                         retained += 1
                         continue
                     candidate = self._owned_path(candidate)
-                    if current.is_relative_to(candidate):
+                    if any(path.is_relative_to(candidate) for path in protected):
                         continue
                     if any(
                         path.is_relative_to(candidate)
@@ -537,8 +569,16 @@ class SdkInstaller:
         """在隔离目录实测工具桥和冷恢复，验证过程不提交模型请求。"""
         session_id = "zx-" + uuid.uuid4().hex
         try:
-            await self._probe(executable, candidate, session_id, resume=False)
-            return await self._probe(executable, candidate, session_id, resume=True)
+            protocols = set()
+            for mode in ("chat", "agent"):
+                for resume in (False, True):
+                    protocol = await self._probe(
+                        executable, candidate, session_id, resume=resume, mode=mode
+                    )
+                    protocols.add(protocol)
+            if len(protocols) != 1 or not all(protocols):
+                raise ValueError("SDK 执行端协议不一致。")
+            return protocols.pop()
         except (ValueError, TimeoutError, asyncio.TimeoutError) as exc:
             self._save(detail=resolver_failure(str(exc))["detail"][-2000:])
             raise SdkInstallError(
@@ -546,11 +586,17 @@ class SdkInstaller:
             ) from exc
 
     async def _probe(
-        self, executable: Path, candidate: Path, session_id: str, *, resume: bool
+        self,
+        executable: Path,
+        candidate: Path,
+        session_id: str,
+        *,
+        resume: bool,
+        mode: str,
     ):
         from .dsh_sdk_host import Worker
 
-        worker = Worker(candidate / "verification", "chat")
+        worker = Worker(candidate / "verification" / mode, mode)
         launch = asyncio.create_task(
             asyncio.wait_for(
                 worker.launch(
@@ -571,12 +617,23 @@ class SdkInstaller:
                     break
                 await asyncio.sleep(0.05)
             await asyncio.wait_for(launch, 40)
+            if (
+                worker.runtime_version
+                and worker.runtime_version != self.record["target_version"]
+            ):
+                raise ValueError("启动的 SDK 运行时与目标版本不一致。")
             args = {"sessionId": session_id}
             if resume:
                 if (await worker.resume_session(args)).get("history") != "ready":
                     raise ValueError("未能恢复校验会话。")
             else:
                 await worker.create_managed(session_id)
+            if mode == "agent":
+                detail = await worker.control("describe", args)
+                if not detail.get("loaded") or not detail.get("native"):
+                    raise ValueError("原生 Agent 会话校验失败。")
+                return worker.version
+            if not resume:
                 probe = {
                     "name": "zx_install_probe",
                     "description": "SDK installation check",
@@ -610,53 +667,63 @@ class SdkInstaller:
         created = False
         published = False
         previous = self.record.get("current")
+        retained = self.record.get("previous")
         try:
-            if sys.version_info < (3, 10) or not uv_executable():
-                raise SdkInstallError("需要 Python 3.10 或更高版本，并安装 uv。")
-            if platform.system() not in {"Windows", "Linux", "Darwin"}:
-                raise SdkInstallError("当前操作系统暂不支持托管安装。")
-            machine = platform.machine().lower()
-            if machine not in {"amd64", "x86_64", "arm64", "aarch64"} or (
-                platform.system() == "Windows" and machine not in {"amd64", "x86_64"}
-            ):
-                raise SdkInstallError("当前系统架构没有匹配的 SDK 安装包。")
-            if shutil.disk_usage(self.root).free < 512 * 1024 * 1024:
-                raise SdkInstallError("安装目录可用空间不足，请至少预留 512 MiB。")
-            self._owned_path(candidate)
-            if candidate.exists():
-                raise SdkInstallError("候选目录已存在，请刷新后重新安装。")
-            candidate.parent.mkdir(parents=True, exist_ok=True)
-            candidate.mkdir()
-            created = True
-            environment = installer_environment()
-            environment.update(
-                UV_CACHE_DIR=str(self.root / "cache"),
-                UV_PYTHON_DOWNLOADS="never",
-                UV_NO_PROGRESS="1",
-            )
-            self._save(phase="creating", message="正在创建独立运行环境。")
-            await self._command(
-                uv_command("venv", "--python", sys.executable, str(candidate)),
-                environment,
-                60,
-            )
-            scripts = candidate / ("Scripts" if os.name == "nt" else "bin")
-            python = scripts / ("python.exe" if os.name == "nt" else "python")
-            executable = scripts / ("dsh.exe" if os.name == "nt" else "dsh")
-            self._save(phase="installing", message="正在下载并安装 SDK。")
-            await self._command(
-                uv_command(
-                    "pip",
-                    "install",
-                    "--python",
-                    str(python),
-                    *uv_binary_options(wheels_only=True),
-                    *(f"{package}=={target}" for package in SDK_PACKAGES),
-                ),
-                environment,
-            )
+            if self.record.get("rollback"):
+                executable = self._owned_path(retained["path"])
+                candidate = executable.parent.parent
+                python = executable.with_name(
+                    "python.exe" if os.name == "nt" else "python"
+                )
+            else:
+                if sys.version_info < (3, 10) or not uv_executable():
+                    raise SdkInstallError("需要 Python 3.10 或更高版本，并安装 uv。")
+                if platform.system() not in {"Windows", "Linux", "Darwin"}:
+                    raise SdkInstallError("当前操作系统暂不支持托管安装。")
+                machine = platform.machine().lower()
+                if machine not in {"amd64", "x86_64", "arm64", "aarch64"} or (
+                    platform.system() == "Windows"
+                    and machine not in {"amd64", "x86_64"}
+                ):
+                    raise SdkInstallError("当前系统架构没有匹配的 SDK 安装包。")
+                if shutil.disk_usage(self.root).free < 512 * 1024 * 1024:
+                    raise SdkInstallError("安装目录可用空间不足，请至少预留 512 MiB。")
+                self._owned_path(candidate)
+                if candidate.exists():
+                    raise SdkInstallError("候选目录已存在，请刷新后重新安装。")
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.mkdir()
+                created = True
+                environment = installer_environment()
+                environment.update(
+                    UV_CACHE_DIR=str(self.root / "cache"),
+                    UV_PYTHON_DOWNLOADS="never",
+                    UV_NO_PROGRESS="1",
+                )
+                self._save(phase="creating", message="正在创建独立运行环境。")
+                await self._command(
+                    uv_command("venv", "--python", sys.executable, str(candidate)),
+                    environment,
+                    60,
+                )
+                scripts = candidate / ("Scripts" if os.name == "nt" else "bin")
+                python = scripts / ("python.exe" if os.name == "nt" else "python")
+                executable = scripts / ("dsh.exe" if os.name == "nt" else "dsh")
+                self._save(phase="installing", message="正在下载并安装 SDK。")
+                await self._command(
+                    uv_command(
+                        "pip",
+                        "install",
+                        "--python",
+                        str(python),
+                        *uv_binary_options(wheels_only=True),
+                        *(f"{package}=={target}" for package in SDK_PACKAGES),
+                    ),
+                    environment,
+                )
             self._save(
-                phase="verifying", message="正在验证工具桥和会话恢复，不会调用模型。"
+                phase="verifying",
+                message="正在验证普通聊天和原生 Agent 的创建与冷恢复，不会调用模型。",
             )
             metadata = await self._command(
                 [
@@ -668,7 +735,7 @@ class SdkInstaller:
                     "[m.version('deepseek-harness-sdk'),"
                     "m.version('deepseek-harness-runtime-bin')]))",
                 ],
-                environment,
+                installer_environment(),
                 20,
             )
             markers = [
@@ -685,10 +752,20 @@ class SdkInstaller:
             if versions != [target, target] or not executable.is_file():
                 raise SdkInstallError("SDK 文件或版本与预期不符，未启用该安装。")
             protocol = await self._verify(executable, candidate)
+            if (
+                previous
+                and previous["version"] != target
+                and self.managed(previous["path"])
+                and Path(previous["path"]).is_file()
+            ):
+                retained = previous
+            elif self.record.get("rollback"):
+                retained = None
             self._save(
                 phase="ready",
                 message="验证通过。托管 SDK 在空闲后的下一次连接生效，不中断当前任务。",
                 child=None,
+                previous=retained,
                 current={
                     "path": str(executable.resolve()),
                     "version": target,

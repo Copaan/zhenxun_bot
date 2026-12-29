@@ -3,6 +3,7 @@ from collections.abc import Awaitable, Callable
 import contextlib
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime
 import importlib
 from typing import Any, cast
 
@@ -21,7 +22,6 @@ from nonebot.adapters.qq.event import (
 from nonebot.log import logger
 
 _PATCHED = False
-_ORIGINAL_ONEBOT11_GROUP_MESSAGE: Callable[..., Awaitable[dict[str, Any]]] | None = None
 _ORIGINAL_QQ_C2C_MESSAGE: Callable[..., Awaitable[dict[str, Any]]] | None = None
 _ORIGINAL_QQ_GROUP_AT_MESSAGE: Callable[..., Awaitable[dict[str, Any]]] | None = None
 _ORIGINAL_QQ_GUILD_MESSAGE: Callable[..., Awaitable[dict[str, Any]]] | None = None
@@ -57,8 +57,6 @@ def _event_group_name(event: Event) -> str | None:
 
 
 def _has_compatible_onebot11_sender(event: Event) -> bool:
-    if getattr(event, "_zx_uninfo_full_fetch", False):
-        return False
     sender = _event_value(event, "sender")
     if sender is None:
         return False
@@ -68,21 +66,8 @@ def _has_compatible_onebot11_sender(event: Event) -> bool:
     )
 
 
-async def _fast_onebot11_group_message(bot: Bot, event: Event) -> dict[str, Any]:
-    """Build Uninfo session data from OneBot v11 group message event fields.
-
-    nonebot-plugin-uninfo's default OneBot v11 fetcher always calls
-    get_group_info and get_group_member_info for group messages. For normal
-    matcher rule checks, event-provided sender fields are enough and avoid
-    multiplying protocol API calls by the number of candidate matchers.
-    """
-
-    original = _ORIGINAL_ONEBOT11_GROUP_MESSAGE
-    if not _has_compatible_onebot11_sender(event):
-        if original is not None:
-            return await original(bot, event)
-        logger.debug("Uninfo OneBot11 fast fetch fallback unavailable")
-
+def _onebot_group_payload(event: GroupMessageEvent) -> dict[str, Any]:
+    """仅从消息构造身份，标准会话再按需补充群与成员资料。"""
     sender = _event_value(event, "sender")
     user_id = str(_event_value(event, "user_id", ""))
     group_id = str(_event_value(event, "group_id", ""))
@@ -298,7 +283,7 @@ async def _event_session(self, bot, event):
     elif isinstance(event, GroupMessageEvent) and _has_compatible_onebot11_sender(
         event
     ):
-        data = await _fast_onebot11_group_message(bot, event)
+        data = _onebot_group_payload(event)
     else:
         return None
     session = self.parse({**self.supply_self(bot), **data})
@@ -315,15 +300,101 @@ async def _event_session(self, bot, event):
     return session
 
 
-async def _singleflight_fetch(self: Any, bot: Bot, event: Event) -> Any:
+def _scoped_cache(fetcher: Any) -> _ScopedSessionCache:
     from nonebot_plugin_uninfo.fetch import conf
 
-    cache = self.session_cache
+    cache = fetcher.session_cache
     if not isinstance(cache, _ScopedSessionCache):
         cache = _ScopedSessionCache(conf.uninfo_cache_expire)
-        self.session_cache = cache
+        fetcher.session_cache = cache
+    return cache
+
+
+async def get_event_session(bot: Bot, event: Event):
+    """本体高频钩子只需事件身份，不为普通群消息拉取群和成员资料。"""
+    if (
+        isinstance(event, GroupMessageEvent)
+        and not getattr(event, "_zx_uninfo_full_fetch", False)
+        and _has_compatible_onebot11_sender(event)
+    ):
+        from nonebot_plugin_uninfo.adapters.onebot11.main import fetcher
+
+        return await _event_session(fetcher, bot, event)
+
+    from nonebot_plugin_uninfo.params import get_session
+
+    return await get_session(bot, event)
+
+
+async def complete_group_session(bot: Bot, event: GroupMessageEvent, session) -> None:
+    """为标准 Uninfo 补齐事件缺少的资料，权限始终取本次事件。"""
+    from nonebot_plugin_uninfo.adapters.onebot11.main import fetcher
+
+    cache = _scoped_cache(fetcher)
+    adapter = type(bot.adapter)
+    scope = (f"{adapter.__module__}.{adapter.__qualname__}", str(bot.self_id))
+
+    async def group_name():
+        info = await bot.get_group_info(group_id=event.group_id)
+        return info.get("group_name") or None
+
+    async def member_info():
+        info = await bot.get_group_member_info(
+            group_id=event.group_id, user_id=event.user_id, no_cache=True
+        )
+        if not info:
+            return None
+        stamp = info.get("join_time")
+        return (
+            datetime.fromtimestamp(stamp) if stamp else None,
+            info.get("card"),
+            info.get("sex"),
+        )
+
+    async def lookup(field, key, fetch):
+        async def bounded():
+            return await asyncio.wait_for(fetch(), timeout=2.0)
+
+        try:
+            return await _cached_fetch(cache, (*scope, field, *key), bounded)
+        except Exception as exc:
+            logger.debug(f"Uninfo 补齐 {field} 失败: {type(exc).__name__}")
+
+    async def fill_group():
+        if name := await lookup("name", (event.group_id,), group_name):
+            session.scene.name = name
+
+    async def fill_member():
+        data = await lookup("member", (event.group_id, event.user_id), member_info)
+        if not data:
+            return
+        joined_at, card, gender = data
+        if session.member.joined_at is None:
+            session.member.joined_at = joined_at
+        if card and not event.sender.card:
+            session.member.nick = card
+        if gender and session.user.gender == "unknown":
+            session.user.gender = gender
+
+    pending = []
+    if not session.scene.name:
+        pending.append(fill_group())
+    if session.member and (
+        session.member.joined_at is None
+        or event.sender.card is None
+        or session.user.gender == "unknown"
+    ):
+        pending.append(fill_member())
+    if pending:
+        await asyncio.gather(*pending)
+
+
+async def _singleflight_fetch(self: Any, bot: Bot, event: Event) -> Any:
+    cache = _scoped_cache(self)
     local = await _event_session(self, bot, event)
     if local is not None:
+        if isinstance(event, GroupMessageEvent):
+            await complete_group_session(bot, event, local)
         return local
 
     async def fetch_uncached():
@@ -358,6 +429,13 @@ async def _singleflight_fetch(self: Any, bot: Bot, event: Event) -> Any:
         group_id,
         actor,
     )
+    return await _cached_fetch(cache, key, fetch_uncached)
+
+
+async def _cached_fetch(cache: _ScopedSessionCache, key: tuple, fetch_uncached):
+    """按 Bot 作用域合并并发查询，复用会话缓存的过期和断线清理。"""
+    from nonebot_plugin_uninfo.fetch import conf
+
     enabled = conf.uninfo_cache and conf.uninfo_cache_expire > 0
     cache.values_by_scope.expire = conf.uninfo_cache_expire
     if enabled and (cached := cache.values_by_scope.get(key)) is not None:
@@ -373,7 +451,7 @@ async def _singleflight_fetch(self: Any, bot: Bot, event: Event) -> Any:
                 or cache.inflight.get(key) is not asyncio.current_task()
             ):
                 raise asyncio.CancelledError("uninfo cache invalidated")
-            if enabled:
+            if enabled and value is not None:
                 cache.values_by_scope[key] = deepcopy(value)
             return value
 
@@ -419,7 +497,7 @@ async def _fast_qq_interaction(
 
 
 def apply_uninfo_onebot11_patch() -> None:
-    global _ORIGINAL_ONEBOT11_GROUP_MESSAGE, _PATCHED
+    global _PATCHED
     global _ORIGINAL_QQ_C2C_MESSAGE, _ORIGINAL_QQ_GROUP_AT_MESSAGE
     global _ORIGINAL_QQ_GUILD_MESSAGE
     with contextlib.suppress(Exception):
@@ -436,18 +514,6 @@ def apply_uninfo_onebot11_patch() -> None:
                 telegram_fetcher.endpoint.pop(event_type, None)
     if _PATCHED:
         return
-
-    with contextlib.suppress(Exception):
-        from nonebot_plugin_uninfo.adapters.onebot11.main import fetcher
-
-        original_endpoint = fetcher.endpoint.get(GroupMessageEvent)
-        if not getattr(original_endpoint, "__zhenxun_fast_onebot11__", False):
-            _ORIGINAL_ONEBOT11_GROUP_MESSAGE = cast(
-                Callable[..., Awaitable[dict[str, Any]]] | None,
-                original_endpoint,
-            )
-            setattr(_fast_onebot11_group_message, "__zhenxun_fast_onebot11__", True)
-            fetcher.endpoint[GroupMessageEvent] = _fast_onebot11_group_message
 
     with contextlib.suppress(Exception):
         qq_event_module = importlib.import_module("nonebot.adapters.qq.event")

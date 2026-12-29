@@ -4,6 +4,7 @@ from contextlib import AsyncExitStack, suppress
 import importlib
 import re
 import sys
+import time
 from typing import Any
 
 import anyio
@@ -50,7 +51,9 @@ _active_matchers = 0
 EVENT_ADMISSION_LIMIT = 24
 # 普通消息占用名额的最长秒数，超时后让出，等待 I/O 的处理不阻塞后续消息
 EVENT_ADMISSION_SECONDS = 1.0
-_event_admission: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+# 只在命令未完成且一批普通消息在短时间内连续进入时让出一个调度周期。
+_BURST_WINDOW = 0.05
+_IO_TICK = time.get_clock_info("monotonic").resolution + 0.001
 
 _ROUTE_INDEX_LOCK = asyncio.Lock()
 _ROUTE_INDEX_READY = False
@@ -625,35 +628,72 @@ async def _dispatch_priority(
         finally:
             _active_matchers -= 1
 
-    if len(selected) == 1:
-        await run(selected[0])
-        return
-
     async with anyio.create_task_group() as tg:
         for matcher in selected:
             tg.start_soon(run, matcher)
 
 
 async def _release_pending_side_effects(state: dict) -> None:
-    """事件结束时回滚没有提交的金币与限制预留
+    """事件结束时结算仍有响应器未正常退出的预留
 
-    其他前置检查拒绝或 matcher 被取消时不会执行 postprocessor，预留在此回滚。
+    取消或前置检查拒绝时不会执行后处理，已成功的同插件响应器仍需计费。
 
     参数:
         state: 事件 state
     """
     with anyio.CancelScope(shield=True):
-        for commit in get_permission_side_effect_cache(state=state).issued:
+        cancelled = None
+        cache = get_permission_side_effect_cache(state=state)
+        for commit in cache.issued:
             if not commit.has_pending:
                 continue
             try:
-                await commit.finish(commit=False, reason="event_finished")
+                shared = cache.commits.get(commit.module) is commit
+                await commit.finish(
+                    commit=shared and commit.business_succeeded, reason="event_finished"
+                )
+                if commit.committed:
+                    cache.settled.add(commit.module)
+            except asyncio.CancelledError as exc:
+                # Task.cancel() 不受 AnyIO 作用域保护，剩余预留仍需逐项收尾。
+                cancelled = exc
             except Exception as exc:
                 logger.warning(
-                    f"事件结束时回滚权限预留失败: {commit.module}",
+                    f"事件结束时结算权限预留失败: {commit.module}",
                     LOGGER_COMMAND,
                     e=exc,
                 )
+        if cancelled is not None:
+            raise cancelled
+
+
+class _EventAdmission:
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.gate = asyncio.Semaphore(EVENT_ADMISSION_LIMIT)
+        self.commands = 0
+        self.batch = 0
+        self.started = 0.0
+        self.ready = asyncio.Event()
+        self.ready.set()
+
+    async def yield_to_io(self) -> None:
+        """混合突发时共用一次短暂让行，避免连续就绪的任务饿死数据库工作线程。"""
+        if self.ready.is_set() and self.commands:
+            now = time.perf_counter()
+            if not self.batch or now - self.started >= _BURST_WINDOW:
+                self.started = now
+                self.batch = 0
+            self.batch += 1
+            if self.batch >= EVENT_ADMISSION_LIMIT:
+                self.batch = 0
+                self.ready.clear()
+                self.loop.call_later(_IO_TICK, self.ready.set)
+        if not self.ready.is_set():
+            await self.ready.wait()
+
+
+_event_admission: _EventAdmission | None = None
 
 
 async def _admit_event(event: Event) -> Callable[[], None]:
@@ -668,24 +708,37 @@ async def _admit_event(event: Event) -> Callable[[], None]:
         Callable[[], None]: 释放名额，可重复调用
     """
     global _event_admission
-    if event.get_type() != "message" or await get_route_context(
-        _event_plain_text(event), None
-    ):
+    if event.get_type() != "message":
         return lambda: None
+    command = bool(await get_route_context(_event_plain_text(event), None))
     loop = asyncio.get_running_loop()
-    if _event_admission is None or _event_admission[0] is not loop:
-        _event_admission = (loop, asyncio.Semaphore(EVENT_ADMISSION_LIMIT))
-    gate = _event_admission[1]
-    await gate.acquire()
+    if _event_admission is None or _event_admission.loop is not loop:
+        _event_admission = _EventAdmission(loop)
+    admission = _event_admission
     released = False
+    timer = None
 
     def release() -> None:
         nonlocal released
         if not released:
             released = True
-            gate.release()
+            if command:
+                admission.commands -= 1
+            else:
+                admission.gate.release()
+                if timer is not None:
+                    timer.cancel()
 
-    loop.call_later(EVENT_ADMISSION_SECONDS, release)
+    if command:
+        admission.commands += 1
+    else:
+        await admission.gate.acquire()
+        try:
+            await admission.yield_to_io()
+        except asyncio.CancelledError:
+            release()
+            raise
+        timer = loop.call_later(EVENT_ADMISSION_SECONDS, release)
     return release
 
 
@@ -791,7 +844,8 @@ async def _handle_event(bot: Bot, event: Event) -> None:
                 {
                     StopPropagation: _handle_stop_propagation,
                     Exception: nb_message._handle_exception(
-                        "<r><bg #f8bbd0>Error when checking Matcher.</bg #f8bbd0></r>"
+                        "<r><bg #f8bbd0>Error when checking Matcher."
+                        "</bg #f8bbd0></r>"
                     ),
                 }
             ):
@@ -811,6 +865,7 @@ async def _handle_event(bot: Bot, event: Event) -> None:
 
         if show_log:
             nb_logger.debug("Checking for matchers completed")
+
         post_runner = (
             fast_apply_event_postprocessors
             if nb_message._apply_event_postprocessors

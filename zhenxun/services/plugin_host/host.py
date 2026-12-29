@@ -292,16 +292,30 @@ def _registered_configs(plugin: Plugin) -> set[tuple[str, str]]:
 
 
 def _forget_configs(configs: set[tuple[str, str]]) -> None:
+    """撤销运行期声明；已保存的值沿用失效配置清理流程。"""
     from zhenxun.configs.config import Config
+    from zhenxun.configs.utils import ConfigModel, plugin_config_items
 
-    for module, key in configs:
+    remaining = {
+        (module, field.key.upper())
+        for plugin in nonebot.get_loaded_plugins()
+        for module, field in plugin_config_items(plugin)
+    }
+    for module, key in configs - remaining:
         entry = f"{module}:{key}".lower()
         while entry in Config.add_module:
             Config.add_module.remove(entry)
-        if (group := Config._data.get(module)) is not None:
-            group.configs.pop(key, None)
-            if not group.configs:
-                Config._data.pop(module, None)
+        if (group := Config._data.get(module)) is None:
+            continue
+        # 不持有旧插件的解析器或类型，也不替换其他消费者引用的配置组。
+        if (
+            field := group.configs.pop(key, None)
+        ) and field.value != field.default_value:
+            group.configs[key] = ConfigModel(
+                value=field.value, default_value=field.default_value
+            )
+        if not group.configs:
+            Config._data.pop(module, None)
 
 
 def _duties(plugin: Plugin) -> dict[str, list[str]]:
@@ -1022,7 +1036,7 @@ class PluginHost:
             return await self._reload([plugin])
 
     async def unload_plugin(self, ref: str) -> RuntimeOperation:
-        """卸载插件，依赖它的插件一并卸载，并移除该插件声明的配置项
+        """卸载插件，依赖它的插件一并卸载，并撤销该插件的配置声明
 
         参数:
             ref: 插件 id 或模块名

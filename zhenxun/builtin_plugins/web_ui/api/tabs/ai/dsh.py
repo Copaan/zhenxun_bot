@@ -24,6 +24,7 @@ class DshInstallAction(BaseModel):
     operation_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     expected_operation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     target_version: str | None = Field(default=None, max_length=40)
+    rollback: bool = False
 
 
 @router.get("/dsh/sdk", dependencies=[authentication()], response_model=Result)
@@ -52,12 +53,13 @@ async def sdk_install_status(check_update: bool = False) -> Result:
 
 @router.post("/dsh/sdk/install", dependencies=[authentication()], response_model=Result)
 async def install_sdk(payload: DshInstallAction) -> Result:
-    """只接受已确认的更新版本或已安装版本，复用独立安装任务。"""
+    """安装、修复或重新校验并切回保留的上一版。"""
     try:
         result = sdk_installer.start(
             payload.operation_id,
             payload.expected_operation,
             target_version=payload.target_version,
+            rollback=payload.rollback,
         )
     except (SdkInstallError, OSError, RuntimeError, TimeoutError) as error:
         raise HTTPException(

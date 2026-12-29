@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 import contextlib
 from dataclasses import dataclass, field
 from itertools import count
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import WeakKeyDictionary
 
+import anyio
 from nonebot.adapters import Bot, Event
+from nonebot.matcher import Matcher
 from nonebot_plugin_alconna import UniMsg
 from nonebot_plugin_uninfo import Uninfo
 
 from zhenxun.services.cache.cache_containers import CacheDict
 from zhenxun.services.cache.runtime_sync import RuntimeCacheMutation
+from zhenxun.services.log import logger
 from zhenxun.services.platform_identity import is_isolated_scope
 from zhenxun.utils.platform import PlatformUtils
 from zhenxun.utils.utils import EntityIDs, get_entity_ids
+
+from .config import LOGGER_COMMAND
 
 AUTH_EVENT_CACHE_TTL = 5
 
@@ -298,6 +304,61 @@ def get_permission_side_effect_cache(
     if event_cache is not None:
         event_cache[EVENT_CACHE_PERMISSION_SIDE_EFFECTS] = side_effects
     return side_effects
+
+
+T = TypeVar("T")
+
+
+async def run_permission_write(write: Coroutine[Any, Any, T]) -> T:
+    """只等待已经受理的权限写入；直接取消时也先收回结果，不遗留后台写任务。"""
+    with anyio.CancelScope(shield=True):
+        task = asyncio.create_task(write)
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled from task.exception()
+        return task.result()
+
+
+async def finish_matcher_reservations(
+    matcher: Matcher, state: dict[str, Any], exception: Exception | None
+) -> None:
+    """共享预留有一个成功即应收费，最后一个响应器完成前保留并发锁。"""
+    cache = state.get(STATE_PERMISSION_SIDE_EFFECTS)
+    if cache is None and (context := get_event_context(state)):
+        cache = (context.event_cache or {}).get(EVENT_CACHE_PERMISSION_SIDE_EFFECTS)
+    if not cache or not cache.commits or not matcher.plugin:
+        return
+    module = matcher.plugin.name
+    commit = cache.commits.get(module)
+    if commit is None or id(matcher) not in commit.participants:
+        return
+    # 等待结算锁时也可能被取消，事件退出栈必须能看到已完成的业务。
+    commit.business_succeeded |= exception is None
+    async with cache.lock_for(module):
+        if (
+            cache.commits.get(module) is not commit
+            or id(matcher) not in commit.participants
+        ):
+            return
+        commit.participants.remove(id(matcher))
+        if commit.participants:
+            return
+        try:
+            await commit.finish(
+                commit=commit.business_succeeded, reason="matcher_exception"
+            )
+        except Exception as exc:
+            # 保留未确认的预留给事件退出栈，不中断后处理和传播阻断。
+            logger.warning(f"权限预留收尾失败: {module}", LOGGER_COMMAND, e=exc)
+        finally:
+            if commit.committed:
+                cache.settled.add(module)
+            cache.commits.pop(module, None)
 
 
 def get_event_context(state: dict[str, Any] | None) -> EventContext | None:

@@ -1,13 +1,11 @@
 import asyncio
 from datetime import datetime
 
-from nonebot import get_driver
 from nonebot.adapters import Bot, Event
 from nonebot.adapters.onebot.v11 import PokeNotifyEvent
 from nonebot.matcher import Matcher
 from nonebot.message import run_postprocessor
 from nonebot.plugin import PluginMetadata
-from nonebot_plugin_uninfo import Uninfo
 from tortoise.transactions import in_transaction
 
 from zhenxun.configs.utils import PluginExtraData
@@ -18,9 +16,11 @@ from zhenxun.services.log import logger
 from zhenxun.services.low_priority_writer import (
     LowPriorityWriterConfig,
     append_low_priority_record,
+    batch_timing,
     flush_low_priority_writer,
     register_low_priority_writer,
 )
+from zhenxun.utils.dispatch import EventUninfo
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.platform import PlatformUtils
 from zhenxun.utils.utils import get_entity_ids
@@ -38,14 +38,14 @@ STATS_BUFFER_FLUSH_SIZE = 5000
 STATS_BUFFER_MAX_RETAIN = 10000
 _STATS_FLUSH_LOCK = asyncio.Lock()
 _WRITER_NAME = "statistics"
-driver = get_driver()
 
 
 async def _write_statistics_batch(batch: list[Statistics], reason: str) -> None:
     """在同一超时范围内写入并结算调用统计批次事务。"""
+    timing = batch_timing()
 
     async def write():
-        async with in_transaction() as connection:
+        async with timing.transaction(in_transaction()) as connection:
             await Statistics.bulk_create(batch, using_db=connection)
 
     await with_db_timeout(
@@ -53,6 +53,7 @@ async def _write_statistics_batch(batch: list[Statistics], reason: str) -> None:
         timeout=5.0,
         operation=f"Statistics.bulk_create[{len(batch)}]",
         source=f"statistics:{reason}",
+        timing=timing,
     )
 
 
@@ -73,7 +74,7 @@ register_low_priority_writer(
 
 
 async def _flush_statistics_buffer(reason: str) -> int:
-    """Compatibility entry used by memory governor and shutdown hooks."""
+    """内存回收时提前刷盘；停机由低优先写入服务统一排空。"""
     async with _STATS_FLUSH_LOCK:
         return await flush_low_priority_writer(_WRITER_NAME, reason, force=True)
 
@@ -87,7 +88,7 @@ async def _(
     matcher: Matcher,
     exception: Exception | None,
     bot: Bot,
-    session: Uninfo,
+    session: EventUninfo,
     event: Event,
 ):
     if matcher.type == "notice" and not isinstance(event, PokeNotifyEvent):
@@ -113,8 +114,3 @@ async def _(
                     bot_id=PlatformUtils.get_storage_bot_id(bot),
                 )
             )
-
-
-@driver.on_shutdown
-async def _flush_statistics_on_shutdown():
-    await _flush_statistics_buffer("关闭")

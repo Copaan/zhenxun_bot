@@ -30,7 +30,7 @@ __plugin_meta__ = PluginMetadata(
     description="每日签到，证明你在这里",
     usage="""
     每日签到
-    会影响色图概率和开箱次数，以及签到的随机道具获取
+    签到可获得好感度和奖励，还有机会获得随机道具
     指令:
         签到
         我的签到
@@ -51,14 +51,6 @@ __plugin_meta__ = PluginMetadata(
             Command(command="签到总排行"),
         ],
         configs=[
-            RegisterConfig(
-                module="send_setu",
-                key="INITIAL_SETU_PROBABILITY",
-                value=0.7,
-                help="初始色图概率，总概率 = 初始色图概率 + 好感度",
-                default_value=0.7,
-                type=float,
-            ),
             RegisterConfig(
                 key="MAX_SIGN_GOLD",
                 value=200,

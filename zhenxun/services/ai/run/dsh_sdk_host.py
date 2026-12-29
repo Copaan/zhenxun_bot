@@ -22,12 +22,41 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 26
+SDK_CONNECTION_REVISION = 28
 VISION_ALIAS = "deepseek-v4-flash-vision-exp"
 
 
 class RpcRejected(ValueError):
     """SDK 对匹配的 JSON-RPC 请求返回了明确错误。"""
+
+
+def _file_stamp(path: Path):
+    """记录启动文件身份，识别同路径重装和就地更新。"""
+    try:
+        info = path.stat()
+        return info.st_ino, info.st_size, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _runtime_version(binary: Path) -> str | None:
+    """只识别控制进程实际所在的官方运行时包，不执行用户提供的版本命令。"""
+    if binary.parent.parent.name != "deepseek_harness_runtime":
+        return None
+    try:
+        packages = binary.parent.parent.parent.glob(
+            "deepseek_harness_runtime_bin-*.dist-info"
+        )
+        versions = [
+            p.name.removeprefix("deepseek_harness_runtime_bin-").removesuffix(
+                ".dist-info"
+            )
+            for p in packages
+            if (p / "METADATA").is_file()
+        ]
+    except OSError:
+        return None
+    return versions[0] if len(versions) == 1 else None
 
 
 SHELL_TIMEOUT = {"timeoutMs": 300_000, "maxTimeoutMs": 1_800_000}
@@ -153,12 +182,20 @@ class Worker:
         self.control_identity = None
         self.version = None
         self.runtime_identity = None
+        self.runtime_files = {}
+        self.runtime_version = None
         self.transport_closed = False
         self.credential_hash = None
         self.defaults = None
         self.api_base = None
         self.vision_alias = False
         self._http: httpx.AsyncClient | None = None
+
+    def runtime_changed(self):
+        """判断启动器或其实际运行时是否已被替换。"""
+        return any(
+            _file_stamp(path) != stamp for path, stamp in self.runtime_files.items()
+        )
 
     def outdated(self, params, permission):
         """权限、运行文件、接口地址或凭据变化后，工具组合需要重新启动
@@ -174,6 +211,7 @@ class Worker:
         return (
             (self.mode == "agent" and self.permission != permission)
             or self.runtime_identity not in {None, str(Path(params["bin"]).resolve())}
+            or self.runtime_changed()
             or self.api_base not in {None, target_api_base}
             or self.vision_alias != bool(params.get("vision_alias"))
             or self.credential_hash
@@ -413,6 +451,7 @@ class Worker:
         command = [str(executable), "--profile", "sdk", "--patch", str(patch_path)]
         if executable.suffix == ".py":
             command.insert(0, sys.executable)
+        self.runtime_files = {executable: _file_stamp(executable)}
         self.process = await asyncio.create_subprocess_exec(
             *command,
             cwd=self.home,
@@ -448,10 +487,15 @@ class Worker:
                         ),
                     }
                     if endpoint["pid"] in owned and endpoint["contract"] == 1:
+                        runtime = psutil.Process(endpoint["pid"])
+                        with contextlib.suppress(psutil.Error, OSError):
+                            binary = Path(runtime.exe())
+                            self.runtime_files.setdefault(binary, _file_stamp(binary))
+                            self.runtime_version = _runtime_version(binary)
                         self.control_port = int(endpoint["port"])
                         self.control_identity = (
                             endpoint["pid"],
-                            psutil.Process(endpoint["pid"]).create_time(),
+                            runtime.create_time(),
                         )
                         break
                 except (OSError, ValueError, KeyError, psutil.Error):
@@ -500,7 +544,14 @@ class Worker:
         if (
             not isinstance(state, dict)
             or state.get("sessionId") != args["sessionId"]
-            or state.get("history") not in ("readable", "missing", "unreadable")
+            or state.get("history")
+            not in (
+                "readable",
+                "missing",
+                "unreadable",
+                "unsupported",
+                "migration-required",
+            )
         ):
             raise ValueError("SDK 历史状态回执无效，未更换会话。")
         return state
@@ -511,9 +562,11 @@ class Worker:
             detail = await self.control("describe", args)
         except ValueError:
             state = await self.history_state(args)
-            if state.get("history") in {"missing", "unreadable"}:
+            if state["history"] != "readable":
                 return state
             raise
+        if isinstance(detail, dict) and detail.get("format") == "migration-required":
+            return {"history": "migration-required"}
         if (
             not isinstance(detail, dict)
             or detail.get("remote_id") != args["sessionId"]
@@ -1002,6 +1055,8 @@ class Host:
                         and bool(w.version),
                         "version": w.version,
                         "runtime_identity": w.runtime_identity,
+                        "runtime_version": w.runtime_version,
+                        "runtime_changed": w.runtime_changed(),
                         "api_base": w.api_base,
                         "permission": w.permission,
                         "generation": w.generation,
@@ -1085,6 +1140,7 @@ class Host:
                 or worker.transport_closed
                 or not worker.version
                 or worker.runtime_identity != str(Path(params["bin"]).resolve())
+                or worker.runtime_changed()
                 or worker.vision_alias != bool(params.get("vision_alias"))
                 or worker.api_base != (params.get("api_base") or SDK_API_BASE)
                 or (mode == "agent" and worker.permission != params.get("permission"))
@@ -1161,7 +1217,7 @@ class Host:
                             return {"session_id": ident, "history": state["history"]}
                     except RpcRejected:
                         state = await worker.history_state(args)
-                        if state.get("history") not in {"missing", "unreadable"}:
+                        if state["history"] == "readable":
                             raise
                         return {"session_id": ident, "history": state["history"]}
                     worker.loaded.add(ident)

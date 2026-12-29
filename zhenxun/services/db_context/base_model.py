@@ -16,7 +16,9 @@ from tortoise.transactions import in_transaction
 
 from zhenxun.services.log import logger
 from zhenxun.services.platform_identity import (
+    BUSINESS_TABLES,
     CURRENT_PLATFORM_SCOPE,
+    UnsafeLegacyIdentityWrite,
     guard_legacy_identity_write,
     is_isolated_scope,
 )
@@ -57,16 +59,21 @@ class _PlatformGuardedQuerySet(QuerySet):
             return keys
 
         guard_legacy_identity_write(
-            self.model._meta.db_table, constraint("user_id"), constraint("group_id")
+            self.model._meta.db_table,
+            constraint("user_id"),
+            constraint("group_id"),
+            business_identity=self.model.requires_business_identity,
         )
 
     def update(self, **kwargs: Any):
-        self._guard_platform_write(kwargs)
-        return WriteQuery(super().update(**kwargs), self.model)
+        return WriteQuery(
+            super().update(**kwargs),
+            self.model,
+            lambda: self._guard_platform_write(kwargs),
+        )
 
     def delete(self):
-        self._guard_platform_write()
-        return WriteQuery(super().delete(), self.model)
+        return WriteQuery(super().delete(), self.model, self._guard_platform_write)
 
     def bulk_create(
         self,
@@ -76,7 +83,7 @@ class _PlatformGuardedQuerySet(QuerySet):
         update_fields=None,
         on_conflict=None,
     ):
-        self._guard_platform_write()
+        # 批量写入针对传入对象，查询条件不能证明对象归属。
         return WriteQuery(
             super().bulk_create(
                 objects,
@@ -86,14 +93,18 @@ class _PlatformGuardedQuerySet(QuerySet):
                 on_conflict,
             ),
             self.model,
+            self.model._guard_platform_write,
         )
 
     def bulk_update(self, objects, fields, batch_size=None):
-        self._guard_platform_write()
-        return WriteQuery(super().bulk_update(objects, fields, batch_size), self.model)
+        return WriteQuery(
+            super().bulk_update(objects, fields, batch_size),
+            self.model,
+            self.model._guard_platform_write,
+        )
 
     def raw(self, sql: str):
-        guard_legacy_identity_write(self.model._meta.db_table)
+        self.model._guard_platform_write()
         return super().raw(sql)
 
 
@@ -106,6 +117,9 @@ class Model(TortoiseModel):
     """
     增强的ORM基类，解决锁嵌套问题
     """
+
+    requires_business_identity: ClassVar[bool] = False
+    """隔离平台写入本模型时，要求 user_id 属于当前业务身份。"""
 
     sem_data: ClassVar[dict[type, dict[DbLockType, asyncio.Semaphore]]] = {}
     _current_locks: ClassVar[
@@ -180,6 +194,7 @@ class Model(TortoiseModel):
             cls._meta.db_table,
             {str(user_id)} if user_id is not None else None,
             {str(group_id)} if group_id is not None else None,
+            business_identity=cls.requires_business_identity,
         )
 
     @classmethod
@@ -279,6 +294,42 @@ class Model(TortoiseModel):
                         )
                 return obj, created
 
+    @contextlib.asynccontextmanager
+    async def _instance_write(self, using_db, *, updating: bool):
+        """隔离平台更新和删除时，在同一事务锁定并核对主键实际所属账户。"""
+        user_id = getattr(self, "user_id", None)
+        self._guard_platform_write(user_id, getattr(self, "group_id", None))
+        if not (
+            updating
+            and self.pk is not None
+            and is_isolated_scope(CURRENT_PLATFORM_SCOPE.get())
+            and (
+                self.requires_business_identity
+                or self._meta.db_table in BUSINESS_TABLES
+            )
+        ):
+            yield using_db
+            return
+
+        db = using_db or self._choose_db(True)
+        context = (
+            contextlib.nullcontext(db)
+            if getattr(db, "_finalized", None) is False
+            else in_transaction(db.connection_name)
+        )
+        async with context as connection:
+            row = await (
+                type(self)
+                .filter(pk=self.pk)
+                .using_db(connection)
+                .select_for_update()
+                .only("user_id")
+                .first()
+            )
+            if row is None or str(row.user_id) != str(user_id):
+                raise UnsafeLegacyIdentityWrite("实例与持久化账户不一致")
+            yield connection
+
     async def save(
         self,
         using_db: BaseDBAsyncClient | None = None,
@@ -287,17 +338,20 @@ class Model(TortoiseModel):
         force_update: bool = False,
     ):
         """保存数据（根据操作类型自动选择锁）"""
-        self._guard_platform_write(
-            getattr(self, "user_id", None), getattr(self, "group_id", None)
-        )
         lock_type = (
             DbLockType.CREATE
             if getattr(self, "id", None) is None
             else DbLockType.UPDATE
         )
-        async with self._lock_context(lock_type):
+        updating = not force_create and (
+            force_update or self._saved_in_db or bool(update_fields)
+        )
+        async with (
+            self._lock_context(lock_type),
+            self._instance_write(using_db, updating=updating) as connection,
+        ):
             await super().save(
-                using_db=using_db,
+                using_db=connection,
                 update_fields=update_fields,
                 force_create=force_create,
                 force_update=force_update,
@@ -306,10 +360,8 @@ class Model(TortoiseModel):
                 await notify_bulk_write(type(self))
 
     async def delete(self, using_db: BaseDBAsyncClient | None = None):
-        self._guard_platform_write(
-            getattr(self, "user_id", None), getattr(self, "group_id", None)
-        )
-        await super().delete(using_db=using_db)
+        async with self._instance_write(using_db, updating=True) as connection:
+            await super().delete(using_db=connection)
         if self._meta.db_table in {"group_info_users", "group_plugin_settings"}:
             await notify_bulk_write(type(self))
 

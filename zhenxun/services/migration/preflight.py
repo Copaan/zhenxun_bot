@@ -10,6 +10,8 @@ import re
 import shutil
 import sys
 
+from zhenxun.services.orm_columns import column_converters
+
 from . import policy
 from . import state as tasks
 from .paths import io_path
@@ -135,7 +137,7 @@ def validate_data(directory: Path, db=None, request: dict | None = None) -> dict
         model = models.get(name) if name in selected else None
         executor = db.executor_class(model=model, db=db) if db and model else None
         converters = {}
-        to_db = data.column_converters(executor) if executor else {}
+        to_db = column_converters(executor) if executor else {}
         if executor:
             for field in executor.regular_columns_all:
                 definition = model._meta.fields_map[field]

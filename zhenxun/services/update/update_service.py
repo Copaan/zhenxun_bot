@@ -879,7 +879,7 @@ class _WebUIAssetParser(HTMLParser):
                 self.paths.add(value.split("?", 1)[0].split("#", 1)[0].lstrip("/"))
 
 
-def _validate_webui_staging(root: Path) -> None:
+def _validate_webui_staging(root: Path) -> dict[str, Any]:
     try:
         manifest = json.loads((root / "version.json").read_text(encoding="utf-8"))
         api_version = int(manifest.get("api_version"))
@@ -901,6 +901,7 @@ def _validate_webui_staging(root: Path) -> None:
         for path in parser.paths
     ):
         raise UpdateServiceError("webui_assets_incomplete")
+    return manifest
 
 
 def webui_resources_compatible(root: Path) -> bool:
@@ -950,8 +951,7 @@ def _bot_source_identity() -> str:
 def _webui_manifest(root: Path) -> dict[str, Any]:
     """读取完整且兼容的本地页面身份，不可用时返回空映射。"""
     try:
-        _validate_webui_staging(root)
-        return json.loads((root / "version.json").read_text("utf-8"))
+        return _validate_webui_staging(root)
     except (UpdateServiceError, OSError, ValueError):
         return {}
 
@@ -1136,14 +1136,10 @@ async def set_resource_updates_disabled(disabled: bool) -> None:
 def resource_update_required(root: Path | None = None) -> bool:
     """判断资源是否过旧、缺失或不满足本体要求。"""
     root = root or _ROOT / "resources"
-    if not resources_ready(root, _ROOT / "resources.spec"):
-        return True
     try:
-        return (
-            Version(_read_version_file(root / "__version__"))
-            <= _RESOURCE_LEGACY_VERSION
-        )
-    except (OSError, ValueError):
+        version = validate_resources(root, _ROOT / "resources.spec")
+        return Version(version) <= _RESOURCE_LEGACY_VERSION
+    except (ResourceInstallError, OSError, ValueError):
         return True
 
 
@@ -1737,7 +1733,14 @@ async def _clone(
         raise
 
 
-def _validate_staging(component: UpdateComponent, root: Path) -> None:
+def _validate_staging(
+    component: UpdateComponent,
+    root: Path,
+    *,
+    startup_resource: bool = False,
+    webui_target: dict[str, Any] | None = None,
+) -> None:
+    """校验暂存包及其更新目标，复用同一次校验得到的版本和清单。"""
     if component == "bot":
         required = (root / "zhenxun", root / "pyproject.toml", root / "__version__")
     elif component == "resource":
@@ -1755,9 +1758,13 @@ def _validate_staging(component: UpdateComponent, root: Path) -> None:
         ):
             raise UpdateServiceError("update_source_older")
     elif component == "webui":
-        _validate_webui_staging(root)
+        manifest = _validate_webui_staging(root)
+        if webui_target and not _same_webui(manifest, webui_target):
+            raise UpdateServiceError("webui_target_mismatch")
     elif component == "resource":
-        validate_resources(root, _ROOT / "resources.spec")
+        version = validate_resources(root, _ROOT / "resources.spec")
+        if startup_resource and Version(version) <= _RESOURCE_LEGACY_VERSION:
+            raise UpdateServiceError("resource_candidate_not_newer")
 
 
 def _clear_readonly(function: Any, target: str, _error: Any) -> None:
@@ -2147,19 +2154,19 @@ async def _prepare_job(job_id: str) -> None:
                 attempted_sources=list(dict.fromkeys([*attempted_sources, "github"])),
             )
         _update_job(job_id, phase="validating")
-        _validate_staging(component, root)
+        await _webui_disk(
+            _validate_staging,
+            component,
+            root,
+            startup_resource=bool(job.get("startup_resource")),
+            webui_target=job.get("webui_target"),
+        )
         if (
             component == "bot"
             and not job.get("skip_dependency_sync")
             and not await _webui_disk(_same_bot_dependencies, root)
         ):
             await _webui_disk(_check_update_lock, root)
-        if job.get("webui_target") and not _same_webui(
-            _webui_manifest(root), job["webui_target"]
-        ):
-            raise UpdateServiceError("webui_target_mismatch")
-        if job.get("startup_resource") and resource_update_required(root):
-            raise UpdateServiceError("resource_candidate_not_newer")
         root_relative = str(root.resolve().relative_to(_ROOT.resolve()))
         _update_job(
             job_id,

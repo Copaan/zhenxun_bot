@@ -79,6 +79,17 @@ class Foreground(Enum):
             return cls.BUSY
         return cls.IDLE
 
+    @staticmethod
+    async def desktop_projection(client, remote_id):
+        """迁移前的缓存投影不能用作新建或换绑依据。"""
+        value = await client.rpc("session/projections", {"sessionId": remote_id})
+        if isinstance(value, dict) and value.get("kind") == "migration-required":
+            raise DshUnavailable(
+                "会话需要迁移，已保留原绑定。请在 DSH 桌面端打开原会话，"
+                "完成迁移后重试。"
+            )
+        return value
+
     @classmethod
     async def observe(cls, client, transport, remote_id):
         args = {"sessionId": remote_id}
@@ -87,7 +98,7 @@ class Foreground(Enum):
         except DesktopSessionMissing:
             if transport != "desktop":
                 raise
-            if await client.rpc("session/projections", args) is not None:
+            if await cls.desktop_projection(client, remote_id) is not None:
                 raise DshUnavailable(
                     "DSH 桌面端返回的会话状态不一致，"
                     "暂无法确认会话是否存在，请稍后重试。"

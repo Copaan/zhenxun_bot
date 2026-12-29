@@ -57,6 +57,8 @@ from nonebot.utils import (
     run_sync_ctx_manager,
 )
 
+from .context import finish_matcher_reservations
+
 # NoneBot 内置纯内存参数类型，可在当前协程直接完成检查与取值
 _SYNC_PARAM_TYPES = (
     BotParam,
@@ -894,6 +896,8 @@ async def fast_check_and_run_matcher(
     ):
         return
 
+    # 预扣登记期间收到的取消应在进入业务前生效。
+    await anyio.lowlevel.checkpoint_if_cancelled()
     exception = None
     nb_logger.debug(f"Running {matcher}")
     try:
@@ -904,6 +908,9 @@ async def fast_check_and_run_matcher(
         )
         exception = e
 
+    # 先按业务结果结算，不能让其他后处理器的失败或取消改变本次扣费。
+    await finish_matcher_reservations(matcher, state, exception)
+    await anyio.lowlevel.checkpoint_if_cancelled()
     await fast_apply_run_postprocessors(
         bot=bot,
         event=event,

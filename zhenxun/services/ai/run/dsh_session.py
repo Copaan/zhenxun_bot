@@ -386,6 +386,8 @@ class DshBindings:
             for key in ("workspace", "identity", "persona")
             if extra.get(key) is not None
         }
+        # 创建远端会话不代表已收到首条输入，轮换说明随新绑定保留到提交确认。
+        keep["pending_recovery"] = reason
         async with in_transaction() as connection:
             await cls.close(binding, reason, using_db=connection)
             return await cls.reserve(

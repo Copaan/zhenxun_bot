@@ -1,3 +1,4 @@
+import time
 from typing import Any
 
 from nonebot import on_message
@@ -6,19 +7,25 @@ from nonebot.plugin import PluginMetadata
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import UniMsg, get_message_id
 from nonebot_plugin_apscheduler import scheduler
-from nonebot_plugin_uninfo import Uninfo
+from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.transactions import in_transaction
 
 from zhenxun.configs.config import Config
 from zhenxun.configs.utils import PluginExtraData, RegisterConfig
 from zhenxun.models.chat_history import ChatHistory
 from zhenxun.services.db_context import with_db_timeout
+from zhenxun.services.db_context.schema_ops import quote_identifier
+from zhenxun.services.db_context.utils import DbTiming
+from zhenxun.services.db_context.write import notify_bulk_write, write_scope
 from zhenxun.services.log import logger
 from zhenxun.services.low_priority_writer import (
     LowPriorityWriterConfig,
     append_low_priority_record,
+    batch_timing,
     register_low_priority_writer,
 )
+from zhenxun.services.orm_columns import column_converters
+from zhenxun.utils.dispatch import EventUninfo, FastHandler
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.message import MessageUtils
 from zhenxun.utils.platform import PlatformUtils
@@ -73,6 +80,7 @@ _WRITER_NAME = "chat_history"
 _FLUSH_BATCH_SIZE = 200
 _FLUSH_MAX_PER_TICK = 1000
 _FLUSH_DB_TIMEOUT = 5.0
+_SQLITE_PARAM_BUDGET = 900  # 兼容默认最多绑定 999 个参数的 SQLite
 _STRING_FIELDS = (
     "user_id",
     "group_id",
@@ -98,8 +106,44 @@ def _sanitize_chat_history(record: ChatHistory) -> int:
     return changed
 
 
+async def _insert_sqlite_history(
+    connection: BaseDBAsyncClient, batch: list[ChatHistory], timing: DbTiming
+) -> None:
+    """在当前事务中按参数预算分块插入，沿用 ORM 的非生成列和字段转换。"""
+    ChatHistory._guard_platform_write()
+    meta = ChatHistory._meta
+    executor = connection.executor_class(model=ChatHistory, db=connection)
+    fields = executor.regular_columns
+    converters = column_converters(executor)
+    columns = ", ".join(
+        quote_identifier(meta.fields_db_projection[name], "sqlite") for name in fields
+    )
+    table = quote_identifier(meta.db_table, "sqlite")
+    row = "(" + ", ".join("?" for _ in fields) + ")"
+    step = _SQLITE_PARAM_BUDGET // len(fields)
+    async with write_scope(connection):
+        for offset in range(0, len(batch), step):
+            chunk = batch[offset : offset + step]
+            values = [
+                converters[name](getattr(record, name), record)
+                for record in chunk
+                for name in fields
+            ]
+            placeholders = ", ".join([row] * len(chunk))
+            # FAIL 省去多行语句的独立回滚日志；错误必须传出，由外层事务整批回滚。
+            sql = f"INSERT OR FAIL INTO {table} ({columns}) VALUES {placeholders}"
+            start = time.perf_counter()
+            try:
+                await connection.execute_query(sql, values)
+            finally:
+                timing.query = (timing.query or 0) + (time.perf_counter() - start)
+        await notify_bulk_write(ChatHistory)
+
+
 async def _write_chat_history_batch(batch: list[ChatHistory], reason: str) -> None:
     """在同一超时范围内写入并结算聊天记录批次事务。"""
+    if not batch:
+        return
     sanitized = sum(_sanitize_chat_history(record) for record in batch)
     if sanitized:
         logger.warning(
@@ -107,15 +151,25 @@ async def _write_chat_history_batch(batch: list[ChatHistory], reason: str) -> No
             "chat_history",
         )
 
+    timing = batch_timing()
+
     async def write():
-        async with in_transaction() as connection:
-            await ChatHistory.bulk_create(batch, _FLUSH_BATCH_SIZE, using_db=connection)
+        async with timing.transaction(in_transaction()) as connection:
+            if connection.capabilities.dialect == "sqlite" and all(
+                record.pk is None for record in batch
+            ):
+                await _insert_sqlite_history(connection, batch, timing)
+            else:
+                await ChatHistory.bulk_create(
+                    batch, _FLUSH_BATCH_SIZE, using_db=connection
+                )
 
     await with_db_timeout(
         write(),
         timeout=_FLUSH_DB_TIMEOUT,
-        operation=f"ChatHistory.bulk_create[{len(batch)}]",
+        operation=f"ChatHistory.write_batch[{len(batch)}]",
         source=f"chat_history:{reason}",
+        timing=timing,
     )
 
 
@@ -145,8 +199,9 @@ async def _append(record: ChatHistory) -> None:
     await append_low_priority_record(_WRITER_NAME, record)
 
 
-@chat_history.handle()
-async def _(bot: Bot, event: Event, message: UniMsg, session: Uninfo, state: T_State):
+async def _record_incoming(
+    bot: Bot, event: Event, message: UniMsg, session: EventUninfo, state: T_State
+) -> None:
     entity = get_entity_ids(session)
     try:
         try:
@@ -168,6 +223,13 @@ async def _(bot: Bot, event: Event, message: UniMsg, session: Uninfo, state: T_S
         )
     except Exception as e:
         logger.warning("存储聊天记录失败", "chat_history", e=e)
+
+
+chat_history.handlers.append(
+    FastHandler.parse(
+        call=_record_incoming, allow_types=chat_history.HANDLER_PARAM_TYPES
+    )
+)
 
 
 @Bot.on_called_api

@@ -777,7 +777,10 @@ class SdkClient:
                 for mode, worker in workers.items()
                 if worker.get("ready")
                 and worker.get("runtime_identity")
-                and Path(worker["runtime_identity"]) != target
+                and (
+                    Path(worker["runtime_identity"]) != target
+                    or worker.get("runtime_changed")
+                )
             ]
             host_changed = cls.needs_restart(data)
             restart_required = host_changed or bool(pending)
@@ -795,6 +798,11 @@ class SdkClient:
                 if restart_required
                 else "ready",
                 connected=True,
+                running_versions={
+                    mode: worker.get("runtime_version")
+                    for mode, worker in workers.items()
+                    if worker.get("ready")
+                },
                 host_boot=data["boot"],
                 project_owned=client.project_owned,
                 legacy_stop_available=legacy,
@@ -921,10 +929,19 @@ class SdkClient:
         quarantine = binding.get("quarantined")
         if not agent and quarantine in ROTATE_QUARANTINES:
             reason = quarantine
-        elif binding.get("inflight") or binding.get("unresolved_run") or quarantine:
-            await turn.update_binding(
-                inflight=None, unresolved_run=None, quarantined=None
-            )
+
+        def check_history(history, expected):
+            if history == "unsupported":
+                raise DshUnavailable(
+                    "当前 SDK 不支持此会话格式，已保留原绑定。请切回兼容版本后重试。"
+                )
+            if history == "migration-required":
+                raise DshUnavailable(
+                    "SDK 会话需要迁移，已保留原绑定。请使用兼容版本完成迁移后重试。"
+                )
+            if history not in (expected, "missing", "unreadable"):
+                raise DshUnavailable("SDK 未确认历史状态，已保留原绑定。")
+
         if not reason and binding["created"]:
             receipt = await client.call(
                 "resume",
@@ -940,26 +957,28 @@ class SdkClient:
             ):
                 raise DshUnavailable("SDK 返回的会话恢复信息不匹配，未继续执行。")
             history = receipt.get("history")
-            if history in ("missing", "unreadable"):
+            check_history(history, "ready")
+            if history != "ready":
                 reason = history
-            elif history != "ready":
-                raise DshUnavailable("SDK 未确认恢复会话。")
-        elif not reason and not binding["created"]:
-            if activity is Foreground.IDLE:
+        elif activity is Foreground.UNLOADED:
+            history_state = await client.call(
+                "control",
+                {
+                    "method": "historyState",
+                    "args": {"sessionId": binding["remote_id"]},
+                },
+            )
+            if (
+                not isinstance(history_state, dict)
+                or history_state.get("sessionId") != binding["remote_id"]
+            ):
+                raise DshUnavailable("SDK 历史状态回执不匹配，已保留原绑定。")
+            history = history_state.get("history")
+            check_history(history, "readable")
+            if not reason and history != "missing":
                 reason = "partial_create"
-            else:
-                history_state = await client.call(
-                    "control",
-                    {
-                        "method": "historyState",
-                        "args": {"sessionId": binding["remote_id"]},
-                    },
-                )
-                if (
-                    isinstance(history_state, dict)
-                    and history_state.get("history") != "missing"
-                ):
-                    reason = "partial_create"
+        elif not reason:
+            reason = "partial_create"
         if reason:
             if binding["created"] and not binding.get("sdk_home"):
                 raise DshUnavailable("无法确认原 SDK 数据目录，未自动更换。")
@@ -967,6 +986,12 @@ class SdkClient:
             context.run.operations.setdefault("dsh", {})["recovered"] = reason
         elif activity is Foreground.IDLE:
             turn.note_pressure(state.get("pressure"))
+        if not reason and (
+            binding.get("inflight") or binding.get("unresolved_run") or quarantine
+        ):
+            await turn.update_binding(
+                inflight=None, unresolved_run=None, quarantined=None
+            )
         changes = {}
         if agent and binding["created"]:
             preset = await cls.align_permission(client, binding, settings)

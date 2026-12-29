@@ -435,10 +435,11 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             output, marker = split_sticker(output)
             if marker is not None and not output:
                 output = "当前控制台不发送 QQ 表情。"
+        report = turn.report(error)
         if (
             turn.reply_kind == "failure"
             and not turn.tool_texts
-            and not turn.report(error)["uncertain"]
+            and not report["uncertain"]
         ):
             output = (
                 context.run.user_notice
@@ -485,9 +486,11 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             "diagnostics": {
                 "dsh": context.run.operations.get("dsh"),
                 "tool_conflicts": context.state.get("_tool_conflicts", []),
-                "operation_uncertain": bool(
-                    context.run.operations.get("uncertain_tools")
-                ),
+                "operation_uncertain": report["operation_uncertain"],
+                "tool_uncertain": report["tool_uncertain"],
+                "stop_reason": context.run.cancellation_token.reason
+                if context.run.cancellation_token
+                else None,
             },
         }
         if error is not None:
@@ -556,6 +559,8 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             await finalize(None, error)
         logger.warning(f"控制台对话结束: {type(error).__name__}", "WebUi")
     finally:
+        delivery = context.state.get("_delivery", {})
+        fields = ("status", "uncertain", "operation_uncertain", "tool_uncertain")
         await queue.put(
             {
                 "type": "settled",
@@ -564,7 +569,10 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
                 "revision": current_revision(),
                 "outcome": context.run.outcome,
                 "phase": "finished",
-                "details": session_manager.details(context),
+                "details": {
+                    **session_manager.details(context),
+                    "delivery": {k: delivery[k] for k in fields if k in delivery},
+                },
             }
         )
 

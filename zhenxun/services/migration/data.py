@@ -21,6 +21,8 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.fields import BinaryField, JSONField
 from tortoise.models import Model
 
+from zhenxun.services.orm_columns import column_converters
+
 from . import data_guard as guard
 
 FORMAT = 1
@@ -88,24 +90,6 @@ async def open_client(
 def _table_key(model) -> str:
     schema = getattr(model._meta, "schema", None)
     return f"{schema}.{model._meta.db_table}" if schema else model._meta.db_table
-
-
-def column_converters(executor) -> dict:
-    """各列把 Python 值转换为数据库值的函数
-
-    参数:
-        executor: 模型的执行器
-
-    返回:
-        dict: 列名 -> 转换函数，参数为值与模型
-    """
-    converters = getattr(executor, "column_map", None)
-    if converters is None:
-        fields = executor.model._meta.fields_map
-        converters = {
-            name: fields[name].to_db_value for name in executor.regular_columns_all
-        }
-    return converters
 
 
 def _models() -> list[type[Model]]:

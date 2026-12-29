@@ -320,23 +320,39 @@ async def run_git_command(
                         stderr_lines.append(text)
                         logger.debug(text, LOG_COMMAND)
 
-        output_tasks = asyncio.gather(_collect_stdout(process), _read_stderr())
+        stdout_task = asyncio.create_task(_collect_stdout(process))
+        tasks = (
+            stdout_task,
+            asyncio.create_task(_read_stderr()),
+            asyncio.create_task(process.wait()),
+        )
         try:
-            if timeout_seconds is None:
-                stdout_bytes, _ = await output_tasks
-            else:
-                stdout_bytes, _ = await asyncio.wait_for(
-                    output_tasks,
-                    timeout=timeout_seconds,
-                )
-        except (TimeoutError, asyncio.TimeoutError):
-            await _kill_process_tree(process, owned_parent)
-            return False, "", f"命令执行超时（{timeout_seconds:g} 秒）"
-        except asyncio.CancelledError:
-            await _kill_process_tree(process, owned_parent)
+            done, pending = await asyncio.wait(
+                tasks, timeout=timeout_seconds, return_when=asyncio.FIRST_EXCEPTION
+            )
+            for task in done:
+                task.result()
+            if pending:
+                raise asyncio.TimeoutError
+        except (Exception, asyncio.CancelledError) as exc:
+            # 先终止进程树，期间继续排空管道，最后收取所有任务的结果。
+            try:
+                await _kill_process_tree(process, owned_parent)
+            except (psutil.Error, OSError) as error:
+                if not isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning(f"取消 Git 时进程清理异常: {type(error).__name__}")
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if timeout_seconds is not None and isinstance(
+                exc, TimeoutError | asyncio.TimeoutError
+            ):
+                return False, "", f"命令执行超时（{timeout_seconds:g} 秒）"
             raise
 
-        await process.wait()
+        stdout_bytes = stdout_task.result()
         stdout = redact_git_output(
             (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
         )

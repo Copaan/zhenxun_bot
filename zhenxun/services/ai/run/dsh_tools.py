@@ -484,6 +484,7 @@ def bridge_lease(turn) -> dict | None:
         "requestId": turn.request_id,
         "runId": turn.context.run.run_id,
         "token": turn.token,
+        "native": bool(turn.binding.get("native")),
         "definitions": bridge.definitions,
         "searchMode": bridge.context.state.get("_dsh_search_source", "off"),
         "replyProtocol": 1,

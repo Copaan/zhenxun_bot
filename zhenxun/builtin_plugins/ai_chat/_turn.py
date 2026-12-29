@@ -263,12 +263,13 @@ class ChatTurn:
         report["deduplicated"] = sum(record["deduplicated"] for record in records)
         report["reused_operations"] = operations.get("reused_operations", 0)
         report["permission_reason"] = operations.get("permission_reason")
+        # 工具缺少回执与远端缺少终态是两类证据，重试仍按原有合并口径判断。
+        report["tool_uncertain"] = bool(operations.get("uncertain_tools")) or any(
+            item.get("status") == "unknown"
+            for item in operations.get("dsh_tools", {}).values()
+        )
         report["operation_uncertain"] = (
-            bool(operations.get("uncertain_tools"))
-            or any(
-                item.get("status") == "unknown"
-                for item in operations.get("dsh_tools", {}).values()
-            )
+            report["tool_uncertain"]
             or operations.get("dsh", {}).get("stop") == "unknown"
             or operations.get("dsh", {}).get("submission") == "unknown"
             or operations.get("dsh", {}).get("result_uncertain") is True

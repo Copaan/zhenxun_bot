@@ -582,6 +582,10 @@ async def _run_dsh(
                 diagnostics = context.run.operations.setdefault("dsh", {})
                 diagnostics["session_id"] = binding["remote_id"]
                 diagnostics.setdefault("mode", binding["mode"])
+                if recovery := binding.get("pending_recovery"):
+                    diagnostics.update(
+                        recovered=recovery, recovery_submission="not_submitted"
+                    )
                 remote.usage += media_usage
                 new = new or remote_id != binding["remote_id"]
                 blocks = []
@@ -615,6 +619,14 @@ async def _run_dsh(
                     new,
                     context.state.get("_dsh_input_id"),
                 )
+                if recovery:
+                    blocks.append(
+                        {
+                            "type": "text",
+                            "text": "本轮已更换 DSH 会话。此前对话仅供参考，"
+                            "原生待办和工具状态未迁移，不能据此判断待办为空。",
+                        }
+                    )
                 blocks.extend(history_blocks)
                 if not binding.get("native"):
                     blocks.append({"type": "text", "text": _time_prompt(context)})
@@ -657,6 +669,11 @@ async def _run_dsh(
                         binding,
                         instruction_bytes=bridge.instruction_bytes,
                     )
+                    if recovery:
+                        kept = {id(block) for block in blocks}
+                        diagnostics["recovery_messages"] = sum(
+                            id(block) in kept for block in history_blocks
+                        )
                     bridge.reminders = [
                         b["text"]
                         for b in reminders

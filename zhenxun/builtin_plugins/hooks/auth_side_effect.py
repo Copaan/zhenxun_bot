@@ -8,10 +8,12 @@ from typing import Any, Protocol
 
 from nonebot_plugin_uninfo import Uninfo
 
+from zhenxun.models.user_console import GoldReservation
 from zhenxun.services.log import logger
 from zhenxun.utils.utils import EntityIDs
 
 from .auth.config import LOGGER_COMMAND
+from .auth.context import run_permission_write
 from .auth.utils import send_message
 
 AsyncAction = Callable[[], Awaitable[None]]
@@ -73,10 +75,7 @@ async def _release_reservation(reservation: ReservationLike) -> None:
 
 @dataclass(slots=True)
 class SideEffectCommit:
-    """权限链副作用提交器。
-
-    第一阶段只封装既有调用点，不改变扣金币、限流提交、权限提示发送时机。
-    """
+    """按实际提交结果管理金币与限制预留。"""
 
     session: Uninfo
     module: str
@@ -86,6 +85,12 @@ class SideEffectCommit:
         default_factory=dict
     )
     committed: bool = False
+    participants: set[int] = field(default_factory=set, init=False)
+    business_succeeded: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        if self.owner_matcher_id is not None:
+            self.participants.add(self.owner_matcher_id)
 
     @property
     def limit_should_auto_unblock(self) -> bool:
@@ -173,7 +178,19 @@ class SideEffectCommit:
             await _commit_reservation(record.reservation)
         except Exception:
             record.reason = "commit_failed"
+            if isinstance(record.reservation, GoldReservation):
+                # 幂等释放只退还仍处于预扣状态的款项，已提交则读回真实回执。
+                await self.release(kind, "commit_failed")
+                if record.state == "committed":
+                    return
             raise
+        if (
+            isinstance(record.reservation, GoldReservation)
+            and record.reservation.released
+        ):
+            record.state = "released"
+            record.released_at = time.monotonic()
+            raise RuntimeError("fee_reservation_already_released")
         record.state = "committed"
         record.committed_at = time.monotonic()
 
@@ -190,6 +207,14 @@ class SideEffectCommit:
         except BaseException:
             record.reason = "release_unconfirmed"
             raise
+        if (
+            isinstance(record.reservation, GoldReservation)
+            and record.reservation.committed
+        ):
+            record.state = "committed"
+            record.committed_at = time.monotonic()
+            record.reason = "already_committed"
+            return
         record.state = "released"
         record.released_at = time.monotonic()
         record.reason = reason
@@ -242,6 +267,11 @@ class SideEffectCommit:
         返回:
             bool: 是否已提交
         """
+        if "gold" in self.pending_kinds:
+            return await run_permission_write(self._finish(commit, reason))
+        return await self._finish(commit, reason)
+
+    async def _finish(self, commit: bool, reason: str) -> bool:
         from .auth.auth_limit import LimitManager
 
         try:
@@ -256,7 +286,12 @@ class SideEffectCommit:
             else:
                 await self.rollback_all(reason)
         finally:
-            if self.limit_should_auto_unblock and (entity := self.limit_entity):
+            # 回滚时 LimitReservation.release 已恢复原状态，不能再解除别人的锁。
+            if (
+                self.committed
+                and self.limit_should_auto_unblock
+                and (entity := self.limit_entity)
+            ):
                 LimitManager.unblock(
                     self.module, entity.user_id, entity.group_id, entity.channel_id
                 )

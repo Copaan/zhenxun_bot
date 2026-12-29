@@ -179,12 +179,16 @@ export async function apply(ctx, config) {
     if (method === 'historyState') {
       let handle
       try {
+        if ((await ctx.sessionPersistence.stat(args.sessionId))?.formatStatus === 'migration-required') {
+          return { sessionId:args.sessionId, history:'migration-required' }
+        }
         handle = await ctx.sessionPersistence.open(args.sessionId, 'read')
         await handle.read()
         return { sessionId:args.sessionId, history: 'readable' }
       } catch (error) {
         if (error.name === 'SessionPersistenceNotFoundError') return { sessionId:args.sessionId, history: 'missing' }
-        if (['SessionFormatUnsupportedError', 'SessionPersistenceCorruptionError'].includes(error.name)) return { sessionId:args.sessionId, history: 'unreadable' }
+        if (error.name === 'SessionFormatUnsupportedError') return { sessionId:args.sessionId, history:'unsupported' }
+        if (error.name === 'SessionPersistenceCorruptionError') return { sessionId:args.sessionId, history:'unreadable' }
         throw error
       } finally { if (handle) await handle.close() }
     }
