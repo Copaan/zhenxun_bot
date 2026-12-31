@@ -15,7 +15,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import threading
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -872,18 +871,43 @@ async def _latest_ref(
 async def _download_archive(
     component: UpdateComponent, ref: str, destination: Path
 ) -> str:
+    from zhenxun.services.lifecycle.deadline import wait_for_artifacts
+
     kind = "heads" if ref in {"main", "dist"} else "tags"
     url = _ARCHIVE_FORMAT.format(repo=GITHUB_REPOS[component], kind=kind, ref=ref)
     if component in {"webui", "resource"}:
         url = f"https://github.com/{GITHUB_REPOS[component]}/archive/{ref}.zip"
+
     digest = hashlib.sha256()
-    async with ManagedAsyncClient(timeout=None, follow_redirects=True) as client:
-        async with client.stream("GET", url, timeout=_HTTP_TIMEOUT) as response:
-            response.raise_for_status()
-            with destination.open("wb") as stream:
-                async for chunk in response.aiter_bytes(128 * 1024):
-                    digest.update(chunk)
-                    stream.write(chunk)
+    partial = destination.with_name(f".{uuid4().hex}.part")
+    written = 0
+
+    async def transfer():
+        nonlocal written
+        async with ManagedAsyncClient(
+            timeout=_HTTP_TIMEOUT, follow_redirects=True
+        ) as client:
+            async with client.stream("GET", url, timeout=_HTTP_TIMEOUT) as response:
+                response.raise_for_status()
+                with partial.open("xb") as stream:
+                    async for chunk in response.aiter_bytes():
+                        written += stream.write(chunk)
+                        digest.update(chunk)
+
+    timeout = (
+        _RESOURCE_DOWNLOAD_SECONDS
+        if component == "resource"
+        else _WEBUI_DOWNLOAD_SECONDS
+    )
+    task = asyncio.create_task(transfer())
+    try:
+        await wait_for_artifacts([task], timeout, lambda: written)
+        partial.replace(destination)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        partial.unlink(missing_ok=True)
     return digest.hexdigest()
 
 
@@ -1612,70 +1636,15 @@ def _webui_failure_reason(code: str) -> str:
     return f"更新未完成（{safe_code}），稍后自动重试。"
 
 
-def _run_git(
-    command: list[str],
-    env: dict[str, str] | None,
-    timeout: float,
-    stop: threading.Event | None,
-) -> tuple[int, str]:
-    """运行 git 命令，收到停止信号或超时时结束整个进程树
-
-    参数:
-        command: 命令
-        env: 环境变量
-        timeout: 超时秒数
-        stop: 停止信号
-
-    返回:
-        tuple[int, str]: 退出码与错误输出
-    """
-    import psutil
-
-    from zhenxun.utils.repo_utils.utils import git_command_args
-
-    run_command = list(command)
-    run_env: dict[str, str] | None = env
-    if run_command and run_command[0] == "git":
-        git_args, run_env = git_command_args(run_command[1:], env)
-        run_command = ["git", *git_args]
-
-    process = subprocess.Popen(
-        run_command,
-        cwd=_ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-        env=run_env,
-    )
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            _, stderr = process.communicate(timeout=0.5)
-            return process.returncode, stderr or ""
-        except subprocess.TimeoutExpired:
-            stopped = stop is not None and stop.is_set()
-            if not stopped and time.monotonic() < deadline:
-                continue
-            with suppress(psutil.Error):
-                for child in psutil.Process(process.pid).children(recursive=True):
-                    with suppress(psutil.Error):
-                        child.kill()
-            process.kill()
-            process.communicate()
-            if stopped:
-                raise UpdateServiceError("update_cancelled") from None
-            raise
-
-
-def _clone_ref(
-    component: UpdateComponent,
-    ref: str,
-    destination: Path,
-    source: UpdateSource,
-    stop: threading.Event | None = None,
+async def _clone(
+    component: UpdateComponent, ref: str, destination: Path, source: UpdateSource
 ) -> Path:
-    from zhenxun.utils.repo_utils.utils import prepare_aliyun_url, update_git_transport
+    """在独立目录拉取，和商店共用包进度、超时及取消时的进程树回收。"""
+    from zhenxun.utils.repo_utils.utils import (
+        prepare_aliyun_url,
+        run_git_command,
+        update_git_transport,
+    )
 
     repo_url = github_url(component)
     repo_url, git_env = update_git_transport(
@@ -1683,46 +1652,50 @@ def _clone_ref(
         if source == "aliyun" and aliyun_mirrored(component)
         else repo_url
     )
-    commands = [
-        [
-            "git",
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            ref,
-            "--single-branch",
-            repo_url,
-            str(destination),
-        ]
-    ]
     if component in {"webui", "resource"}:
         commands = [
-            ["git", "init", str(destination)],
-            ["git", "-C", str(destination), "fetch", "--depth", "1", repo_url, ref],
-            ["git", "-C", str(destination), "checkout", "--detach", "FETCH_HEAD"],
+            (["init", str(destination)], False),
+            (["-C", str(destination), "fetch", "--depth", "1", repo_url, ref], True),
+            (["-C", str(destination), "checkout", "--detach", "FETCH_HEAD"], False),
         ]
-    code, stderr = 0, ""
-    for command in commands:
-        code, stderr = _run_git(
-            command,
-            git_env,
-            _RESOURCE_DOWNLOAD_SECONDS if component == "resource" else 300,
-            stop,
+    else:
+        commands = [
+            (
+                [
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    ref,
+                    "--single-branch",
+                    repo_url,
+                    str(destination),
+                ],
+                True,
+            )
+        ]
+    timeout = _RESOURCE_DOWNLOAD_SECONDS if component == "resource" else 300
+    for args, transfer in commands:
+        success, _, stderr = await run_git_command(
+            args,
+            cwd=_ROOT,
+            env=git_env,
+            isolated_env=True,
+            timeout_seconds=timeout,
+            pack_root=destination if transfer else None,
         )
-        if code:
+        if not success:
             break
-    if code != 0:
+    if not success:
         from zhenxun.utils.repo_utils.utils import redact_git_output
 
         safe_stderr = redact_git_output(stderr).strip()
         if safe_stderr:
             detail = safe_stderr.splitlines()[-1][:240]
             logger.warning(
-                "WebUIUpdate: git 拉取失败 component=%s source=%s code=%s detail=%s",
+                "WebUIUpdate: git 拉取失败 component=%s source=%s detail=%s",
                 component,
                 source,
-                code,
                 detail,
             )
         stderr = stderr.lower()
@@ -1733,6 +1706,7 @@ def _clone_ref(
             "connection reset",
             "connection timed out",
             "operation timed out",
+            "命令执行超时",
             "tls",
             "rpc failed",
             "early eof",
@@ -1746,32 +1720,6 @@ def _clone_ref(
             else "official_git_clone_failed"
         )
     return destination
-
-
-async def _clone(
-    component: UpdateComponent, ref: str, destination: Path, source: UpdateSource
-) -> Path:
-    """在线程中拉取仓库，任务被取消时结束 git 并等线程退出
-
-    参数:
-        component: 更新组件
-        ref: 分支、标签或提交
-        destination: 拉取到的目录
-        source: 更新源
-
-    返回:
-        Path: 拉取到的目录
-    """
-    stop = threading.Event()
-    task = asyncio.create_task(
-        asyncio.to_thread(_clone_ref, component, ref, destination, source, stop)
-    )
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        stop.set()
-        await asyncio.gather(task, return_exceptions=True)
-        raise
 
 
 def _validate_staging(
@@ -2167,28 +2115,13 @@ async def _prepare_job(job_id: str) -> None:
         else:
             archive = stage / "package.zip"
             _update_job(job_id, state="preparing", phase="downloading", ref=ref)
-            download = _download_archive(component, ref, archive)
             logger.info("开始下载更新包 component=%s ref=%s", component, ref)
-            checksum = (
-                await asyncio.wait_for(
-                    download,
-                    _RESOURCE_DOWNLOAD_SECONDS
-                    if component == "resource"
-                    else _WEBUI_DOWNLOAD_SECONDS,
-                )
-                if component in {"webui", "resource"}
-                else await download
-            )
+            checksum = await _download_archive(component, ref, archive)
             logger.info("更新包下载完成 component=%s", component)
-            if component == "bot":
-                root = await asyncio.to_thread(
-                    _safe_extract, archive, stage / "content"
-                )
-            else:
-                extract = (
-                    extract_resources_zip if component == "resource" else _safe_extract
-                )
-                root = await _webui_disk(extract, archive, stage / "content")
+            extract = (
+                extract_resources_zip if component == "resource" else _safe_extract
+            )
+            root = await _webui_disk(extract, archive, stage / "content")
             _update_job(
                 job_id,
                 effective_source="github",

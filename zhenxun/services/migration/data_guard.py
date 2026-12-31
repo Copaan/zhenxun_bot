@@ -9,6 +9,8 @@ from pathlib import Path
 
 from tortoise.connection import connections
 
+from . import progress as activity
+
 
 def quote(db, name: str) -> str:
     delimiter = "`" if db.capabilities.dialect == "mysql" else '"'
@@ -129,6 +131,7 @@ async def import_transaction(client, *, outcome: dict | None = None):
             try:
                 yield db
             finally:
+                activity.protect()
                 if mysql_timeout is not None:
                     await db.execute_query(
                         f"SET SESSION innodb_lock_wait_timeout = {int(mysql_timeout)}"
@@ -348,8 +351,10 @@ def groups(keys: list[dict]) -> list[list[dict]]:
 
 async def invalid_relations(db, keys: list[dict], imported: set[tuple]) -> set[str]:
     """返回受影响关系的违约键，仅对本次新增的违约拒绝提交"""
+    activity.begin_scan()
     failures = set()
-    for group in groups(keys):
+    for index, group in enumerate(groups(keys)):
+        activity.report("外键检查", "relations", index, "keys")
         key = group[0]
         if (
             relation_key(key, "parent") not in imported

@@ -346,6 +346,29 @@ _RESOLUTION_FAILURES = tuple(
 )
 
 
+def installation_progress(target: Path) -> Callable[[], int]:
+    """只统计私有安装目录中新落地的发行包清单，不读取缓存或扫描包内容。"""
+
+    def records():
+        try:
+            return {
+                p.parent.name
+                for p in target.glob("*.dist-info/RECORD")
+                if p.stat().st_size > 0
+            }
+        except OSError:
+            return None
+
+    existing = records()
+
+    def measure():
+        if existing is None:
+            return 0
+        return len((records() or set()) - existing)
+
+    return measure
+
+
 def run_dependency_tool(
     command: list[str],
     *,
@@ -353,12 +376,15 @@ def run_dependency_tool(
     env: dict[str, str],
     cwd: Path | None = None,
     timeout: float,
+    install_target: Path | None = None,
     cancel_requested: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """限时运行依赖工具，回收已确认归属的子进程，只读取诊断末尾。"""
     import psutil
 
+    from zhenxun.services.launcher.maintenance import report_install_progress
     from zhenxun.services.launcher.supervisor import launcher_log
+    from zhenxun.services.lifecycle.deadline import ProgressWindow
     from zhenxun.services.nonebot_store.dependencies import (
         DependencyAnalysisError,
         safe_process_error,
@@ -374,6 +400,7 @@ def run_dependency_tool(
         stream.seek(max(0, os.fstat(stream.fileno()).st_size - 16384))
         return stream.read(16384).decode("utf-8", errors="replace")
 
+    measure = installation_progress(install_target) if install_target else None
     # Windows 的 PIPE 读取线程会等到所有继承写端的后代退出，超时关闭也可能阻塞。
     with contextlib.ExitStack() as streams:
         if cancel_requested and cancel_requested():
@@ -417,6 +444,8 @@ def run_dependency_tool(
         owned: dict[int, psutil.Process] = {}
         started = time.monotonic()
         next_notice = started + 30
+        window = ProgressWindow((stage, str(process.pid)))
+        next_sample = started
         try:
             with contextlib.suppress(psutil.NoSuchProcess):
                 owned[process.pid] = psutil.Process(process.pid)
@@ -428,7 +457,12 @@ def run_dependency_tool(
                 if cancel_requested and cancel_requested():
                     raise failure("dependency_operation_interrupted")
                 now = time.monotonic()
-                remaining = started + timeout - now
+                if measure and (now >= next_sample or window.idle >= timeout):
+                    count = measure()
+                    if count and window.advance(window.identity, (0, 0, count)):
+                        report_install_progress(count)
+                    next_sample = now + 2
+                remaining = timeout - window.idle
                 if remaining <= 0:
                     raise failure(f"{stage}_timeout")
                 if now >= next_notice:

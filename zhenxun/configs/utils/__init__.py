@@ -893,6 +893,11 @@ class ConfigsManager:
             return
         temp_data = fast_load_yaml(self.file.read_text(encoding="utf8"))
         if not temp_data:
+            from zhenxun.services.migration.restore import business_blocked
+
+            if business_blocked():
+                logger.warning("迁移期间配置为空，保留原文件，不自动删除。")
+                return
             self.file.unlink()
             raise ValueError(
                 "配置文件为空！\n"

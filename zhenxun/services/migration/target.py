@@ -11,6 +11,7 @@ import re
 
 from . import data_guard as guard
 from . import policy
+from . import progress as activity
 
 
 def key(schema, name) -> str:
@@ -79,7 +80,12 @@ async def describe(db, schema, name) -> dict:
 
 async def content(db, item) -> str:
     """按行摘要核对本任务表内容，保留重复行并避免依赖数据库返回顺序。"""
+    activity.begin_scan()
     hashes = []
+
+    def scanned():
+        activity.report("目标内容核对", relation(db, item), len(hashes))
+
     sql = f"SELECT * FROM {relation(db, item)}"
     async with db.acquire_connection() as connection:
         dialect = db.capabilities.dialect
@@ -87,6 +93,8 @@ async def content(db, item) -> str:
             async with connection.transaction():
                 async for row in connection.cursor(sql, prefetch=1000):
                     hashes.append(digest(dict(row)))
+                    if len(hashes) % 1000 == 0:
+                        scanned()
         elif dialect == "mysql":
             import aiomysql
 
@@ -94,10 +102,13 @@ async def content(db, item) -> str:
                 await cursor.execute(sql)
                 while rows := await cursor.fetchmany(1000):
                     hashes.extend(digest(row) for row in rows)
+                    scanned()
         else:
             async with connection.execute(sql) as cursor:
                 while rows := await cursor.fetchmany(1000):
                     hashes.extend(digest(dict(row)) for row in rows)
+                    scanned()
+    scanned()
     return digest(sorted(hashes))
 
 
@@ -260,7 +271,7 @@ def _decode_cell(cell):
 
 async def snapshot_tables(client, directory: Path, tables: set[str]) -> dict:
     """保存受影响表和来源映射的驱动值，launcher 回滚不依赖插件模型。"""
-    from . import data, native_backup
+    from . import data
 
     models = {data._table_key(model): model for model in data._models()}
     selected = set(tables)
@@ -285,7 +296,8 @@ async def snapshot_tables(client, directory: Path, tables: set[str]) -> dict:
             count, last = 0, None
             relation_name = guard.relation_sql(db, table, schema)
             projection = ",".join(guard.quote(db, column) for column in columns)
-            with path.open("w", encoding="utf-8", newline="\n") as stream:
+            checksum = sha256()
+            with path.open("wb") as stream:
                 while model in existing:
                     where = (
                         ""
@@ -304,14 +316,17 @@ async def snapshot_tables(client, directory: Path, tables: set[str]) -> dict:
                         None if last is None else [last],
                     )
                     for row in rows:
-                        stream.write(
+                        line = (
                             json.dumps(
                                 [_encode_cell(row[column]) for column in columns],
                                 ensure_ascii=False,
                             )
                             + "\n"
-                        )
+                        ).encode()
+                        stream.write(line)
+                        checksum.update(line)
                     count += len(rows)
+                    activity.report("目标备份", name, count, safe=True)
                     if len(rows) < 1000:
                         break
                     last = rows[-1][primary]
@@ -321,7 +336,7 @@ async def snapshot_tables(client, directory: Path, tables: set[str]) -> dict:
                 "columns": columns,
                 "primary": primary,
                 "rows": count,
-                "sha256": native_backup.file_digest(path),
+                "sha256": checksum.hexdigest(),
                 "unique": [
                     [model._meta.fields_db_projection[field]]
                     for field, definition in model._meta.fields_map.items()
@@ -380,7 +395,12 @@ async def restore_tables(
 
     directory = Path(receipt["directory"])
     for name, item in receipt["tables"].items():
-        if native_backup.file_digest(directory / (name + ".jsonl")) != item["sha256"]:
+        if (
+            await activity.blocking(
+                native_backup.file_digest, directory / (name + ".jsonl")
+            )
+            != item["sha256"]
+        ):
             raise RuntimeError("migration_target_snapshot_changed")
     async with guard.import_transaction(client) as db:
         await guard.require_same(db, receipt["identity"])
@@ -654,12 +674,9 @@ def schema_plan(client, models: list, operation_id: str) -> list[dict]:
             field = model._meta.fields_map[name]
             if not field._generated and field.through not in names:
                 comments[field.through] = field.description or ""
-    base = client.schema_generator
+    from .data import schema_generator
 
-    class Generator(base):
-        def _get_models_to_create(self, result):
-            result.extend(models)
-
+    class Generator(schema_generator(client, models)):
         def _table_generate_extra(self, table):
             extra = super()._table_generate_extra(table)
             if dialect == "mysql":
@@ -957,6 +974,7 @@ async def create_missing(client, request: dict, save) -> None:
             continue
         if (plan["schema"], plan["name"]) in await guard.table_names(client):
             raise RuntimeError("migration_target_structure_changed:" + plan["name"])
+        activity.report("创建表", plan["name"], unit="step")
         item = {**plan, "state": "creating"}
         journal["created"][item_key] = item
         save(request, target_rollback=journal, schema_started=True)

@@ -12,6 +12,8 @@ import psutil
 from . import policy, preflight
 from . import state as tasks
 from .paths import io_path
+from .progress import blocking, tracking
+from .progress import report as report_progress
 
 
 def phase(request: dict, name: str, **values) -> None:
@@ -52,19 +54,6 @@ def claim(request: dict) -> None:
             except psutil.NoSuchProcess:
                 pass
         tasks.save(request, preparation_worker=worker, previous_worker=worker)
-
-
-async def blocking(function, *args):
-    """取消后仍等待文件操作结束，不把后台线程留给下一次执行。"""
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            await asyncio.shield(task)
-        except Exception:
-            pass
-        raise
 
 
 def checkpoint(request: dict) -> None:
@@ -341,7 +330,8 @@ async def run(
             stat = source.stat()
             if [stat.st_size, stat.st_mtime_ns] != receipt:
                 raise RuntimeError("migration_source_package_changed")
-            fingerprint = await blocking(preflight.file_digest, source)
+            with tracking(request, "preparing"):
+                fingerprint = await blocking(preflight.file_digest, source)
             if request.get("archive_digest") not in {None, fingerprint}:
                 raise RuntimeError("migration_source_package_changed")
             if (
@@ -362,27 +352,31 @@ async def run(
                     await blocking(shutil.rmtree, io_path(package))
                 await blocking(preflight.archive_check, source, password, choices)
                 phase(request, "extracting")
-                manifest = await blocking(
-                    backup.extract,
-                    source,
-                    package,
-                    password,
-                    choices,
-                    tasks.progress_writer(request, "extracting"),
-                )
+                with tracking(request, "preparing"):
+                    manifest = await blocking(
+                        backup.extract,
+                        source,
+                        package,
+                        password,
+                        choices,
+                    )
                 extraction_pending = bool(choices.pending)
                 if set(request["categories"]) - set(manifest["categories"]):
                     raise RuntimeError("migration_package_categories_changed")
-                if fingerprint != await blocking(preflight.file_digest, source):
-                    raise RuntimeError("migration_source_package_changed")
                 phase(request, "validating")
-                await blocking(preflight.validate_data, package / "database")
+                with tracking(request, "preparing"):
+                    if fingerprint != await blocking(preflight.file_digest, source):
+                        raise RuntimeError("migration_source_package_changed")
+                    await blocking(preflight.validate_data, package / "database")
+                    package_digest = (
+                        None
+                        if extraction_pending
+                        else await blocking(preflight.tree_digest, package)
+                    )
                 tasks.save(
                     request,
                     archive_digest=fingerprint,
-                    package_digest=None
-                    if extraction_pending
-                    else await blocking(preflight.tree_digest, package),
+                    package_digest=package_digest,
                     unrestorable_files=[
                         path
                         for path in manifest["unrestorable_files"]
@@ -399,43 +393,61 @@ async def run(
                     ],
                     omissions=choices.omissions,
                 )
-            elif request["package_digest"] != await blocking(
-                preflight.tree_digest, package
-            ):
-                raise RuntimeError("migration_prepared_package_changed")
+            else:
+                with tracking(request, "preparing"):
+                    if request["package_digest"] != await blocking(
+                        preflight.tree_digest, package
+                    ):
+                        raise RuntimeError("migration_prepared_package_changed")
         checkpoint(request)
-        baseline = preflight.environment()
+        baseline = await blocking(preflight.environment)
         if request.get("preparation_environment") not in {None, baseline}:
             discard_candidate(request)
         tasks.save(request, preparation_environment=baseline)
         phase(request, "files")
-        file_targets = await blocking(
-            preflight.files_check,
-            request,
-            package,
-            choices,
-            tasks.progress_writer(request, "files"),
-        )
+        space = preflight.SpaceBudget()
+        with tracking(request, "preparing"):
+            file_targets = await blocking(
+                preflight.files_check,
+                request,
+                package,
+                choices,
+                space=space,
+            )
         tasks.save(request, omissions=choices.omissions, file_counts=choices.counts)
         if request["kind"] == "restore":
             await _dependencies(request, package, choices)
         checkpoint(request)
         phase(request, "database")
-        checked = await preflight.database_check(
-            request, package if request["kind"] == "restore" else None
-        )
-        if request["kind"] == "switch":
-            previous = await preflight.database_check(
-                {
-                    **request,
-                    "kind": "restore",
-                    "db_url": request["previous_db_url"],
-                    "snapshot_required": True,
-                    "restore_mode": "replace_tables",
-                }
+        with tracking(request, "preparing"):
+            checked = await preflight.database_check(
+                request,
+                package if request["kind"] == "restore" else None,
+                estimate=True,
             )
-            if previous["identity"] == checked["identity"]:
-                raise RuntimeError("migration_same_database_identity")
+            previous = checked
+            if request["kind"] == "switch":
+                previous = await preflight.database_check(
+                    {
+                        **request,
+                        "kind": "restore",
+                        "db_url": request["previous_db_url"],
+                        "snapshot_required": True,
+                        "restore_mode": "replace_tables",
+                    },
+                    estimate=True,
+                )
+                if previous["identity"] == checked["identity"]:
+                    raise RuntimeError("migration_same_database_identity")
+            warnings = await blocking(
+                preflight.database_space, space, request, package, checked, previous
+            )
+        if warnings:
+            from zhenxun.services.log import logger
+
+            checked["warnings"].extend(warnings)
+            for warning in warnings:
+                logger.warning(warning, "迁移")
         tasks.save(
             request,
             target_identity=checked["identity"],
@@ -520,24 +532,25 @@ async def run(
             request, confirmed_impact=impact_digest, prepared_target_files=file_targets
         )
         phase(request, "rechecking", checks=checked, confirmation_required=False)
-        refreshed = await preflight.database_check(
-            request, package if request["kind"] == "restore" else None
-        )
-        if (
-            refreshed["identity"] != checked["identity"]
-            or refreshed["structure"] != checked["structure"]
-        ):
-            raise RuntimeError("migration_preflight_database_changed")
-        if file_targets != await blocking(preflight.files_check, request, package):
-            raise RuntimeError("migration_preflight_files_changed")
-        if preflight.environment() != baseline:
-            raise RuntimeError("migration_preflight_environment_changed")
-        if request["kind"] == "restore":
-            await preflight.orm_check(request, package)
-        if request["kind"] == "restore" and request["package_digest"] != await blocking(
-            preflight.tree_digest, package
-        ):
-            raise RuntimeError("migration_prepared_package_changed")
+        with tracking(request, "preparing"):
+            refreshed = await preflight.database_check(
+                request, package if request["kind"] == "restore" else None
+            )
+            if (
+                refreshed["identity"] != checked["identity"]
+                or refreshed["structure"] != checked["structure"]
+            ):
+                raise RuntimeError("migration_preflight_database_changed")
+            if file_targets != await blocking(preflight.files_check, request, package):
+                raise RuntimeError("migration_preflight_files_changed")
+            if await blocking(preflight.environment) != baseline:
+                raise RuntimeError("migration_preflight_environment_changed")
+            if request["kind"] == "restore":
+                report_progress("复核插件数据库", "", unit="step")
+                await preflight.orm_check(request, package)
+                current_digest = await blocking(preflight.tree_digest, package)
+                if current_digest != request["package_digest"]:
+                    raise RuntimeError("migration_prepared_package_changed")
         checkpoint(request)
         tasks.save(request, preflight_ready=True, original_modified=False)
         phase(request, "switching", retryable=False)

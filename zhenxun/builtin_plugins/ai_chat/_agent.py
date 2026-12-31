@@ -253,6 +253,12 @@ async def record_run(
         }:
             status = delivery["status"]
         model = context.run.actual_model or context.run.current_model
+        dsh = context.run.operations.get("dsh") or {}
+        if (
+            dsh.get("session_action") == "paused"
+            and dsh.get("submission") == "not_submitted"
+        ):
+            model = None
         if not model and "dsh" not in context.run.operations:
             model = get_default_model("chat")
         values = {

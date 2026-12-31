@@ -4,7 +4,9 @@ from arclet.alconna import command_manager
 from nonebot.adapters.qq import Bot as QQBot
 from nonebot.rule import TrieRule
 from nonebot_plugin_alconna import At, UniMessage
-from nonebot_plugin_alconna.uniseg import SerializeFailed
+from nonebot_plugin_alconna.uniseg import Hyper, SerializeFailed, Text
+
+from zhenxun.configs.config import Config
 
 # 每项依次为命令、用法、中文说明、权限、是否提供无前缀简写。
 COMMANDS = {
@@ -173,5 +175,13 @@ def classify_input(bot, event, message) -> tuple[bool, str | None]:
     text = message.extract_plain_text().strip()
     if command := command_text(text):
         return False, command
+    # 纯群邀请是平台操作，不作为聊天或交互回答；混合消息仍按原规则处理。
+    if not text and message.has(Hyper):
+        match [seg for seg in message if not isinstance(seg, Text)]:
+            case [Hyper(format="json", content={"app": "com.tencent.qun.invite"})]:
+                return False, None
+    for item in Config.get_config("ai_chat", "SKIP_PREFIXES", []):
+        if (prefix := item.strip()) and text.startswith(prefix):
+            return False, None
     head = text.split(maxsplit=1)[0] if text.startswith("/") else ""
     return head[1:] not in ALIASES, None

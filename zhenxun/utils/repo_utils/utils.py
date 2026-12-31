@@ -244,12 +244,25 @@ async def clean_git(cwd: Path):
     await run_git_command("clean -xdf", cwd)
 
 
+def _pack_bytes(root: Path) -> int:
+    """只看私有检出目录中最大的对象包；临时包改名、重读和日志不累加。"""
+    directory = root / ".git" / "objects" / "pack"
+    size = 0
+    with contextlib.suppress(OSError):
+        for entry in directory.iterdir():
+            if entry.name.startswith("tmp_pack_") or entry.suffix == ".pack":
+                with contextlib.suppress(OSError):
+                    size = max(size, entry.stat().st_size)
+    return size
+
+
 async def run_git_command(
     command: str | list[str],
     cwd: Path | None = None,
     timeout_seconds: float | None = None,
     env: Mapping[str, str] | None = None,
     isolated_env: bool = False,
+    pack_root: Path | None = None,
 ) -> tuple[bool, str, str]:
     """
     运行git命令，实时输出 stderr 进度信息（如 git clone --progress）。
@@ -257,14 +270,25 @@ async def run_git_command(
     参数:
         command: 命令字符串或参数列表
         cwd: 工作目录
-        timeout_seconds: 硬超时时间，None 表示不限制
+        timeout_seconds: 超时秒数，None 表示不限制
+        pack_root: 仅专属暂存仓库可按对象包增长重新计时
         env: 仅传给 Git 子进程的临时环境
 
     返回:
         tuple[bool, str, str]: (是否成功, 标准输出, 标准错误)
     """
     try:
+        from zhenxun.services.lifecycle.deadline import wait_for_artifacts
+
         args = command.split() if isinstance(command, str) else list(command)
+        measure = None
+        if pack_root is not None:
+            baseline = _pack_bytes(pack_root)
+
+            def measure():
+                return _pack_bytes(pack_root) - baseline
+
+            args[:0] = ["-c", "fetch.unpackLimit=1"]
         process_env = None
         if env:
             process_env = dict(env) if isolated_env else {**os.environ, **env}
@@ -327,13 +351,7 @@ async def run_git_command(
             asyncio.create_task(process.wait()),
         )
         try:
-            done, pending = await asyncio.wait(
-                tasks, timeout=timeout_seconds, return_when=asyncio.FIRST_EXCEPTION
-            )
-            for task in done:
-                task.result()
-            if pending:
-                raise asyncio.TimeoutError
+            await wait_for_artifacts(tasks, timeout_seconds, measure)
         except (Exception, asyncio.CancelledError) as exc:
             # 先终止进程树，期间继续排空管道，最后收取所有任务的结果。
             try:
@@ -548,6 +566,7 @@ async def sparse_checkout_clone(
                 ],
                 temp_path,
                 timeout_seconds=60,
+                pack_root=temp_path,
                 **fetch_options,
             )
             if success:

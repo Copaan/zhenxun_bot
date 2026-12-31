@@ -11,9 +11,11 @@ import shutil
 import sqlite3
 
 from zhenxun.configs.database import DatabaseConnection
+from zhenxun.services.lifecycle.deadline import ProgressWindow
 from zhenxun.services.sqlite_health import SQLiteCorruptionError, verify_integrity
 
 from . import data_guard as guard
+from . import progress as activity
 
 
 def tools_for(endpoint: DatabaseConnection) -> dict[str, str]:
@@ -91,7 +93,14 @@ def _connection(endpoint: DatabaseConnection) -> tuple[list[str], dict[str, str]
     return arguments, environment
 
 
-async def _run(arguments, environment, *, source: Path | None = None):
+async def _run(
+    arguments,
+    environment,
+    *,
+    source: Path | None = None,
+    output: Path | None = None,
+    restoring=False,
+):
     stream = source.open("rb") if source else None
     process = None
     try:
@@ -102,13 +111,39 @@ async def _run(arguments, environment, *, source: Path | None = None):
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
+        communication = asyncio.create_task(process.communicate())
+        window = ProgressWindow(("native", str(process.pid)))
         try:
-            _, errors = await asyncio.wait_for(process.communicate(), 600)
+            if not restoring and output is None:
+                # 只对工具探测使用总时限。
+                await asyncio.wait_for(asyncio.shield(communication), 60)
+            while not communication.done():
+                await asyncio.wait({communication}, timeout=1)
+                if communication.done():
+                    break
+                if output is not None and output.exists():
+                    size = output.stat().st_size
+                    if window.advance(window.identity, (0, 0, size)):
+                        activity.report("原生备份", output.name, size, "bytes")
+                level = window.notice(activity.IDLE_LIMITS)
+                if level:
+                    from zhenxun.services.log import logger
+
+                    logger.warning(
+                        f"原生数据库工具 {window.idle:.0f} 秒无可见进度，"
+                        + ("等待恢复结果" if restoring else "检查备份产物"),
+                        "迁移",
+                    )
+                    if level == 3 and not restoring:
+                        raise TimeoutError(
+                            f"原生备份 {window.idle:.0f} 秒未增长，未开始清库"
+                        )
+            _, errors = communication.result()
             code = process.returncode
         except BaseException:
-            if process.returncode is None:
+            if not restoring and process.returncode is None:
                 process.kill()
-            await process.wait()
+            await asyncio.shield(communication)
             raise
         if code:
             from zhenxun.services.nonebot_store.dependencies import safe_process_error
@@ -121,6 +156,8 @@ async def _run(arguments, environment, *, source: Path | None = None):
             raise RuntimeError(
                 "migration_native_command_failed:" + str(code) + ":" + detail
             )
+    except (asyncio.TimeoutError, TimeoutError):
+        raise
     except OSError as error:
         raise RuntimeError("migration_native_command_unavailable") from error
     finally:
@@ -133,10 +170,13 @@ def file_digest(path: Path) -> str:
     with path.open("rb") as stream:
         while block := stream.read(1024 * 1024):
             value.update(block)
+            activity.report("备份摘要", path.name, stream.tell(), "bytes", safe=True)
     return value.hexdigest()
 
 
 def _sqlite_backup(endpoint, destination):
+    from .state import sqlite_fingerprint
+
     if endpoint.database == ":memory:":
         raise RuntimeError("migration_native_memory_backup_unsupported")
     with (
@@ -145,11 +185,12 @@ def _sqlite_backup(endpoint, destination):
         ) as source,
         closing(sqlite3.connect(destination)) as target,
     ):
-        source.backup(target)
+        activity.sqlite_backup(source, target, destination)
         try:
             verify_integrity(target)
         except SQLiteCorruptionError as exc:
             raise RuntimeError("migration_native_backup_invalid") from exc
+        return sqlite_fingerprint(target)
 
 
 async def create(
@@ -182,18 +223,12 @@ async def create(
     arguments, environment = _connection(endpoint)
     try:
         if endpoint.engine == "sqlite":
-            task = asyncio.create_task(
-                asyncio.to_thread(_sqlite_backup, endpoint, partial)
-            )
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
+            fingerprint = await activity.blocking(_sqlite_backup, endpoint, partial)
         elif endpoint.engine == "postgres":
             await _run(
                 [programs["pg_dump"], "--format=custom", "--file=" + str(partial)],
                 environment,
+                output=partial,
             )
             await _run([programs["pg_restore"], "--list", str(partial)], environment)
         else:
@@ -213,19 +248,22 @@ async def create(
                     endpoint.database,
                 ],
                 environment,
+                output=partial,
             )
         if not partial.is_file() or partial.stat().st_size == 0:
             raise RuntimeError("migration_native_backup_invalid")
+        digest = await activity.blocking(file_digest, partial)
         partial.replace(destination)
         return {
             "version": 1,
             "engine": endpoint.engine,
             "identity": identity,
             "path": str(destination),
-            "sha256": file_digest(destination),
+            "sha256": digest,
             "size": destination.stat().st_size,
             "state": "ready",
             "public_schema": public_schema,
+            **({"fingerprint": fingerprint} if endpoint.engine == "sqlite" else {}),
         }
     finally:
         partial.unlink(missing_ok=True)
@@ -241,13 +279,17 @@ async def restore(db_url: str, receipt: dict, *, root: Path, client) -> None:
     }:
         raise RuntimeError("migration_database_identity_changed")
     path = Path(receipt["path"])
-    if not path.is_file() or file_digest(path) != receipt["sha256"]:
+    if (
+        not path.is_file()
+        or await activity.blocking(file_digest, path) != receipt["sha256"]
+    ):
         raise RuntimeError("migration_native_backup_changed")
     endpoint = DatabaseConnection.parse(db_url, root=root)
     programs = tools_for(endpoint)
     arguments, environment = _connection(endpoint)
     if endpoint.engine == "sqlite":
         raise RuntimeError("migration_sqlite_restore_requires_closed_connections")
+    activity.protect("原生恢复")
     await target.clear_database(client, recreate=False)
     if endpoint.engine == "postgres":
         if receipt.get("public_schema"):
@@ -260,10 +302,18 @@ async def restore(db_url: str, receipt: dict, *, root: Path, client) -> None:
                 str(path),
             ],
             environment,
+            restoring=True,
         )
     else:
         await _run(
-            [programs["mysql"], *arguments, "--", endpoint.database],
+            [
+                programs["mysql"],
+                *arguments,
+                "--connect-timeout=10",
+                "--",
+                endpoint.database,
+            ],
             environment,
             source=path,
+            restoring=True,
         )

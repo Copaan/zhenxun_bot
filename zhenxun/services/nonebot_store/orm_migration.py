@@ -13,6 +13,9 @@ from typing import Any
 import click
 import nonebot
 
+from zhenxun.services.migration import progress as activity
+from zhenxun.utils.atomic_json import mutate_json_locked
+
 from .storage import (
     PENDING_FILE,
     STORE_ROOT,
@@ -21,6 +24,8 @@ from .storage import (
     remove_orm_backups,
     write_json,
 )
+
+_COMPENSATION = "补偿"
 
 
 def _backup_root(revision: str) -> Path:
@@ -157,7 +162,7 @@ def _backup_sqlite(paths: list[Path], revision: str) -> Path:
                 closing(sqlite3.connect(path)) as source,
                 closing(sqlite3.connect(backup)) as target,
             ):
-                source.backup(target)
+                activity.sqlite_backup(source, target, backup)
         with closing(sqlite3.connect(backup)) as database:
             verify_integrity(database)
             fingerprint = sqlite_fingerprint(database)
@@ -262,6 +267,7 @@ async def apply(*, manual_external: bool = False) -> int:
     revision = str(transaction.get("revision") or "")
     external_write_started = False
     try:
+        activity.report("加载候选", "plugins", unit="step")
         _activate_staged_generation(transaction)
         from sqlalchemy.util import greenlet_spawn
 
@@ -281,7 +287,8 @@ async def apply(*, manual_external: bool = False) -> int:
         orm._init_orm()
         sqlite_paths, external = _sqlite_paths(orm)
         if not external:
-            _backup_sqlite(sqlite_paths, revision)
+            await activity.blocking(_backup_sqlite, sqlite_paths, revision)
+        activity.report("核对模型", "schema", unit="step")
         cmd_opts = Namespace()
         migration_required = False
         with migrate.AlembicConfig(cmd_opts=cmd_opts) as config:
@@ -291,16 +298,18 @@ async def apply(*, manual_external: bool = False) -> int:
             except click.ClickException:
                 migration_required = True
             if not migration_required:
+                activity.protect("确认模型")
                 if not external:
-                    _record_sqlite_applied(revision)
+                    await activity.blocking(_record_sqlite_applied, revision)
                 return 0
             cmd_opts.cmd = (migrate.upgrade, [], [])
+            activity.protect("执行升级")
             transaction["orm_write_started"] = True
             write_json(PENDING_FILE, transaction)
             external_write_started = external
             await greenlet_spawn(migrate.upgrade, config)
         if not external:
-            _record_sqlite_applied(revision)
+            await activity.blocking(_record_sqlite_applied, revision)
         if parent_id := transaction.get("parent_operation_id"):
             from zhenxun.services.migration import state as restore_tasks
 
@@ -308,8 +317,12 @@ async def apply(*, manual_external: bool = False) -> int:
             from zhenxun.services.migration.restore import _target_snapshot
 
             if snapshot := _target_snapshot(parent or {}):
-                with closing(sqlite3.connect(snapshot["file"])) as database:
-                    fingerprint = restore_tasks.sqlite_fingerprint(database)
+
+                def parent_fingerprint():
+                    with closing(sqlite3.connect(snapshot["file"])) as database:
+                        return restore_tasks.sqlite_fingerprint(database)
+
+                fingerprint = await activity.blocking(parent_fingerprint)
                 with restore_tasks.owned(parent):
                     restore_tasks.save(parent, orm_sqlite_fingerprint=fingerprint)
         return 0
@@ -325,7 +338,8 @@ async def apply(*, manual_external: bool = False) -> int:
             for engine in getattr(locals().get("orm"), "_engines", {}).values():
                 await engine.dispose()
             if not external_write_started:
-                restore()
+                activity.protect(_COMPENSATION)
+                await activity.blocking(restore, stop_on_cancel=False)
         except Exception as failure:
             rollback_error = {
                 "code": type(failure).__name__,
@@ -428,7 +442,37 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "manual-upgrade":
         return _main()
     with _parent_scope(transaction):
-        return _main()
+        destination = os.environ.pop("ZHENXUN_ORM_PROGRESS", None)
+        if not destination:
+            return _main()
+        action = sys.argv[1]
+        path = Path(destination)
+        receipt = {
+            "revision": expected,
+            "action": action,
+            "preparing": action == "apply",
+        }
+
+        def publish(record, progress):
+            def advance(current):
+                # 停止与升级在同一把回执锁下裁决；补偿不受停止请求阻断。
+                if (
+                    current.get("stop_requested")
+                    and progress["action"] != _COMPENSATION
+                ):
+                    raise TimeoutError("orm_preparation_stalled")
+                if progress["committing"]:
+                    receipt["preparing"] = False
+                receipt.update(step=progress["action"], position=progress["position"])
+                current.clear()
+                current.update(receipt)
+
+            mutate_json_locked(path, {}, advance, strict=True)
+
+        with activity.tracking({"operation_id": expected}, "orm", publish=publish):
+            result = _main()
+        write_json(path, {**receipt, "result": result})
+        return result
 
 
 if __name__ == "__main__":

@@ -86,6 +86,7 @@ async def _dependency_process(
     env: dict[str, str],
     cwd: Path | None = None,
     timeout: float = 180,
+    install_target: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """异步取消时等待安装器退出，再释放调用方的临时目录。"""
     from zhenxun.services.installer_network import run_dependency_tool
@@ -99,6 +100,7 @@ async def _dependency_process(
             env=env,
             cwd=cwd,
             timeout=timeout,
+            install_target=install_target,
             cancel_requested=cancel.is_set,
         )
     )
@@ -959,6 +961,7 @@ async def prebuild_packages(packages: dict[str, str]) -> dict[str, str]:
                 stage="dependency_prebuild",
                 env=installer_environment(),
                 timeout=1800,
+                install_target=Path(root) / "target",
             )
             if process.returncode == 0:
                 return None

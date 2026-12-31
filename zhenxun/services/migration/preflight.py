@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from dataclasses import field as data_field
 from hashlib import sha256
 import json
 import os
@@ -13,6 +15,7 @@ import sys
 from zhenxun.services.orm_columns import column_converters
 
 from . import policy
+from . import progress as activity
 from . import state as tasks
 from .paths import io_path
 
@@ -31,13 +34,12 @@ def file_digest(path: Path) -> str:
 def tree_digest(path: Path) -> str:
     """绑定任务私有制品内容，不依赖文件时间或工作目录。"""
     path = io_path(path)
-    return digest(
-        {
-            item.relative_to(path).as_posix(): file_digest(item)
-            for item in sorted(path.rglob("*"))
-            if item.is_file()
-        }
-    )
+    files = {}
+    for item in sorted(path.rglob("*")):
+        if item.is_file():
+            activity.begin_scan()
+            files[item.relative_to(path).as_posix()] = file_digest(item)
+    return digest(files)
 
 
 def environment() -> str:
@@ -65,6 +67,91 @@ def environment() -> str:
             "configuration": {name: tasks.Files.digest(root / name) for name in names},
         }
     )
+
+
+@dataclass
+class _Volume:
+    directory: Path
+    required: int = 0
+    estimate: int = 0
+    uses: set[str] = data_field(default_factory=set)
+
+
+class SpaceBudget:
+    """按实际落盘卷累计净新增和临时峰值，估算不足不阻断迁移。"""
+
+    def __init__(self):
+        self.volumes: dict[int, _Volume] = {}
+
+    def add(self, directory: Path, use: str, *, required=0, estimate=0):
+        if not required and not estimate:
+            return
+        while not directory.exists() and directory != directory.parent:
+            directory = directory.parent
+        volume = self.volumes.setdefault(directory.stat().st_dev, _Volume(directory))
+        volume.required += required
+        volume.estimate += estimate
+        volume.uses.add(use)
+
+    def check(self, code="migration_target_space_insufficient") -> list[str]:
+        warnings = []
+        for volume in self.volumes.values():
+            free = shutil.disk_usage(volume.directory).free
+            peak = volume.required + volume.estimate
+            if free < volume.required:
+                raise RuntimeError(code)
+            if free < peak:
+                uses = "、".join(sorted(volume.uses))
+                warnings.append(
+                    f"{uses}所在卷空间可能不足：估算需 {peak / 2**20:.1f} MiB，"
+                    f"可用 {free / 2**20:.1f} MiB，实际以写入为准"
+                )
+        return warnings
+
+
+def database_space(
+    space: SpaceBudget, request: dict, package: Path, target: dict, source: dict
+):
+    """逻辑体积、原生副本和目标 SQLite 增长只估算；已解压文件已占用磁盘。"""
+    rollback = package.parent / "rollback"
+    size = source.get("estimated_bytes", 0)
+    if policy.original_snapshot(request):
+        space.add(rollback, "逻辑导出", estimate=size)
+        if source["identity"].get("engine") == "sqlite":
+            space.add(rollback, "SQLite 快照", estimate=size)
+    if request["kind"] == "switch":
+        space.add(package, "切库副本", estimate=size)
+    filename = target["identity"].get("file")
+    if policy.target_backup(request) or (
+        policy.mode(request) != "replace_database"
+        and (filename or not policy.requires_empty(request))
+    ):
+        space.add(rollback, "目标回滚", estimate=target.get("estimated_bytes", 0))
+    if filename and filename != ":memory:":
+        if request["kind"] != "switch":
+            size = sum(p.stat().st_size for p in (package / "database").glob("*.jsonl"))
+        space.add(Path(filename).parent, "SQLite 导入", estimate=size)
+    return space.check()
+
+
+async def _database_bytes(client) -> int:
+    """仅取当前库的大小元数据，不扫描业务行；无统计权限时跳过估算。"""
+    dialect = client.capabilities.dialect
+    try:
+        if dialect == "sqlite":
+            _, pages = await client.execute_query("PRAGMA page_count")
+            _, size = await client.execute_query("PRAGMA page_size")
+            return pages[0][0] * size[0][0]
+        sql = (
+            "SELECT pg_database_size(current_database()) AS bytes"
+            if dialect == "postgres"
+            else "SELECT SUM(data_length + index_length) AS bytes"
+            " FROM information_schema.tables WHERE table_schema=DATABASE()"
+        )
+        rows = await client.execute_query_dict(sql)
+        return int(rows[0]["bytes"] or 0)
+    except Exception:
+        return 0
 
 
 def archive_check(
@@ -97,11 +184,9 @@ def archive_check(
                 ignored += 1
                 continue
             required += info.file_size
-    directory = tasks.ROOT
-    while not directory.exists():
-        directory = directory.parent
-    if shutil.disk_usage(directory).free < required:
-        raise RuntimeError("migration_staging_space_insufficient")
+    space = SpaceBudget()
+    space.add(tasks.ROOT, "解压暂存", required=required)
+    space.check("migration_staging_space_insufficient")
     return ignored
 
 
@@ -153,6 +238,10 @@ def validate_data(directory: Path, db=None, request: dict | None = None) -> dict
         count, seen, maximum = 0, set(), None
         with (directory / (name + ".jsonl")).open(encoding="utf-8") as stream:
             for line in stream:
+                if count % 1000 == 0:
+                    activity.report(
+                        "校验备份", name, count, safe=True, total=table["rows"]
+                    )
                 count += 1
                 row = json.loads(line)
                 if not isinstance(row, list) or len(row) != len(fields):
@@ -181,6 +270,7 @@ def validate_data(directory: Path, db=None, request: dict | None = None) -> dict
                             ) from error
         if count != table["rows"]:
             raise RuntimeError(f"migration_row_count_mismatch:{name}")
+        activity.report("校验备份", name, count, safe=True, total=table["rows"])
         maxima[name] = maximum
     from .merge import validate_origins
 
@@ -193,8 +283,10 @@ def plugin_entries(plugin: str) -> tuple[str, str]:
     return f"{plugin}/__init__.py", f"{plugin}.py"
 
 
-def missing_plugin_tables(tables: dict, selected: set[str]) -> dict[str, list[str]]:
-    """按模型归属汇总本机未注册且没有本地源码的外置插件表。"""
+def plugin_table_scope(
+    tables: dict, selected: set[str]
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """区分缺少源码与有源码但模型尚未注册的插件，后者不阻断准备。"""
     from . import data
 
     registered = {data._table_key(model) for model in data._models()}
@@ -208,16 +300,18 @@ def missing_plugin_tables(tables: dict, selected: set[str]) -> dict[str, list[st
         plugin = parts[2]
         if plugin.isidentifier():
             grouped.setdefault(plugin, []).append(name)
-    return {
-        plugin: names
-        for plugin, names in grouped.items()
-        if not any((root / entry).is_file() for entry in plugin_entries(plugin))
-    }
+    missing, deferred = {}, {}
+    for plugin, names in grouped.items():
+        if any((root / entry).is_file() for entry in plugin_entries(plugin)):
+            deferred[plugin] = names
+        else:
+            missing[plugin] = names
+    return missing, deferred
 
 
 def check_plugin_sources(request: dict, package: Path, tables: dict) -> None:
     """按实际解压结果复核选中表，不能仅依赖读取备份时的提示。"""
-    missing = missing_plugin_tables(tables, policy.selected_tables(request, tables))
+    missing, _ = plugin_table_scope(tables, policy.selected_tables(request, tables))
     if "plugins" in request["categories"]:
         root = io_path(package / "files/zhenxun/plugins")
         missing = {
@@ -236,7 +330,12 @@ def check_plugin_sources(request: dict, package: Path, tables: dict) -> None:
 
 
 def files_check(
-    request: dict, package: Path, choices: policy.Choices | None = None, progress=None
+    request: dict,
+    package: Path,
+    choices: policy.Choices | None = None,
+    progress=None,
+    *,
+    space: SpaceBudget | None = None,
 ) -> dict:
     """检查计划覆盖的目标、祖先目录及空间；不试写正式目录。"""
     from . import backup, restore
@@ -256,10 +355,13 @@ def files_check(
             if category in request["categories"] and not scope.omitted(relative):
                 targets[relative] = item.stat().st_size
                 categories[relative] = category
-    result, required = {}, 0
+    result = {}
+    space = space or SpaceBudget()
     for index, (relative, size) in enumerate(targets.items(), 1):
         if progress:
             progress(relative, index, len(targets))
+        activity.begin_scan()
+        activity.report("文件预检", relative, index, "files", total=len(targets))
         target = journal.target(relative)
         try:
             if scope.supplement and target.exists():
@@ -274,7 +376,10 @@ def files_check(
             if target.exists() and not os.access(target, os.W_OK):
                 raise RuntimeError("migration_target_file_unwritable:" + relative)
             digest_value = tasks.Files.digest(target)
-            required += size + (target.stat().st_size if target.exists() else 0)
+            old = target.stat().st_size if target.exists() else 0
+            space.add(journal.directory, "文件回滚", required=old)
+            # 目标原子替换前新旧文件会暂时共存，最终只增加差额。
+            space.add(parent, "目标文件", required=size - old, estimate=old)
         except (RuntimeError, PermissionError) as error:
             if choices is None:
                 raise
@@ -297,8 +402,7 @@ def files_check(
         result[relative] = digest_value
         if category := categories.get(relative):
             scope.counts[category] = scope.counts.get(category, 0) + 1
-    if shutil.disk_usage(root).free < required:
-        raise RuntimeError("migration_target_space_insufficient")
+    space.check()
     return result
 
 
@@ -327,7 +431,9 @@ async def occupied_tables(request: dict, tables: set[str]) -> set[str]:
         await client.close()
 
 
-async def database_check(request: dict, package: Path | None = None) -> dict:
+async def database_check(
+    request: dict, package: Path | None = None, *, estimate=False
+) -> dict:
     """只读核验身份、结构及可判定权限，不创建目标库或保存最终回滚点。"""
     from zhenxun.configs.database import DatabaseConnection
 
@@ -352,6 +458,8 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
             "warnings": [],
             "deferred": ["目标 SQLite 尚不存在，切换时建立并复核身份与权限"],
         }
+    activity.begin_scan()
+    activity.report("核对数据库身份", "", unit="step")
     client = await data.open_client(request["db_url"], "zx_preflight", read_only=True)
     try:
         identity = await guard.require_same(
@@ -361,7 +469,11 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
         models = data._models()
         model_map = {data._table_key(model): model for model in models}
         validated = (
-            validate_data(package / "database", client, request) if package else None
+            await activity.blocking(
+                validate_data, package / "database", client, request
+            )
+            if package
+            else None
         )
         tables = (
             set(validated["manifest"]["tables"])
@@ -380,10 +492,12 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
             for name in tables
         }
         empty = policy.requires_empty(request)
+        activity.report("核对目标数据库", "", unit="step")
         if empty:
-            for schema, name in sorted(existing, key=str):
+            for index, (schema, name) in enumerate(sorted(existing, key=str), 1):
                 if await guard.has_business_rows(client, schema, name):
                     raise RuntimeError("migration_target_not_empty:" + name)
+                activity.report("检查空表", name, index, "tables", total=len(existing))
         structure, warnings = {}, []
         replacing_database = policy.mode(request) == "replace_database"
         preview = await target.database_objects(client) if replacing_database else None
@@ -391,7 +505,8 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
             await target.database_permissions(
                 client, backup=policy.target_backup(request)
             )
-        for schema, name in sorted(existing & selected, key=str):
+        present = sorted(existing & selected, key=str)
+        for index, (schema, name) in enumerate(present, 1):
             if request.get("supplement") and await guard.has_business_rows(
                 client, schema, name
             ):
@@ -417,6 +532,7 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
                         raise RuntimeError(
                             f"migration_target_privilege_required:{name}:{permission}"
                         )
+            activity.report("核对目标结构", name, index, "tables", total=len(present))
         missing = selected - existing
         if client.capabilities.dialect == "mysql":
             await target._mysql_permissions(
@@ -433,10 +549,17 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
                 )
                 if not rows[0]["allowed"]:
                     raise RuntimeError(f"migration_schema_create_required:{schema}")
-        for name in set() if replacing_database else tables & model_map.keys():
+        known = (
+            []
+            if replacing_database
+            else [
+                name
+                for name in sorted(tables & model_map.keys())
+                if guard.model_key(model_map[name], identity.get("schema")) in existing
+            ]
+        )
+        for index, name in enumerate(known, 1):
             model = model_map[name]
-            if guard.model_key(model, identity.get("schema")) not in existing:
-                continue
             columns = ",".join(
                 guard.quote(client, col)
                 for col in model._meta.fields_db_projection.values()
@@ -448,6 +571,8 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
                 await data._reset_sequence(
                     client, model, validated["maxima"].get(name), read_only=True
                 )
+            activity.report("核对字段与序列", name, index, "tables", total=len(known))
+        activity.report("核对外键", "", unit="step")
         keys = await guard.foreign_keys(client)
         if validated and policy.mode(request) == "replace_tables":
             await data._retained_references(
@@ -460,6 +585,7 @@ async def database_check(request: dict, package: Path | None = None) -> dict:
             )
         return {
             "identity": identity,
+            **({"estimated_bytes": await _database_bytes(client)} if estimate else {}),
             "structure": digest([structure, sorted(existing, key=str), keys, preview]),
             "tables": sorted(tables),
             "preview": preview,

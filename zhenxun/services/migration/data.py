@@ -24,6 +24,7 @@ from tortoise.models import Model
 from zhenxun.services.orm_columns import column_converters
 
 from . import data_guard as guard
+from . import progress as activity
 
 FORMAT = 1
 MANIFEST = "manifest.json"
@@ -119,23 +120,31 @@ def _models() -> list[type[Model]]:
     return ordered
 
 
+def schema_generator(client, models: list | None):
+    """限定本轮模型，兼容 ORM 返回列表或填充调用方列表的两种接口。"""
+    base = client.schema_generator
+    selected = models if models is not None else _models()
+    for model in selected:
+        model._check()
+
+    class Generator(base):  # type: ignore
+        def _get_models_to_create(self, models_to_create=None):
+            if models_to_create is None:
+                return selected
+            models_to_create.extend(selected)
+            return models_to_create
+
+    return Generator
+
+
 async def create_schema(client: BaseDBAsyncClient, models: list | None = None) -> None:
     """在指定连接上为所有已注册模型建表（已存在的表跳过）
 
     参数:
         client: 目标数据库连接
     """
-    base = client.schema_generator
-
-    class Generator(base):  # type: ignore
-        def _get_models_to_create(self, models_to_create=None):
-            result = [] if models_to_create is None else models_to_create
-            for model in models if models is not None else _models():
-                model._check()
-                result.append(model)
-            return result
-
-    sql = Generator(client).get_create_schema_sql(safe=True)
+    generator = schema_generator(client, models)
+    sql = generator(client).get_create_schema_sql(safe=True)
     if client.capabilities.dialect == "sqlite":
         import sqlite3
 
@@ -151,14 +160,23 @@ async def create_schema(client: BaseDBAsyncClient, models: list | None = None) -
         await client.execute_script(sql)
 
 
+async def sqlite_revisions(db, *, include_legacy: bool = True) -> tuple[str, str]:
+    """在 aiosqlite 连接所属线程读取当前事务，避免 iterdump 的无界中间队列。"""
+    from .state import sqlite_fingerprints
+
+    async with db.acquire_connection() as connection:
+        # 不能新开连接：核验必须包含当前事务尚未提交的写入。
+        return await activity.run_worker(
+            connection._execute,
+            sqlite_fingerprints,
+            connection._conn,
+            include_legacy=include_legacy,
+        )
+
+
 async def sqlite_revision(db, *, legacy: bool = False) -> str:
-    """在调用者的数据库保护窗口中计算 SQLite 逻辑指纹"""
-    digest = sha256()
-    async for statement in db._connection.iterdump():
-        if not legacy and statement == 'DELETE FROM "sqlite_sequence";':
-            continue
-        digest.update((statement + "\n").encode())
-    return digest.hexdigest()
+    current, previous = await sqlite_revisions(db, include_legacy=legacy)
+    return previous if legacy else current
 
 
 def _encode(value: Any) -> Any:
@@ -175,6 +193,12 @@ def _encode(value: Any) -> Any:
     raise TypeError(f"unsupported value: {type(value).__name__}")
 
 
+def _row_bytes(row, fields: list[str]) -> bytes:
+    """导出和独立复核共用 JSONL 编码，摘要包含行尾的 LF。"""
+    values = [getattr(row, name) for name in fields]
+    return (json.dumps(values, ensure_ascii=False, default=_encode) + "\n").encode()
+
+
 async def export_data(
     directory: Path,
     client: BaseDBAsyncClient,
@@ -182,6 +206,7 @@ async def export_data(
     batch_size: int = 1000,
     progress: Progress | None = None,
     transaction=None,
+    revisions: dict | None = None,
 ) -> dict:
     """在一个快照读事务内导出所有模型数据，每张表一份 JSONL
 
@@ -190,6 +215,8 @@ async def export_data(
         client: 源数据库连接，须与当前模型使用的数据库类型一致
         batch_size: 每批读取行数
         progress: 进度回调 (表名, 已导出行数)
+        transaction: 已持有的读写保护事务
+        revisions: 需要最终快照时同步填充表修订，不改变备份格式
 
     返回:
         dict: 清单，包含每张表的字段与行数
@@ -225,27 +252,32 @@ async def export_data(
             fields = list(meta.fields_db_projection)
             pk = meta.pk_attr
             count, last = 0, None
-            with (directory / f"{_table_key(model)}.jsonl").open(
-                "w", encoding="utf-8", newline="\n"
-            ) as file:
+            name = _table_key(model)
+            digest = sha256() if revisions is not None else None
+            with (directory / f"{name}.jsonl").open("wb") as file:
                 while True:
                     query = model.all().using_db(db).order_by(pk).limit(batch_size)
                     if last is not None:
                         query = query.filter(**{f"{pk}__gt": last})
                     rows = await query
                     for row in rows:
-                        values = [getattr(row, name) for name in fields]
-                        file.write(
-                            json.dumps(values, ensure_ascii=False, default=_encode)
-                        )
-                        file.write("\n")
+                        line = _row_bytes(row, fields)
+                        file.write(line)
+                        if digest is not None:
+                            digest.update(line)
                     count += len(rows)
                     if progress:
                         progress(meta.db_table, count)
                     if len(rows) < batch_size:
                         break
                     last = rows[-1].pk
-            tables[_table_key(model)] = {
+            if revisions is not None and digest is not None:
+                revisions[name] = {
+                    "fields": fields,
+                    "rows": count,
+                    "sha256": digest.hexdigest(),
+                }
+            tables[name] = {
                 "model": f"{model.__module__}.{model.__name__}",
                 "fields": fields,
                 "rows": count,
@@ -301,7 +333,7 @@ def _default(model: type[Model], name: str) -> Callable[[], Any]:
 async def _reset_sequence(
     db, model: type[Model], maximum=None, *, read_only: bool = False
 ) -> dict | None:
-    """按待导入主键提前核验序列权限，只在需要推进时取得序列写锁"""
+    """预检使用候选主键上限，写入后按事务内实际主键推进序列"""
     meta = model._meta
     if db.capabilities.dialect != "postgres" or not meta.pk.generated:
         return None
@@ -373,6 +405,7 @@ def _parameters(db, count: int) -> list[str]:
 
 async def database_revision(db, tables: dict | None = None) -> dict:
     """按主键分批计算内容修订，跨进程一致且不包含连接凭据"""
+    activity.begin_scan()
     result = {}
     models = {_table_key(model): model for model in _models()}
     for name in sorted(tables if tables is not None else models):
@@ -398,13 +431,9 @@ async def database_revision(db, tables: dict | None = None) -> dict:
             query = base if last is None else base.where(pk > last)
             rows = await executor.execute_select(*query.get_parameterized_sql())
             for row in rows:
-                payload = json.dumps(
-                    [getattr(row, key) for key in fields],
-                    ensure_ascii=False,
-                    default=_encode,
-                )
-                digest.update((payload + "\n").encode())
+                digest.update(_row_bytes(row, fields))
             count += len(rows)
+            activity.report("修订校验", name, count, safe=True)
             if len(rows) < 1000:
                 break
             last = meta.pk.to_db_value(rows[-1].pk, model)
@@ -470,23 +499,38 @@ async def _retained_references(db, keys, models, exported, directory, schema):
         identities = [
             (name, fields.index(name), _decoder(types[name])) for name in unique
         ]
-        with (directory / f"{table}.jsonl").open(encoding="utf-8") as file:
-            for line in file:
-                values = json.loads(line)
-                target = tuple(decode(values[index]) for index, decode in targets)
-                required.discard(target)
-                if any(
-                    owners.get((name, decode(values[index])), target) != target
-                    for name, index, decode in identities
-                ):
-                    raise DataError(
-                        f"保留表 {key['child']} 引用的 {table} 唯一标识已换位，"
-                        "请一并恢复关联表"
-                    )
-        if required:
-            raise DataError(
-                f"保留表 {key['child']} 引用 {table} 的记录不在恢复包中，未写入目标"
-            )
+        activity.begin_scan()
+        await activity.blocking(
+            _check_references,
+            directory,
+            table,
+            key["child"],
+            targets,
+            identities,
+            required,
+            owners,
+        )
+        activity.protect()
+
+
+def _check_references(directory, table, child, targets, identities, required, owners):
+    """在工作线程核验保留表引用，不跨线程访问数据库连接。"""
+    with (directory / f"{table}.jsonl").open(encoding="utf-8") as file:
+        for count, line in enumerate(file, 1):
+            values = json.loads(line)
+            target = tuple(decode(values[index]) for index, decode in targets)
+            required.discard(target)
+            if any(
+                owners.get((name, decode(values[index])), target) != target
+                for name, index, decode in identities
+            ):
+                raise DataError(
+                    f"保留表 {child} 引用的 {table} 唯一标识已换位，请一并恢复关联表"
+                )
+            if count % 1000 == 0:
+                activity.report("核对保留表引用", table, count, safe=True)
+    if required:
+        raise DataError(f"保留表 {child} 引用 {table} 的记录不在恢复包中，未写入目标")
 
 
 async def _release_unique_keys(db, keys, models, schema):
@@ -583,6 +627,7 @@ async def _write_table(
     update_sql = f"UPDATE {table} SET {assignments} WHERE {pk_column}={parameters[-1]}"
 
     async def write_batch(rows):
+        activity.checkpoint()
         inserts, updates = [], []
         for row in rows:
             key = row[pk_index]
@@ -657,7 +702,7 @@ async def import_data(
         raise DataError("不支持或损坏的数据清单")
     from .merge import validate_origins
 
-    validate_origins(directory)
+    await activity.blocking(validate_origins, directory)
     if included_tables is not None:
         included_tables = set(included_tables)
     if supplement and (included_tables is None or restore_mode != "empty"):
@@ -737,10 +782,7 @@ async def import_data(
             for namespace, name in await guard.table_names(db) - names
         )
         if expected_sqlite_fingerprint:
-            if expected_sqlite_fingerprint not in {
-                await sqlite_revision(db),
-                await sqlite_revision(db, legacy=True),
-            }:
+            if expected_sqlite_fingerprint not in await sqlite_revisions(db):
                 raise DataError("migration_target_content_changed")
         if (
             expected_revision is not None
@@ -749,25 +791,7 @@ async def import_data(
             raise DataError("migration_target_content_changed")
         before = await guard.invalid_relations(db, keys, names)
         await _retained_references(db, keys, models, exported, directory, schema)
-        if dialect == "postgres":
-            for model in models:
-                table = _table_key(model)
-                columns = exported[table]["fields"]
-                pk = model._meta.pk_attr
-                maximum = None
-                if model._meta.pk.generated and pk in columns:
-                    position = columns.index(pk)
-                    with (directory / f"{table}.jsonl").open(encoding="utf-8") as rows:
-                        for line in rows:
-                            value = json.loads(line)[position]
-                            if value is not None:
-                                maximum = (
-                                    max(maximum, value)
-                                    if maximum is not None
-                                    else value
-                                )
-                if sequence := await _reset_sequence(db, model, maximum):
-                    report["sequences"].append(sequence)
+        activity.checkpoint()
         foreign_checks = None
         if dialect == "sqlite":
             await db.execute_query("PRAGMA defer_foreign_keys = ON")
@@ -795,6 +819,9 @@ async def import_data(
                     raise DataError(
                         f"{table} 行数不一致: {count}/{exported[table]['rows']}"
                     )
+                # 显式主键已写入当前事务，直接核对库内 MAX，不再重读 JSONL。
+                if sequence := await _reset_sequence(db, model):
+                    report["sequences"].append(sequence)
                 surplus[model] = excess
                 report["tables"][table] = count
                 if dropped:
@@ -804,6 +831,7 @@ async def import_data(
             for model in reversed(models):
                 extras = list(surplus[model])
                 for offset in range(0, len(extras), batch_size):
+                    activity.checkpoint()
                     batch = extras[offset : offset + batch_size]
                     placeholders = ",".join(_parameters(db, len(batch)))
                     await db.execute_query(
@@ -843,7 +871,9 @@ async def import_data(
                 db, {name: {} for name in report["tables"]}
             )
             if before_commit is not None:
+                activity.protect("提交前核验")
                 await before_commit(db, report)
+            activity.protect("提交")
         finally:
             if foreign_checks is not None:
                 await db.execute_query(

@@ -14,6 +14,10 @@ import uuid
 import weakref
 
 from zhenxun.services.lifecycle.deadline import (
+    IDLE_LIMITS,
+    SUPERVISOR_GRACE,
+    WORKER_SHUTDOWN_SECONDS,
+    ProgressWindow,
     ShutdownBudget,
     current_budget,
     shutdown_budget,
@@ -41,6 +45,52 @@ def stop_seconds(role: str) -> float:
     return worker_shutdown_seconds() + 2.0 if role == "worker" else 5.0
 
 
+class MigrationWatch:
+    """只读本次执行的持久进度，不以保存修订或进程存活续期。"""
+
+    def __init__(self, record: dict, startup_id: str, stages: tuple[str, ...]):
+        self.window = ProgressWindow((record["operation_id"], startup_id))
+        self.stages = stages
+        self.observe(record)
+        self.active = False
+
+    def read(self) -> dict:
+        from zhenxun.services.migration import state
+
+        try:
+            record = state.load() or {}
+        except (OSError, RuntimeError, ValueError):
+            # 读进度失败不能代替工作端的失败收据。
+            return {}
+        return record if record.get("operation_id") == self.window.identity[0] else {}
+
+    def observe(self, record: dict) -> bool:
+        from zhenxun.services.migration.progress import STAGES
+
+        progress = record.get("progress") or {}
+        pos = progress.get("position")
+        stage = progress.get("stage")
+        changed = False
+        if (
+            stage in self.stages
+            and isinstance(pos, list)
+            and len(pos) == 3
+            and all(type(n) is int for n in pos)
+            and pos[0] == STAGES.index(stage)
+        ):
+            changed = self.window.advance(
+                (record.get("operation_id"), progress.get("startup_id")), tuple(pos)
+            )
+            if changed:
+                self.active = True
+        if self.window.notice():
+            launcher_log(
+                f"迁移 {self.stages} 已 {self.window.idle:.0f} 秒无新进度，"
+                "等待执行端确认"
+            )
+        return changed
+
+
 @dataclass(slots=True)
 class ProcessHandle:
     role: str
@@ -55,6 +105,7 @@ class ProcessHandle:
     stop_stages: list[dict[str, Any]] = field(default_factory=list)
     readiness: str = "spawned"
     completion_expected: bool = False
+    snapshot_watch: MigrationWatch | None = None
     _next_tree_discovery: float = 0.0
     _tree_scan_count: int = 0
     _independent: set[tuple[int, float]] = field(default_factory=set)
@@ -238,7 +289,10 @@ class ProcessHandle:
         self.accepting = False
         if not self._live_processes(discover=True):
             return
-        with shutdown_budget(stop_seconds(self.role)) as budget:
+        with shutdown_budget(
+            stop_seconds(self.role), renewable=self.snapshot_watch is not None
+        ) as budget:
+            check_at = 0.0
             started = asyncio.get_running_loop().time()
             try:
                 self.process.send_signal(
@@ -248,7 +302,20 @@ class ProcessHandle:
             except (OSError, ValueError):
                 self.exit_reason = "cooperative_signal_failed"
             try:
-                while self._live_processes() and budget.remaining():
+                while self._live_processes():
+                    if self.snapshot_watch and time.monotonic() >= check_at:
+                        self._observe_snapshot(budget)
+                        check_at = time.monotonic() + 0.5
+                    if not budget.remaining():
+                        # 过期后不续期。仅在本轮快照尚未退出且无宿主硬截止时等待收据。
+                        if (
+                            self.snapshot_watch
+                            and self.snapshot_watch.active
+                            and budget.hard_limit() is None
+                        ):
+                            await asyncio.sleep(0.1)
+                            continue
+                        break
                     self.process.poll()
                     await asyncio.sleep(min(0.05, budget.remaining()))
             finally:
@@ -264,6 +331,19 @@ class ProcessHandle:
             if self._live_processes():
                 raise TimeoutError("process_cooperative_timeout")
             self.process.poll()
+
+    def _observe_snapshot(self, budget: ShutdownBudget) -> None:
+        watch = self.snapshot_watch
+        if not watch:
+            return
+        record = watch.read()
+        if record and record.get("state") != "pending":
+            self.snapshot_watch = None
+            budget.finish_snapshot(WORKER_SHUTDOWN_SECONDS + 2)
+            return
+        if not watch.observe(record):
+            return
+        budget.renew_until(time.monotonic() + (IDLE_LIMITS[-1] + SUPERVISOR_GRACE))
 
     async def force_close(self, budget: ShutdownBudget) -> None:
         """Terminate a verified tree once within the supervisor's recovery window."""
@@ -350,7 +430,14 @@ class LauncherSupervisor:
             self.shutdown_event.set()
         if self.shutdown_deadline is None:
             self.shutdown_deadline = ShutdownBudget.start(stop_seconds("worker"))
+            self.shutdown_deadline.renewable = restarting
             self._force_budget = None
+        elif not restarting and self.shutdown_deadline.renewable:
+            self.shutdown_deadline.renewable = False
+            self.shutdown_deadline.deadline = min(
+                self.shutdown_deadline.deadline,
+                time.monotonic() + stop_seconds("worker"),
+            )
 
     async def start_process(
         self,
@@ -404,13 +491,27 @@ class LauncherSupervisor:
         handle = self._handles.get(process.pid)
         if handle is None:
             handle = self.attach("worker", process)
+        if not allow_force and handle.role == "worker" and not handle.snapshot_watch:
+            from zhenxun.services.migration import state
+
+            record = state.load() or {}
+            if (
+                record.get("state") == "pending"
+                and (record.get("previous_worker") or {}).get("startup_id")
+                == handle.startup_id
+            ):
+                handle.snapshot_watch = MigrationWatch(
+                    record, handle.startup_id, ("snapshot",)
+                )
         parent = current_budget.get()
         budget = self.shutdown_deadline or ShutdownBudget.start(
             stop_seconds(handle.role)
         )
+        if self.shutdown_deadline is None:
+            budget.renewable = handle.snapshot_watch is not None
         if parent is not None:
             budget = ShutdownBudget(
-                min(budget.deadline, parent.deadline), parent=parent
+                budget.deadline, parent=parent, renewable=budget.renewable
             )
         token = current_budget.set(budget)
         try:
@@ -423,7 +524,9 @@ class LauncherSupervisor:
                     {"stage": "cooperative_stop", "error_code": str(error)}
                 )
             if handle._live_processes():
-                if not allow_force:
+                if not allow_force or (
+                    handle.snapshot_watch and self.shutdown_signal is None
+                ):
                     raise TimeoutError("process_cooperative_timeout")
                 if self.shutdown_deadline is not None:
                     if self._force_budget is None:
@@ -496,6 +599,14 @@ class LauncherSupervisor:
             handle.exit_reason = reason
             if self._role_pids.get(handle.role) == process.pid:
                 self._role_pids.pop(handle.role, None)
+
+    def worker_startup_id(self, process: subprocess.Popen) -> str | None:
+        handle = self._handles.get(process.pid)
+        return (
+            handle.startup_id
+            if handle and handle.process is process and handle.role == "worker"
+            else None
+        )
 
     def bind_worker_runtime(
         self, process: subprocess.Popen[Any], status: dict[str, Any]

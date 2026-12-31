@@ -31,7 +31,12 @@ from zhenxun.services.ai.run.dsh import (
     DshSettings,
     content_blocks,
 )
-from zhenxun.services.ai.run.dsh_session import BindingConflict, DshBindings, view
+from zhenxun.services.ai.run.dsh_session import (
+    BindingConflict,
+    DshBindings,
+    unsent_interjection,
+    view,
+)
 from zhenxun.services.ai.run.models import AgentRunResult
 from zhenxun.services.ai.run.session import session_manager
 from zhenxun.services.ai.utils.runtime import PermissionUtils
@@ -67,6 +72,7 @@ def dsh_reusable(
     suppressed: bool,
     *,
     blocked: bool = False,
+    has_tools: bool = False,
 ) -> bool:
     """判断本轮 DSH 会话是否可安全沿用
 
@@ -77,13 +83,13 @@ def dsh_reusable(
         raw: 执行端返回的原始文本
         suppressed: 答复已由工具发出，收尾文本未转发
         blocked: 安全过滤是否拦截或改写了敏感内容
+        has_tools: 本轮是否涉及工具操作
 
     返回:
         bool: 是否沿用原会话
     """
     from ._reply import parse_silent
 
-    del text
     status, attachment = delivery.get("status"), delivery.get("attachment")
     if blocked or delivery.get("operation_uncertain") or delivery.get("tool_uncertain"):
         return False
@@ -110,12 +116,16 @@ def dsh_reusable(
     if suppressed:
         return status in {"sent", "partial"}
     if status == "skipped" and not attachment:
-        return parse_silent(raw) is None
+        return parse_silent(raw) is None or (
+            not has_tools and bool(text) and unsent_interjection(delivery)
+        )
     return status in {"sent", "failed", "partial"}
 
 
 def delivery_receipt(delivery, tools, suppressed=False, *, interrupted=False):
     """仅用平台收据描述上一轮，绝不回注模型未投递的草稿。"""
+    if not interrupted and not tools and unsent_interjection(delivery):
+        return "上轮主动插话已让位，草稿未发送，不要引用或补发。"
     status = delivery.get("status")
     attachment = (delivery.get("attachment") or {}).get("status")
     if not (
@@ -946,13 +956,15 @@ async def _run_dsh(
                     and parse_silent(text)
                 )
                 context.run.operations["dsh"]["final_text_suppressed"] = suppressed
+                tools = context.run.operations.get("dsh_tools")
                 reusable = dsh_reusable(
                     result.outcome,
                     delivery,
                     text,
                     raw,
                     suppressed,
-                    blocked=blocked,
+                    blocked=blocked or bool(context.state.get("_output_filtered")),
+                    has_tools=bool(tools),
                 )
                 # 原生历史未经本体打码；只允许显式从可见历史恢复，不能直接续接。
                 quarantine = None if reusable else "delivery_or_filter_changed"
@@ -967,10 +979,11 @@ async def _run_dsh(
                     inflight=None,
                     quarantined=quarantine,
                     delivery_uncertain=bool(delivery.get("uncertain"))
-                    or delivery.get("status") != "sent",
-                    delivery_receipt=delivery_receipt(
-                        delivery, context.run.operations.get("dsh_tools"), suppressed
-                    )
+                    or (
+                        delivery.get("status") != "sent"
+                        and not unsent_interjection(delivery)
+                    ),
+                    delivery_receipt=delivery_receipt(delivery, tools, suppressed)
                     if reusable
                     else None,
                     applied_persona=stamp,

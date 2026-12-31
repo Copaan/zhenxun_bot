@@ -1937,6 +1937,10 @@ class DshRuntime:
                 return None
             turn.terminal_received = True
             reason = data.get("reason") or {}
+            if retry := turn.context.run.operations.get("dsh", {}).get("retry"):
+                retry["state"] = (
+                    "completed" if reason.get("kind") == "completed" else "ended"
+                )
             error = reason.get("error")
             if not isinstance(error, dict):
                 error = {}

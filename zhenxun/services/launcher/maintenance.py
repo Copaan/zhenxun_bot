@@ -13,7 +13,9 @@ import time
 from typing import Any
 import uuid
 
+from zhenxun.services.lifecycle.deadline import ProgressWindow
 from zhenxun.utils.atomic_json import (
+    AtomicJsonLockTimeout,
     mutate_json_locked,
     read_json_locked,
     write_json_locked,
@@ -34,11 +36,46 @@ class MaintenanceTimeout(TimeoutError):
     code = "dependency_maintenance_timeout"
 
 
-def _claim_preparation(path: Path, startup_id: str, decision: str) -> bool:
+def report_install_progress(count: int) -> None:
+    """在本轮维护回执内发布已安装包数，重试同一批不累计。"""
+    if os.getenv("ZHENXUN_MAINTENANCE_GUARDED") != "1":
+        return
+    path = Path(os.environ["ZHENXUN_MAINTENANCE_RESULT_PATH"])
+    startup_id = os.environ["ZHENXUN_MAINTENANCE_STARTUP_ID"]
+
+    def advance(record):
+        if (
+            record.get("startup_id") != startup_id
+            or record.get("phase") != "preparing"
+            or record.get("installed", 0) >= count
+        ):
+            return False
+        record["installed"] = count
+        return True
+
+    try:
+        mutate_json_locked(path, {}, advance, timeout=0.2, strict=True, write_if=bool)
+    except AtomicJsonLockTimeout:
+        # 仅跳过本次采样，进入提交前仍须成功取得回执锁。
+        return
+
+
+def _observe_install(window: ProgressWindow, record: dict) -> bool:
+    count = record.get("installed")
+    if record.get("phase") != "preparing" or not isinstance(count, int) or count <= 0:
+        return False
+    return window.advance(("install", record.get("startup_id")), (0, 0, count))
+
+
+def _claim_preparation(
+    path: Path, startup_id: str, decision: str, window: ProgressWindow | None = None
+) -> bool:
     """维护进程提交与 launcher 超时中止互斥，复用本轮维护回执。"""
 
     def claim(record: dict) -> bool:
         if record.get("startup_id") != startup_id or record.get("phase") != "preparing":
+            return False
+        if window and _observe_install(window, record):
             return False
         record["phase"] = decision
         return True
@@ -185,7 +222,17 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
     if label:
         launcher_log(f"{label}：启动维护进程")
     path = Path("data/runtime/launcher-maintenance-result-v1.json").resolve()
+    watch = None
+    if action == "restore-apply":
+        from zhenxun.services.migration import state
+
+        from .supervisor import MigrationWatch
+
+        if record := state.load():
+            watch = MigrationWatch(record, startup_id, ("maintenance",))
     timeout = _PREPARE_TIMEOUTS.get(action)
+    window = ProgressWindow(("install", startup_id))
+    next_sample = started + 2
     if timeout:
         write_json_locked(path, {"startup_id": startup_id, "phase": "preparing"})
     process = await launcher_supervisor.start_process(
@@ -211,21 +258,32 @@ async def run(action: str, paths: list[str] | None = None) -> bool:
             if launcher_supervisor.shutdown_deadline is not None:
                 raise asyncio.CancelledError("maintenance_interrupted")
             now = time.monotonic()
-            if timeout and now - started >= timeout:
+            if timeout and now >= next_sample:
                 try:
-                    abort = _claim_preparation(path, startup_id, "timed_out")
+                    _observe_install(window, read_json_locked(path, {}, strict=True))
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                next_sample = now + 2
+            if timeout and window.idle >= timeout:
+                try:
+                    abort = _claim_preparation(path, startup_id, "timed_out", window)
+                    if not abort and window.idle < timeout:
+                        continue
                 except (OSError, RuntimeError, ValueError):
                     abort = False
                 if abort:
                     launcher_log(
-                        f"{label or action}：准备超过 {timeout} 秒，停止维护进程"
+                        f"{label or action}：准备 {timeout} 秒无进展，停止维护进程"
                     )
                     raise MaintenanceTimeout(MaintenanceTimeout.code)
                 launcher_log(
                     f"{label or action}：已超时，无法确认可安全中止，等待事务收尾"
                 )
                 timeout = None
-            if now >= next_notice:
+            if now >= next_notice and watch:
+                watch.observe(watch.read())
+                next_notice = now + 1
+            elif now >= next_notice:
                 launcher_log(
                     f"{label or action}：等待维护进程，已耗时 {now - started:.0f} 秒"
                 )

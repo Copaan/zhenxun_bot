@@ -30,6 +30,7 @@ from zhenxun.services.message_load import signal_sqlite_damage, sqlite_damage
 from zhenxun.services.sqlite_health import is_corruption
 
 from . import data, deps, policy
+from . import progress as activity
 from .paths import io_path, is_link, local_state
 
 FORMAT = 2
@@ -340,14 +341,23 @@ def _write(
     skipped = []
     members = {}
     root = io_path(root.resolve())
-    total, done = sum(size for _, size in files), 0
+    exports = [(path, path.stat().st_size) for path in sorted(database.iterdir())]
+    total = sum(size for _, size in exports) + sum(size for _, size in files)
+    done = 0
     with _open(destination, "w", password) as archive:
 
-        def copy_member(path: Path, name: str, *, optional: bool = False):
+        def copy_member(
+            path: Path, name: str, expected: int, *, optional: bool = False
+        ):
+            nonlocal done, total
+            table = "" if optional else path.name
             try:
                 source = path.open("rb")
             except OSError:
                 if optional:
+                    total -= expected
+                    if progress:
+                        progress("files", done, total, table)
                     return False
                 raise
             with source:
@@ -360,20 +370,28 @@ def _write(
                         output.write(chunk)
                         digest.update(chunk)
                         size += len(chunk)
+                        activity.check_stop()
+                        done += len(chunk)
+                        if progress:
+                            progress(
+                                "files", done, total + max(0, size - expected), table
+                            )
                 members[name] = {"bytes": size, "sha256": digest.hexdigest()}
+                total += size - expected
+                if progress and (not size or size < expected):
+                    progress("files", done, total, table)
             return True
 
-        for path in sorted(database.iterdir()):
-            copy_member(path, f"database/{path.name}")
+        if progress:
+            progress("files", 0, total, "")
+        for path, size in exports:
+            copy_member(path, f"database/{path.name}", size)
         for relative, size in files:
             path = root / relative
             if not path.resolve().is_relative_to(root) or is_link(path):
                 raise BackupError(f"备份文件越出项目目录: {relative}")
-            if not copy_member(path, f"files/{relative}", optional=True):
+            if not copy_member(path, f"files/{relative}", size, optional=True):
                 skipped.append(relative)
-            done += size
-            if progress:
-                progress("files", done, total, "")
         payload = json.dumps(dependencies, ensure_ascii=False).encode("utf-8")
         archive.writestr(DEPENDENCIES, payload)
         members[DEPENDENCIES] = {
@@ -470,7 +488,7 @@ async def export_backup(
             "excluded_paths": excluded_paths,
             "source_identity": tables.get("source_identity"),
         }
-        await asyncio.to_thread(
+        await activity.blocking(
             _write, part, root, work, files, manifest, dependencies, password, progress
         )
         part.replace(destination)
@@ -606,7 +624,11 @@ def read_manifest(
             manifest["database"]["tables"] = {
                 name: table["rows"] for name, table in tables.items()
             }
-            missing = preflight.missing_plugin_tables(tables, set(tables))
+            missing, deferred = preflight.plugin_table_scope(tables, set(tables))
+            manifest["deferred_plugins"] = [
+                {"plugin": plugin, "tables": names}
+                for plugin, names in deferred.items()
+            ]
             entries = set(archive.namelist()) - set(manifest["unrestorable_files"])
             manifest["missing_plugins"] = [
                 {
@@ -711,10 +733,20 @@ def extract(
                         output = None
                 with destination as file, archive.open(info) as source:
                     digest = hashlib.sha256()
+                    extracted = 0
                     while chunk := source.read(1024 * 1024):
                         if file is not None:
                             file.write(chunk)
                         digest.update(chunk)
+                        extracted += len(chunk)
+                        activity.report(
+                            "解包",
+                            info.filename,
+                            extracted,
+                            "bytes",
+                            safe=True,
+                            total=info.file_size,
+                        )
                 expected = (manifest.get("members") or {}).get(info.filename)
                 if expected and digest.hexdigest() != expected["sha256"]:
                     raise BackupError(f"备份包文件校验失败: {info.filename}")

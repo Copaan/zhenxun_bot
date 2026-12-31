@@ -115,6 +115,22 @@ def workspace_key(session_id: str) -> str:
     return hashlib.sha256(session_id.encode()).hexdigest()
 
 
+def unsent_interjection(delivery: dict) -> bool:
+    """只认明确让位且没有发生投递的插话，不从 silent 或空正文推断。"""
+    return bool(
+        (delivery.get("interjection") or {}).get("yield_reason")
+        and delivery.get("status") == "skipped"
+        and delivery.get("reply_kind") == "silent"
+        and delivery.get("attempted") is False
+        and delivery.get("effective_reply") is False
+        and delivery.get("uncertain") is False
+        and delivery.get("operation_uncertain") is False
+        and delivery.get("tool_uncertain") is False
+        and not delivery.get("attachment")
+        and not delivery.get("tool_delivery_failure")
+    )
+
+
 def view(binding: AIDshBinding) -> dict:
     """把绑定换算为运行期使用的字典
 

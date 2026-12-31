@@ -142,7 +142,13 @@ class Launcher:
             launcher_log("applying backup restore before starting worker")
             await run_maintenance("restore-apply")
             after = restore_tasks.load()
-            if after == before:
+            if after == before or (
+                before
+                and after
+                and before["operation_id"] == after["operation_id"]
+                and before["state"] == after["state"]
+                and needs_apply()
+            ):
                 raise RuntimeError("migration_maintenance_no_progress")
 
     async def wait_restore_import(self, worker: subprocess.Popen) -> None:
@@ -150,13 +156,35 @@ class Launcher:
 
         worker 进入 setup / 管理模式时不会导入，此时不再等待
         """
-        from zhenxun.services.migration.restore import importing
+        from zhenxun.services.migration import state
 
-        if importing():
-            launcher_log("waiting for worker to import restored data")
-        while True:
-            if not importing() or worker.poll() is not None or self.stopping:
+        from .supervisor import MigrationWatch
+
+        startup_id = launcher_supervisor.worker_startup_id(worker)
+        watch = None
+        while worker.poll() is None and not self.stopping:
+            record = state.load() or {}
+            if record.get("state") not in {
+                "importing",
+                "rollback_import",
+                "verifying",
+                "rollback_verifying",
+            }:
                 break
+            if not startup_id or record.get("expected_worker_startup_id") != startup_id:
+                raise RuntimeError("migration_worker_identity_changed")
+            if (
+                record["state"] in {"verifying", "rollback_verifying"}
+                and (record.get("verification") or {}).get("startup_id") == startup_id
+            ):
+                break
+            if watch is None:
+                launcher_log("waiting for worker to import or verify restored data")
+                watch = MigrationWatch(record, startup_id, ("schema", "importing"))
+            elif record["operation_id"] != watch.window.identity[0]:
+                raise RuntimeError("migration_worker_task_changed")
+            else:
+                watch.observe(record)
             status = await asyncio.to_thread(
                 sidecars.read_worker_status,
                 self.qq_settings,
@@ -194,6 +222,7 @@ class Launcher:
         )
         from zhenxun.services.migration import restore
         from zhenxun.services.migration import state as restore_tasks
+        from zhenxun.services.migration.progress import blocking
 
         pending = restore_tasks.load()
         scope = (
@@ -222,7 +251,9 @@ class Launcher:
                     restore.dependency_ready(pending)
                 except Exception as error:
                     restore_tasks.save(pending, state="failed_import", error=str(error))
-                    restore.rollback_after_stop(pending)
+                    await blocking(
+                        restore.rollback_after_stop, pending, stop_on_cancel=False
+                    )
         await self.apply_restore()
         qq = self.qq_settings = load_qq_launcher_settings(self.cwd)
         tls = self.webui_tls = load_webui_tls_settings(self.cwd)
@@ -312,6 +343,7 @@ class Launcher:
         scheme = self.webui_tls.scheme
         from zhenxun.services.migration import restore
         from zhenxun.services.migration import state as restore_tasks
+        from zhenxun.services.migration.progress import blocking
 
         pending = restore_tasks.load()
         if pending and pending["state"] in {
@@ -360,10 +392,14 @@ class Launcher:
                             rollback_error="rollback_worker_verification_failed",
                         )
                     else:
-                        restore.rollback_after_stop(pending)
+                        await blocking(
+                            restore.rollback_after_stop, pending, stop_on_cancel=False
+                        )
                 return False
             with restore_tasks.owned(pending):
-                committed = await asyncio.to_thread(restore.commit_verified)
+                committed = await blocking(
+                    restore.commit_verified, stop_on_cancel=False
+                )
             if not committed:
                 await launcher_supervisor.stop_process(worker, allow_force=True)
                 self.worker = None
@@ -376,13 +412,15 @@ class Launcher:
                 pending = current
                 with restore_tasks.owned(pending):
                     restore_tasks.save(pending, error="migration_canceled")
-                    restore.rollback_after_stop(pending)
+                    await blocking(
+                        restore.rollback_after_stop, pending, stop_on_cancel=False
+                    )
                 return False
             self.transactions.verify_nonebot = False
             self.transactions.verify_source = False
         elif pending and pending["state"] == "recovery_required":
             launcher_log(
-                "迁移回滚尚未确认，保留管理服务。请在 WebUI 备份恢复中核对失败原因，"
+                "迁移回滚尚未确认，保留管理服务。请在 WebUI「备份与迁移」检查回滚条件，"
                 "不要删除任务记录或回滚文件。"
                 "文件冲突可停机后执行 uv run zx recover-restore 检查。"
             )
@@ -562,6 +600,8 @@ class Launcher:
             await self.prepare_round()
             worker = self.worker = await self.spawn_worker()
             await self.wait_restore_import(worker)
+            if self.stopping:
+                raise self.stop_exit()
             if not await self.verify_worker(worker):
                 continue
             if self.builtin_ingress and self.ingress is None:

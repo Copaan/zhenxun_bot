@@ -19,6 +19,12 @@ import urllib.error
 from urllib.parse import urlsplit
 import uuid
 
+from zhenxun.services.lifecycle.deadline import (
+    IDLE_LIMITS,
+    SUPERVISOR_GRACE,
+    ProgressWindow,
+)
+
 from .supervisor import launcher_log, launcher_supervisor
 
 WORKER_READY_TIMEOUT = 120.0
@@ -193,6 +199,7 @@ async def wait_worker_ready(
     """
     # 事务验证还需等待插件初始化和 warmup，普通入口就绪探测不变。
     deadline = time.monotonic() + WORKER_READY_TIMEOUT + (60 if require_warmup else 0)
+    window = None
     while time.monotonic() < deadline:
         if launcher_supervisor.shutdown_deadline is not None:
             return False
@@ -225,6 +232,27 @@ async def wait_worker_ready(
                 and runtime.get("state") == "failed"
                 and runtime.get("error_code") == "migration_recovery_required"
             )
+        if bound and status and require_warmup:
+            identity = (str(status.get("startup_id")), str(status.get("boot_id")))
+            if window is None:
+                window = ProgressWindow(identity)
+            stages = status.get("stages") or {}
+            phase = sum(
+                (stages.get(name) or {}).get("state") in {"running", "completed"}
+                for name in ("management", "runtime", "warmup")
+            )
+            completed = status.get("completed_components", 0)
+            if (
+                type(completed) is int
+                and (phase or completed)
+                and window.advance(identity, (phase, completed, 0))
+            ):
+                # 最长的单次受管预热允许 300 秒，另留一次探测余量。
+                deadline = max(
+                    deadline, time.monotonic() + IDLE_LIMITS[-1] + SUPERVISOR_GRACE
+                )
+            if window.notice():
+                launcher_log(f"启动验证已等待 {window.idle:.0f} 秒未见新阶段或组件完成")
         if bound and status_is_ready(status, require_warmup=require_warmup):
             if require_healthy:
                 stages = status.get("stages") or {}

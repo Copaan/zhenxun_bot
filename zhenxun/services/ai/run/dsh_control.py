@@ -14,7 +14,7 @@ from zhenxun.services.ai.run.dsh_desktop import (
 )
 
 from . import shared_agent
-from .dsh_session import CHAT_PRESET, DshBindings, view
+from .dsh_session import CHAT_PRESET, DshBindings, unsent_interjection, view
 
 STOP_CONFIRMED = frozenset(
     {"confirmed", "foreground_confirmed", "foreground_idle", "target_removed"}
@@ -138,7 +138,7 @@ class DshControl:
         if reason in ("delivery_or_filter_changed", "settlement_unconfirmed"):
             raise DshUnavailable(
                 "上轮投递或过滤结果尚未核对，已暂停并保留原会话。"
-                "请核对运行记录与实际收件情况，无法确认时请手动新建对话，勿重复执行。"
+                "请在 DSH 设置的会话绑定中核对状态与恢复选项，勿重复执行。"
             )
         raise DshUnavailable(
             "上轮操作结果尚未确认，已保留原会话。请核对原任务，勿重复执行。"
@@ -160,6 +160,50 @@ class DshControl:
             or identity != DshControl.home_identity(client)
         ):
             raise DshUnavailable("未能确认原数据目录身份，已保留绑定，请核对目录。")
+
+    @staticmethod
+    async def _verified_yield(item: dict) -> bool:
+        """用最后受理的消息和远端标识核对旧隔离，不能凭空闲或 silent 放行。"""
+        from zhenxun.models.ai_agent_run import AIAgentRun
+
+        accepted = item.get("accepted_input")
+        if not isinstance(accepted, list) or not accepted or not accepted[-1]:
+            return False
+        # 只跨过明确没提交的暂停轮，不能跳过未知结果去匹配更早的插话。
+        recent = await (
+            AIAgentRun.filter(session_id=item["local_id"])
+            .order_by("-id")
+            .limit(16)
+            .only("details", "tools", "source", "status")
+        )
+        for run in recent:
+            dsh = (run.details or {}).get("dsh") or {}
+            if (
+                dsh.get("session_action") != "paused"
+                or dsh.get("submission") != "not_submitted"
+            ):
+                break
+        else:
+            return False
+        if (
+            run.source != "interject"
+            or run.status != "silent"
+            or run.tools
+            or not run.details
+        ):
+            return False
+        delivery = run.details.get("delivery") or {}
+        return (
+            dsh.get("session_id") == item["remote_id"]
+            and dsh.get("transport") == item["transport"]
+            and dsh.get("submission") == "accepted"
+            and dsh.get("result", dsh.get("end_reason")) == "completed"
+            and not dsh.get("result_uncertain")
+            and not dsh.get("bridge_calls")
+            and not run.details.get("dsh_tools")
+            and unsent_interjection(delivery)
+            and str(delivery["interjection"].get("trigger_id")) == accepted[-1]
+        )
 
     @classmethod
     async def actions(cls, settings, item, client):
@@ -198,8 +242,7 @@ class DshControl:
                 return "missing", "远端会话不存在，下次提问将复核后重建", []
         except DshUnavailable as error:
             if (
-                item.get("quarantined") == "output_filtered"
-                and not flight
+                not flight
                 and not item.get("unresolved_run")
                 and not item.get("pending_recovery")
                 and item.get("origin") == "managed"
@@ -207,7 +250,17 @@ class DshControl:
                 and activity
                 in (Foreground.IDLE, Foreground.UNLOADED, Foreground.MISSING)
             ):
-                return "filtered", "上轮输出已过滤，不能续用原生历史。", ["recover"]
+                reason = item.get("quarantined")
+                if reason == "output_filtered":
+                    return "filtered", "上轮输出已过滤，不能续用原生历史。", ["recover"]
+                if reason == "delivery_or_filter_changed" and await cls._verified_yield(
+                    item
+                ):
+                    return (
+                        "yielded",
+                        "上轮插话已让位，未发送，可恢复对话。",
+                        ["recover"],
+                    )
             return "previous_unknown", error.message, ["select"] if agent else []
         return (
             "idle",

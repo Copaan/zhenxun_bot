@@ -20,9 +20,11 @@ import psutil
 
 from zhenxun.services.ai.core.exceptions import (
     AuthenticationException,
+    NetworkTimeoutException,
     QuotaExceededException,
     RateLimitException,
     RunInterrupted,
+    UpstreamServerException,
 )
 from zhenxun.services.ai.llm.health import (
     effective_provider,
@@ -1300,21 +1302,44 @@ class SdkClient:
         key = next((k for k in provider.api_keys if key_id(k) == self._key_id), None)
         if not key:
             return
+        diagnostics = turn.context.run.operations.get("dsh", {})
+        model = (diagnostics.get("model") or {}).get("model") or self._default_model
+        route = scope_id(provider, model)
         if outcome == "completed" and turn.responses:
             health_manager.record_key_success(provider, key)
+            health_manager.record_route_success(route)
             return
         if outcome != "error":
             return
-        info = turn.context.run.operations.get("dsh", {}).get("model_error") or {}
-        status, hint = info.get("status"), info.get("hint")
+        info = diagnostics.get("model_error") or {}
+        status, hint, code = info.get("status"), info.get("hint"), info.get("code")
         if status == 402 or hint == "insufficient_quota":
             error = QuotaExceededException
-        elif status == 429 or info.get("code") == "RATE_LIMIT":
+        elif status == 429 or code == "RATE_LIMIT":
             error = RateLimitException
         elif status == 401 or (
-            info.get("code") == "AUTH" and hint in {"invalid_key", "expired_key"}
+            code == "AUTH" and hint in {"invalid_key", "expired_key"}
         ):
             error = AuthenticationException
+        elif status in {408, 502, 503, 504} or (
+            (not status or status >= 500)
+            and code
+            in {"SERVER", "TIMEOUT", "TRANSPORT", "STREAM_CLOSED", "EMPTY_RESPONSE"}
+        ):
+            # 仅按整轮终态累计线路异常；不将网络抖动记作凭据失效。
+            failure = (
+                NetworkTimeoutException
+                if code == "TIMEOUT"
+                else UpstreamServerException
+            )
+            health_manager.record_route_failure(
+                route,
+                failure("SDK", details={"status_code": status}),
+                get_llm_config().client_settings.route_cooldown,
+            )
+            if not health_manager.route_available(route, reserve=False):
+                self._prefer_next_key(provider, key, diagnostics)
+            return
         else:
             return
         settings = get_llm_config().client_settings
@@ -1330,13 +1355,18 @@ class SdkClient:
             error("SDK", details=details),
             {"rate": settings.rate_limit_cooldown, "quota": settings.quota_cooldown},
         )
-        # 未开启熔断的密钥仍可用，但下一轮有其他可用密钥时先尝试它们。
+        self._prefer_next_key(provider, key, diagnostics)
+
+    def _prefer_next_key(self, provider, key, diagnostics):
+        """只调整下一轮同服务商的首选密钥，不重放当前输入或覆盖更新的选择。"""
         if self._preferred.get(self.mode) == (self.route_id, self._key_id):
             available = health_manager.available_keys(provider, set())
             if available:
                 index = available.index(key) + 1 if key in available else 0
                 other = available[index % len(available)]
                 self._preferred[self.mode] = (self.route_id, key_id(other))
+                if other != key:
+                    diagnostics["key_reselected"] = True
 
     def check_target(self, settings, binding):
         """宿主代次不随 AI 配置热更新变化，提交和重试时复核实际授权。"""

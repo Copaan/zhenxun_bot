@@ -202,6 +202,7 @@ _PUBLIC_STARTUP_KEYS = (
     "accepts_bot_events",
     "failure_terminal",
     "transaction_verification_pending",
+    "completed_components",
 )
 
 

@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import shutil
 import time
-from urllib.parse import urlsplit, urlunsplit
 import zipfile
 
 from . import policy
+from . import progress as activity
 from . import state as tasks
 from .paths import io_path
 
@@ -89,16 +90,6 @@ def _save(request: dict, **changes) -> dict:
         _gate_checked = 0.0
 
 
-def _mask(url: str | None) -> str | None:
-    if not url:
-        return url
-    parts = urlsplit(url)
-    if not parts.password:
-        return url
-    host = parts.netloc.rsplit("@", 1)[1]
-    return urlunsplit(parts._replace(netloc=f"{parts.username}:***@{host}"))
-
-
 def _current_db_url() -> str:
     from zhenxun.configs.config import BotConfig
 
@@ -109,12 +100,16 @@ def _message(error: BaseException) -> str:
     code = getattr(error, "code", None)
     from zhenxun.services.nonebot_store.dependencies import safe_process_error
 
-    text = safe_process_error(str(error))
+    text = safe_process_error(str(error)) or (
+        "操作被取消"
+        if isinstance(error, asyncio.CancelledError)
+        else type(error).__name__
+    )
     return f"{code}: {text}" if code and not text.startswith(code) else text
 
 
 def status(operation_id: str | None = None) -> dict:
-    """当前或最近一次恢复 / 切换的状态，数据库密码已隐藏
+    """当前或最近一次恢复 / 切换的状态，不返回数据库连接信息
 
     恢复写入了依赖层事务时，dependencies.layer 为该事务的应用结果。
 
@@ -131,6 +126,7 @@ def status(operation_id: str | None = None) -> dict:
         return {"state": "idle"}
     report = request.get("dependencies") or {}
     remaining = _supplement_items(request)
+    engine = (request.get("target_identity") or {}).get("engine")
     if report.get("revision"):
         request["dependencies"] = {
             **report,
@@ -168,10 +164,11 @@ def status(operation_id: str | None = None) -> dict:
                 "cleanup_error",
                 "verification_confirmed",
                 "rollback_confirmed",
-                "progress",
                 "commit_decision",
                 "cancel_requested",
                 "rollback_components",
+                "recovery_archive",
+                "recovery_notice",
                 "recovery_reason",
                 "preparation",
                 "original_modified",
@@ -193,8 +190,12 @@ def status(operation_id: str | None = None) -> dict:
         "cancel_requested": tasks.cancellation_requested(request)
         if request.get("record_version") == 2
         else False,
-        "db_url": _mask(request.get("db_url")),
-        "previous_db_url": _mask(request.get("previous_db_url")),
+        **activity.public_status(request),
+        # 旧版界面把 db_url 直接拼在“已切换到”后，只保留展示名。
+        "db_url": {"sqlite": "SQLite", "postgres": "PostgreSQL", "mysql": "MySQL"}.get(
+            engine, "目标数据库"
+        ),
+        "recovery_pending": _recovery_pending(request),
         "backup_available": bool(request.get("target_native_backup")),
         "backup_engine": (request.get("target_native_backup") or {}).get("engine"),
     }
@@ -213,13 +214,16 @@ def dismiss() -> None:
             write_json_locked(REQUEST, None)
 
 
-def needs_apply() -> bool:
-    """启动器是否需要在启动 worker 前执行恢复步骤"""
-    request = _load()
-    return bool(
-        request
-        and request.get("record_version") == 2
-        and request["state"]
+def _recovery_pending(request: dict) -> bool:
+    return request["state"] == "recovery_required" and bool(
+        request.get("recovery_confirmation")
+    )
+
+
+def _applicable(request: dict) -> bool:
+    return request.get("record_version") == 2 and (
+        _recovery_pending(request)
+        or request["state"]
         in {
             "pending",
             "snapshot_ready",
@@ -231,10 +235,10 @@ def needs_apply() -> bool:
     )
 
 
-def importing() -> bool:
-    """worker 是否正在导入恢复数据"""
+def needs_apply() -> bool:
+    """启动器是否需要在启动 worker 前执行恢复步骤"""
     request = _load()
-    return bool(request and request["state"] in {"importing", "rollback_import"})
+    return bool(request and _applicable(request))
 
 
 def inspect(path: Path, password: str | None = None) -> dict:
@@ -751,8 +755,8 @@ async def _require_empty(db_url: str, request: dict | None = None) -> dict:
                     )
             identity = await data_guard.identity(db)
             if request is not None:
-                snapshot = _native_snapshot(
-                    identity, _paths(request)[1] / "target.sqlite3"
+                snapshot = await activity.blocking(
+                    _native_snapshot, identity, _paths(request)[1] / "target.sqlite3"
                 )
                 _save(request, target_sqlite_snapshot=snapshot)
             return identity
@@ -824,6 +828,9 @@ async def final_snapshot() -> None:
 
     from . import data, data_guard
 
+    previous = (request.get("previous_worker") or {}).get("startup_id")
+    if previous and previous != os.environ.get("ZHENXUN_WORKER_STARTUP_ID"):
+        raise RestoreError("migration_worker_identity_changed")
     with tasks.owned(request):
         try:
             lifecycle = lifecycle_kernel.status()
@@ -848,29 +855,41 @@ async def final_snapshot() -> None:
             ]
             if unsafe:
                 raise RestoreError("migration_shutdown_unconfirmed:" + ",".join(unsafe))
-            client = Tortoise.get_connection("default")
-            package, rollback = _paths(request)
-            snapshot = rollback / "database"
-            async with data_guard.import_transaction(client) as db:
-                await data_guard.lock_tables(
-                    db, data._models(), await data_guard.foreign_keys(db)
+            with activity.tracking(request, "snapshot"):
+                client = Tortoise.get_connection("default")
+                package, rollback = _paths(request)
+                snapshot = rollback / "database"
+                async with data_guard.import_transaction(client) as db:
+                    await data_guard.lock_tables(
+                        db, data._models(), await data_guard.foreign_keys(db)
+                    )
+                    revision = {}
+                    await data.export_data(
+                        snapshot,
+                        client,
+                        transaction=db,
+                        revisions=revision,
+                        progress=lambda table, count: activity.report(
+                            "导出", table, count, safe=True
+                        ),
+                    )
+                    identity = await data_guard.identity(db)
+                    sqlite_snapshot = await activity.blocking(
+                        _native_snapshot, identity, rollback / "main.sqlite3"
+                    )
+                if request["kind"] == "switch":
+                    await activity.blocking(
+                        _copy_snapshot, snapshot, package / "database"
+                    )
+                activity.protect("快照核验完成")
+                _save(
+                    request,
+                    state="snapshot_ready",
+                    snapshot_identity=identity,
+                    snapshot_revision=revision,
+                    snapshot_worker=_worker_identity(),
+                    sqlite_snapshot=sqlite_snapshot,
                 )
-                manifest = await data.export_data(snapshot, client, transaction=db)
-                identity = await data_guard.identity(db)
-                sqlite_snapshot = _native_snapshot(identity, rollback / "main.sqlite3")
-                revision = await data.database_revision(db, manifest["tables"])
-            if request["kind"] == "switch":
-                await asyncio.to_thread(
-                    shutil.copytree, snapshot, package / "database", dirs_exist_ok=True
-                )
-            _save(
-                request,
-                state="snapshot_ready",
-                snapshot_identity=identity,
-                snapshot_revision=revision,
-                snapshot_worker=_worker_identity(),
-                sqlite_snapshot=sqlite_snapshot,
-            )
         except BaseException as error:
             _save(
                 request,
@@ -887,6 +906,24 @@ async def final_snapshot() -> None:
             raise
 
 
+def _copy_snapshot(snapshot: Path, destination: Path) -> None:
+    """按实际导出大小复核空间，候选和回滚材料不可共享可写文件。"""
+    from .preflight import SpaceBudget
+
+    space = SpaceBudget()
+    for item in snapshot.rglob("*"):
+        if item.is_file():
+            target = destination / item.relative_to(snapshot)
+            existing = target.stat().st_size if target.is_file() else 0
+            space.add(
+                target.parent, "切库副本", required=item.stat().st_size - existing
+            )
+    space.check("migration_staging_space_insufficient")
+    shutil.copytree(
+        snapshot, destination, dirs_exist_ok=True, copy_function=activity.copy_file
+    )
+
+
 def _native_snapshot(identity: dict, destination: Path) -> dict | None:
     """在父连接持有写入保护期间备份 SQLite，快照不与逻辑导出错位"""
     if identity["engine"] != "sqlite" or identity["file"] == ":memory:":
@@ -897,13 +934,19 @@ def _native_snapshot(identity: dict, destination: Path) -> dict | None:
     from zhenxun.services.sqlite_health import verify_integrity
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        closing(sqlite3.connect(identity["file"], timeout=3)) as source,
-        closing(sqlite3.connect(destination)) as target,
-    ):
-        source.backup(target)
-        verify_integrity(target)
-        fingerprint = tasks.sqlite_fingerprint(target)
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir=destination.parent, prefix=".snapshot-") as directory:
+        partial = Path(directory) / destination.name
+        with (
+            closing(sqlite3.connect(identity["file"], timeout=3)) as source,
+            closing(sqlite3.connect(partial)) as target,
+        ):
+            activity.sqlite_backup(source, target, partial)
+            verify_integrity(target)
+            fingerprint = tasks.sqlite_fingerprint(target)
+        activity.check_stop()
+        partial.replace(destination)
     return {
         "file": identity["file"],
         "backup": str(destination),
@@ -969,7 +1012,6 @@ def _write_files(request: dict, root: Path, files: tasks.Files) -> None:
     }
     source = io_path(package / "files")
     scope = policy.Choices(request)
-    progress = tasks.progress_writer(request, "applying")
     count = 0
     if source.is_dir():
         for path in sorted(source.rglob("*")):
@@ -988,7 +1030,13 @@ def _write_files(request: dict, root: Path, files: tasks.Files) -> None:
             files.write(relative, candidate, create_only=bool(scope.supplement))
             count += 1
             if "file_counts" in request:
-                progress(relative, count, sum(request["file_counts"].values()))
+                activity.report(
+                    "应用文件",
+                    relative,
+                    count,
+                    "files",
+                    total=sum(request["file_counts"].values()),
+                )
     if scope.supplement:
         return
     if "plugins" in request["categories"]:
@@ -1143,16 +1191,12 @@ def _orm_scope():
 
 def apply_pending(root: Path | None = None) -> bool:
     request = _load()
-    if request is None or request["state"] not in {
-        "pending",
-        "snapshot_ready",
-        "applying",
-        "failed_import",
-        "committing",
-        "rollback_target",
-    }:
+    if request is None or not _applicable(request):
         return False
-    with tasks.owned(request), _orm_scope():
+    if _recovery_pending(request):
+        _consume_recovery(request)
+        return True
+    with tasks.owned(request), _orm_scope(), activity.tracking(request, "maintenance"):
         if request["state"] == "rollback_target":
             asyncio.run(_rollback_target(request))
         elif request["state"] == "committing":
@@ -1325,13 +1369,17 @@ def _rollback_fingerprint(request: dict, snapshot: dict) -> str:
     )
 
 
-def recover_restore(*, apply: bool, archive_config: bool) -> str:
-    """在本机独占实例锁时核验并重试中断的文件回滚，默认不变更任务。"""
-    from zhenxun.services.nonebot_store import storage
-
+def _recovery_task() -> dict:
     request = _load()
     if not request or request["state"] != "recovery_required":
         raise RestoreError("没有待处理的迁移回滚任务")
+    return request
+
+
+def _review_recovery(request: dict) -> tuple[tasks.Files, dict, str]:
+    """共用只读核验；确认绑定任务、文件日志、冲突内容和数据库回滚点。"""
+    from zhenxun.services.nonebot_store import storage
+
     owner = tasks.mutation.mutation_owner() or {}
     components = request.get("rollback_components") or {}
     if (
@@ -1366,6 +1414,7 @@ def recover_restore(*, apply: bool, archive_config: bool) -> str:
     original = request["rollback_error"].split(":", 1)[1]
     if original not in journal["files"]:
         raise RestoreError("文件冲突与回滚日志不一致")
+    snapshot = None
     if request.get("schema_started") or request.get("import_started"):
         snapshot = request.get("target_sqlite_snapshot")
         identity = request.get("target_identity") or {}
@@ -1383,14 +1432,116 @@ def recover_restore(*, apply: bool, archive_config: bool) -> str:
             backup_root=rollback,
             check_only=True,
         )
-    allowed = {"data/config.yaml", "data/configs/plugins2config.yaml"}
     if any(
-        not digest or path not in allowed or files.target(path) != files.root / path
+        not digest
+        or path not in tasks.STARTUP_CONFIGS
+        or files.target(path) != files.root / path
         for path, digest in conflicts.items()
     ):
         raise RestoreError(
             "存在不能自动处理的文件冲突，请人工核对：" + "、".join(conflicts)
         )
+    evidence = [
+        request["operation_id"],
+        journal,
+        conflicts,
+        snapshot,
+        _rollback_fingerprint(request, snapshot) if snapshot else None,
+        request.get("rollback_error"),
+        request.get("rollback_components"),
+    ]
+    digest = sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    return files, conflicts, digest
+
+
+def _recovery_failure(error: Exception) -> str:
+    """管理面只返回可操作的提示，不传递本地路径、连接串和异常原文。"""
+    reason = str(error).split(":", 1)[0]
+    if reason.startswith("migration_sqlite_") or reason.startswith("目标 SQLite"):
+        return "SQLite 回滚点缺失、身份不符或数据已变化，请保留数据库和快照人工核对。"
+    if reason.startswith(("migration_file_", "存在不能自动处理的文件冲突")):
+        return "文件日志、原文件备份或非配置文件存在异常，不能自动覆盖，请人工核对。"
+    if reason in {"migration_record_changed", "没有待处理的迁移回滚任务"}:
+        return "任务或文件已变化，请刷新后重新检查。"
+    return "无法确认回滚条件，请保留任务目录和原备份，人工核对导入、依赖和文件记录。"
+
+
+def review_recovery() -> dict:
+    """向管理员提供可确认的只读检查结果。"""
+    try:
+        request = _recovery_task()
+        if _recovery_pending(request):
+            raise RestoreError("migration_record_changed")
+        _, conflicts, digest = _review_recovery(request)
+        return {
+            "operation_id": request["operation_id"],
+            "revision": request["revision"],
+            "digest": digest,
+            "conflicts": sorted(conflicts),
+            "sqlite": bool(
+                request.get("schema_started") or request.get("import_started")
+            ),
+            "managed": bool(os.environ.get("ZHENXUN_LAUNCHER_PID")),
+        }
+    except Exception as error:
+        raise RestoreError(_recovery_failure(error)) from error
+
+
+async def request_recovery(operation_id: str, revision: int, digest: str) -> None:
+    """仅登记一次停机回滚意向，保留业务阻塞和原任务归属。"""
+    if not os.environ.get("ZHENXUN_LAUNCHER_PID"):
+        raise RestoreError("当前不是 Launcher 托管模式，请停机后使用本机命令。")
+    try:
+        request = _recovery_task()
+        if (
+            request.get("operation_id") != operation_id
+            or request.get("revision") != revision
+            or _recovery_pending(request)
+        ):
+            raise RestoreError("migration_record_changed")
+        _, _, current = await asyncio.to_thread(_review_recovery, request)
+        if current != digest:
+            raise RestoreError("migration_record_changed")
+        _save(
+            request,
+            recovery_confirmation=digest,
+            recovery_notice=None,
+            restart_info=None,
+        )
+    except Exception as error:
+        raise RestoreError(_recovery_failure(error)) from error
+    accepted = False
+    try:
+        accepted, _ = await _restart()
+    except Exception as error:
+        raise RestoreError("重启调度失败，请检查启动器后重试。") from error
+    finally:
+        if not accepted:
+            _save(request, recovery_confirmation=None)
+    if not accepted:
+        raise RestoreError("重启未受理，请检查启动器后重试。")
+
+
+def _consume_recovery(request: dict) -> None:
+    """停机后先消费确认再核验。失败仍启动管理面，不自动重复回滚。"""
+    digest = request["recovery_confirmation"]
+    _save(request, recovery_confirmation=None)
+    try:
+        with tasks.owned(request):
+            files, conflicts, current = _review_recovery(request)
+            if current != digest:
+                raise RestoreError("migration_record_changed")
+            _apply_recovery(request, files, conflicts)
+    except Exception as error:
+        if request["state"] != "recovery_required":
+            raise
+        _save(request, recovery_notice=_recovery_failure(error))
+
+
+def recover_restore(*, apply: bool, archive_config: bool) -> str:
+    """在本机独占实例锁时核验并重试中断的文件回滚，默认不变更任务。"""
+    request = _recovery_task()
+    files, conflicts, _ = _review_recovery(request)
     if not apply:
         return (
             "仅检查，未执行回滚。冲突文件："
@@ -1402,23 +1553,39 @@ def recover_restore(*, apply: bool, archive_config: bool) -> str:
         raise RestoreError(
             "存在配置冲突；请先备份，确认另存并回滚时加 --archive-config"
         )
-    archived = {}
-    message = ""
     with tasks.owned(request):
-        if conflicts:
-            directory = rollback.parent / ("conflicts-" + str(request["revision"]))
-            directory.mkdir(mode=0o700)
-            for relative, digest in conflicts.items():
-                saved = directory / Path(relative).name
-                shutil.copyfile(files.target(relative), saved)
-                if files.digest(saved) != digest:
-                    raise RestoreError("冲突配置另存校验失败")
-                archived[relative] = digest
-            message = f"冲突配置已另存至 {directory}，请妥善保管。"
-        rollback_after_stop(request, archived=archived)
+        if _recovery_pending(request):
+            _save(request, recovery_confirmation=None)
+        message = _apply_recovery(request, files, conflicts)
     if request["state"] == "recovery_required":
         raise RestoreError(message + "回滚未完成，请检查任务的 rollback_error。")
     return message + f"当前状态：{request['state']}。请重新启动真寻。"
+
+
+def _apply_recovery(request: dict, files: tasks.Files, conflicts: dict) -> str:
+    """仅由停机维护进程或持有实例锁的 CLI 调用。"""
+    archived = {}
+    message = ""
+    if conflicts:
+        directory = tasks.task_path(request["operation_id"]) / (
+            "conflicts-" + str(request["revision"])
+        )
+        directory.mkdir(mode=0o700)
+        for relative, digest in conflicts.items():
+            saved = directory / Path(relative).name
+            shutil.copyfile(files.target(relative), saved)
+            if files.digest(saved) != digest:
+                raise RestoreError("冲突配置另存校验失败")
+            archived[relative] = digest
+        message = f"冲突配置已另存至 {directory}，请妥善保管。"
+        _save(
+            request,
+            recovery_archive=directory.relative_to(
+                tasks.mutation.INSTANCE_ROOT
+            ).as_posix(),
+        )
+    rollback_after_stop(request, archived=archived)
+    return message
 
 
 def rollback_after_stop(
@@ -2002,151 +2169,168 @@ async def import_pending() -> None:
 
     rollback = request["state"] in {"rollback_import", "rollback_verifying"}
     outcome = {"state": "not_started"}
+    startup_id = os.environ.get("ZHENXUN_WORKER_STARTUP_ID")
+    if not startup_id or startup_id != request.get("expected_worker_startup_id"):
+        raise RestoreError("migration_worker_identity_changed")
     with tasks.owned(request):
         try:
-            startup_id = os.environ.get("ZHENXUN_WORKER_STARTUP_ID")
-            if not startup_id or startup_id != request.get(
-                "expected_worker_startup_id"
-            ):
-                raise RestoreError("migration_worker_identity_changed")
-            generation = None if rollback else dependency_ready(request)
-            if request["state"] in {"verifying", "rollback_verifying"}:
-                from . import data_guard
+            with activity.tracking(request, "importing"):
+                generation = None if rollback else dependency_ready(request)
+                if request["state"] in {"verifying", "rollback_verifying"}:
+                    from . import data_guard
 
-                previous = (
-                    request.get("rollback_report") if rollback else request["report"]
-                )
-                client = Tortoise.get_connection("default")
-                async with data_guard.import_transaction(client) as db:
-                    await data_guard.require_same(db, previous["database_identity"])
-                    recheck = bool(rollback and request.get("original_recheck"))
-                    if recheck:
-                        from zhenxun.services.nonebot_store import storage
-
-                        if storage.load_manifest().get(
-                            "active_generation"
-                        ) != request.get("original_generation"):
-                            raise RestoreError("migration_original_generation_changed")
-                    await data_guard.lock_tables(
-                        db,
-                        [
-                            model
-                            for model in data._models()
-                            if data._table_key(model) in previous["content_revision"]
-                        ],
-                        await data_guard.foreign_keys(db),
+                    previous = (
+                        request.get("rollback_report")
+                        if rollback
+                        else request["report"]
                     )
-                    if not recheck and (
-                        await data.database_revision(db, previous["content_revision"])
-                        != previous["content_revision"]
-                    ):
-                        raise RestoreError("migration_verification_content_changed")
-                    if (
-                        not recheck
-                        and previous.get("sqlite_fingerprint")
-                        and previous["sqlite_fingerprint"]
-                        not in {
-                            await data.sqlite_revision(db),
-                            await data.sqlite_revision(db, legacy=True),
-                        }
-                    ):
-                        raise RestoreError("migration_verification_content_changed")
+                    client = Tortoise.get_connection("default")
+                    async with data_guard.import_transaction(client) as db:
+                        await data_guard.require_same(db, previous["database_identity"])
+                        recheck = bool(rollback and request.get("original_recheck"))
+                        if recheck:
+                            from zhenxun.services.nonebot_store import storage
+
+                            if storage.load_manifest().get(
+                                "active_generation"
+                            ) != request.get("original_generation"):
+                                raise RestoreError(
+                                    "migration_original_generation_changed"
+                                )
+                        await data_guard.lock_tables(
+                            db,
+                            [
+                                model
+                                for model in data._models()
+                                if data._table_key(model)
+                                in previous["content_revision"]
+                            ],
+                            await data_guard.foreign_keys(db),
+                        )
+                        if not recheck and (
+                            await data.database_revision(
+                                db, previous["content_revision"]
+                            )
+                            != previous["content_revision"]
+                        ):
+                            raise RestoreError("migration_verification_content_changed")
+                        if (
+                            not recheck
+                            and previous.get("sqlite_fingerprint")
+                            and previous["sqlite_fingerprint"]
+                            not in await data.sqlite_revisions(db)
+                        ):
+                            raise RestoreError("migration_verification_content_changed")
+                    _save(
+                        request,
+                        verification={
+                            "startup_id": startup_id,
+                            "generation": generation,
+                            "database_identity": previous["database_identity"],
+                        },
+                    )
+                    return
+                if (
+                    request.get("import_started")
+                    and request["import_started"] != startup_id
+                ):
+                    raise RestoreError("migration_import_outcome_unconfirmed")
+                activity.checkpoint()
+                _save(request, import_started=startup_id)
+                package, saved = _paths(request)
+                source = (saved if rollback else package) / "database"
+                revision = None
+                if rollback:
+                    revision = request["report"]["content_revision"]
+                elif (
+                    policy.original_snapshot(request)
+                    and request["kind"] == "restore"
+                    and policy.mode(request) != "replace_database"
+                ):
+                    revision = request["snapshot_revision"]
+                included = set(request["report"]["tables"]) if rollback else None
+                if revision is not None:
+                    table_manifest = json.loads(
+                        (source / data.MANIFEST).read_text("utf-8")
+                    )["tables"]
+                    selected = (
+                        included & set(table_manifest)
+                        if included is not None
+                        else policy.selected_tables(request, table_manifest)
+                    )
+                    revision = {
+                        name: value
+                        for name, value in revision.items()
+                        if name in selected
+                    }
+                report = await data.import_data(
+                    source,
+                    Tortoise.get_connection("default"),
+                    progress=lambda table, count: activity.report(
+                        "导入", table, count, safe=True
+                    ),
+                    replace=bool(
+                        policy.original_snapshot(request)
+                        and request["kind"] == "restore"
+                    ),
+                    restore_mode=(
+                        "replace_tables"
+                        if rollback
+                        else "empty"
+                        if request.get("supplement")
+                        else policy.mode(request)
+                        if request.get("restore_mode")
+                        else None
+                    ),
+                    source_binding=None if rollback else request.get("source_binding"),
+                    archive_sha256=None if rollback else request.get("archive_digest"),
+                    expected_identity=request.get("snapshot_identity")
+                    if rollback
+                    else request["target_identity"],
+                    expected_revision=revision,
+                    strict_tables=True,
+                    supplement=bool(request.get("supplement") and not rollback),
+                    excluded_tables=set(request.get("excluded_tables") or [])
+                    if not rollback
+                    else set(),
+                    included_tables=(
+                        included if rollback else request.get("included_tables")
+                    ),
+                    expected_sqlite_fingerprint=(
+                        request.get("preimport_sqlite_fingerprint")
+                        or request.get("orm_sqlite_fingerprint")
+                        or (_target_snapshot(request) or {}).get("fingerprint")
+                    )
+                    if not rollback
+                    else None,
+                    outcome=outcome,
+                    before_commit=(
+                        lambda db, result: target.record_applied(
+                            db, request, result, _save
+                        )
+                    )
+                    if not rollback and request.get("target_rollback")
+                    else None,
+                )
                 _save(
                     request,
+                    state="rollback_verifying" if rollback else "verifying",
+                    **({"rollback_report": report} if rollback else {"report": report}),
                     verification={
                         "startup_id": startup_id,
                         "generation": generation,
-                        "database_identity": previous["database_identity"],
+                        "database_identity": report["database_identity"],
                     },
                 )
-                return
-            if (
-                request.get("import_started")
-                and request["import_started"] != startup_id
-            ):
-                raise RestoreError("migration_import_outcome_unconfirmed")
-            _save(request, import_started=startup_id)
-            package, saved = _paths(request)
-            source = (saved if rollback else package) / "database"
-            revision = None
-            if rollback:
-                revision = request["report"]["content_revision"]
-            elif (
-                policy.original_snapshot(request)
-                and request["kind"] == "restore"
-                and policy.mode(request) != "replace_database"
-            ):
-                revision = request["snapshot_revision"]
-            included = set(request["report"]["tables"]) if rollback else None
-            if revision is not None:
-                table_manifest = json.loads(
-                    (source / data.MANIFEST).read_text("utf-8")
-                )["tables"]
-                selected = (
-                    included & set(table_manifest)
-                    if included is not None
-                    else policy.selected_tables(request, table_manifest)
-                )
-                revision = {
-                    name: value for name, value in revision.items() if name in selected
-                }
-            report = await data.import_data(
-                source,
-                Tortoise.get_connection("default"),
-                progress=tasks.progress_writer(request, "importing"),
-                replace=bool(
-                    policy.original_snapshot(request) and request["kind"] == "restore"
-                ),
-                restore_mode=(
-                    "replace_tables"
-                    if rollback
-                    else "empty"
-                    if request.get("supplement")
-                    else policy.mode(request)
-                    if request.get("restore_mode")
-                    else None
-                ),
-                source_binding=None if rollback else request.get("source_binding"),
-                archive_sha256=None if rollback else request.get("archive_digest"),
-                expected_identity=request.get("snapshot_identity")
-                if rollback
-                else request["target_identity"],
-                expected_revision=revision,
-                strict_tables=True,
-                supplement=bool(request.get("supplement") and not rollback),
-                excluded_tables=set(request.get("excluded_tables") or [])
-                if not rollback
-                else set(),
-                included_tables=(
-                    included if rollback else request.get("included_tables")
-                ),
-                expected_sqlite_fingerprint=(
-                    request.get("preimport_sqlite_fingerprint")
-                    or request.get("orm_sqlite_fingerprint")
-                    or (_target_snapshot(request) or {}).get("fingerprint")
-                )
-                if not rollback
-                else None,
-                outcome=outcome,
-                before_commit=(
-                    lambda db, result: target.record_applied(db, request, result, _save)
-                )
-                if not rollback and request.get("target_rollback")
-                else None,
-            )
-            _save(
-                request,
-                state="rollback_verifying" if rollback else "verifying",
-                **({"rollback_report": report} if rollback else {"report": report}),
-                verification={
-                    "startup_id": startup_id,
-                    "generation": generation,
-                    "database_identity": report["database_identity"],
-                },
-            )
-            logger.info("数据导入完成，等待启动验证", "恢复")
+                logger.info("数据导入完成，等待启动验证", "恢复")
         except Exception as error:
             logger.error("恢复数据导入失败", "恢复", e=error)
+            message = _message(error)
+            if isinstance(error, TimeoutError):
+                message += "；" + {
+                    "not_started": "未开始写入",
+                    "rolled_back": "本轮写入已回滚",
+                }.get(outcome["state"], "提交或回滚状态待核验，勿重复执行")
             _save(
                 request,
                 state="recovery_required"
@@ -2157,11 +2341,7 @@ async def import_pending() -> None:
                 import_rollback_confirmed=(
                     outcome["state"] in {"not_started", "rolled_back"}
                 ),
-                **(
-                    {"rollback_error": _message(error)}
-                    if rollback
-                    else {"error": _message(error)}
-                ),
+                **({"rollback_error": message} if rollback else {"error": message}),
             )
             if not rollback and request["state"] == "failed_import":
                 await request_restart("backup-restore-rollback")
@@ -2172,25 +2352,43 @@ async def _prepare_target(client, request: dict) -> None:
     """核验全部待导入模型后生成目标回滚点，再进入整库清理。"""
     from . import data, data_guard, native_backup, preflight, target
 
-    if not request.get("restore_mode") or policy.requires_empty(request):
-        return
     if request.get("target_mutation_state") == "clearing":
         raise RestoreError("migration_target_clear_outcome_unconfirmed")
     if request.get("target_cleared") or request.get("target_prepared"):
         return
     package, rollback = _paths(request)
-    validated = preflight.validate_data(package / "database", client, request)
-    selected = policy.selected_tables(request, validated["manifest"]["tables"])
+    # 只有候选 worker 的模型注册结果才是最终依据。空库也须在建表前核验。
+    empty = not request.get("restore_mode") or policy.requires_empty(request)
+    database = package / "database"
+    manifest = (
+        json.loads((database / data.MANIFEST).read_text("utf-8"))
+        if empty
+        else (
+            await activity.blocking(preflight.validate_data, database, client, request)
+        )["manifest"]
+    )
+    selected = policy.selected_tables(request, manifest["tables"])
     models = {data._table_key(model): model for model in data._models()}
     unavailable = selected - models.keys()
     if unavailable:
-        raise RestoreError(
-            "migration_restore_models_unavailable:" + ",".join(sorted(unavailable))
+        reason = "目标模型缺失，未导入：" + "、".join(sorted(unavailable))
+        _save(
+            request,
+            state="failed_import",
+            error=reason,
+            error_code="migration_restore_models_unavailable",
         )
+        raise RestoreError(reason)
+    if empty:
+        return
     if policy.mode(request).startswith("merge_"):
         from . import merge
 
-        merge.validate_package(package / "database", included_tables=sorted(selected))
+        await activity.blocking(
+            merge.validate_package,
+            package / "database",
+            included_tables=sorted(selected),
+        )
     identity = await data_guard.require_same(client, request["target_identity"])
     objects = (
         await target.database_objects(client)
@@ -2238,15 +2436,10 @@ async def _prepare_target(client, request: dict) -> None:
             "target_backup_objects": objects,
         }
         if receipt["engine"] == "sqlite":
-            from contextlib import closing
-            import sqlite3
-
-            with closing(sqlite3.connect(receipt["path"])) as connection:
-                fingerprint = tasks.sqlite_fingerprint(connection)
             changes["target_sqlite_snapshot"] = {
                 "file": identity["file"],
                 "backup": receipt["path"],
-                "fingerprint": fingerprint,
+                "fingerprint": receipt["fingerprint"],
             }
         _save(request, **changes)
     elif policy.mode(request) == "replace_database":
@@ -2255,6 +2448,7 @@ async def _prepare_target(client, request: dict) -> None:
         receipt = await target.snapshot_tables(client, rollback / "tables", selected)
         _save(request, target_table_snapshot=receipt, target_backup_status="ready")
     if policy.mode(request) == "replace_database":
+        activity.protect("清理目标库")
         _save(request, target_mutation_state="clearing", schema_started=True)
         await target.clear_database(client, expected=objects)
         identity = await data_guard.identity(client)
@@ -2268,6 +2462,19 @@ async def _prepare_target(client, request: dict) -> None:
         _save(request, **changes)
         await target.checkpoint(client, request, _save, "cleared")
     _save(request, target_prepared=True)
+
+
+@contextmanager
+def _schema_work(request: dict):
+    """建表前中止时，让启动器在 worker 退出后按原流程退回文件与依赖。"""
+    with tasks.owned(request), activity.tracking(request, "schema"):
+        try:
+            if not request.get("import_started"):
+                activity.checkpoint()
+            yield
+        except activity.ImportCancelled as error:
+            _save(request, state="failed_import", error=str(error))
+            raise
 
 
 async def prepare_schema(client) -> bool:
@@ -2290,7 +2497,12 @@ async def prepare_schema(client) -> bool:
         raise RestoreError("migration_recovery_required")
     from . import data, data_guard, target
 
-    with tasks.owned(request):
+    expected_worker = request.get("expected_worker_startup_id")
+    if expected_worker and expected_worker != os.environ.get(
+        "ZHENXUN_WORKER_STARTUP_ID"
+    ):
+        raise RestoreError("migration_worker_identity_changed")
+    with _schema_work(request):
         if (
             request.get("supplement")
             and not request.get("selected_count")
@@ -2342,18 +2554,20 @@ async def prepare_schema(client) -> bool:
                     await target.prepare(
                         protected, request, data._models(), _save, imported_tables
                     )
+                activity.protect("创建表结构")
                 await target.create_missing(client, request, _save)
+            checked_fingerprint = None
             if sqlite and request["state"] == "importing":
                 fingerprint = (
                     request.get("target_last_fingerprint")
                     or request.get("orm_sqlite_fingerprint")
                     or (_target_snapshot(request) or {}).get("fingerprint")
                 )
-                if fingerprint and fingerprint not in {
-                    await data.sqlite_revision(db),
-                    await data.sqlite_revision(db, legacy=True),
-                }:
-                    raise RestoreError("migration_target_content_changed")
+                if fingerprint:
+                    revisions = await data.sqlite_revisions(db)
+                    if fingerprint not in revisions:
+                        raise RestoreError("migration_target_content_changed")
+                    checked_fingerprint = revisions[0]
             names = await data_guard.table_names(db)
             schema = identity.get("schema")
             missing = []
@@ -2377,6 +2591,7 @@ async def prepare_schema(client) -> bool:
             if missing:
                 if request["state"] != "importing":
                     raise RestoreError("migration_rollback_schema_changed")
+                activity.protect("创建表结构")
                 _save(
                     request,
                     created_tables=[data._table_key(model) for model in missing],
@@ -2386,7 +2601,9 @@ async def prepare_schema(client) -> bool:
             if sqlite and request["state"] == "importing":
                 _save(
                     request,
-                    preimport_sqlite_fingerprint=await data.sqlite_revision(db),
+                    preimport_sqlite_fingerprint=checked_fingerprint
+                    if not missing and checked_fingerprint
+                    else await data.sqlite_revision(db),
                     schema_completed=True,
                 )
         await target.checkpoint(client, request, _save, "schema_ready")

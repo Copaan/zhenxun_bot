@@ -6,14 +6,20 @@ import contextlib
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 import inspect
-import time
 from typing import Any, Literal
 
 from strenum import StrEnum
 
 from zhenxun.services.startup import StartupCheckError, startup_coordinator
 
-from .deadline import remaining_timeout, shutdown_budget, worker_shutdown_seconds
+from .deadline import (
+    HookTimeout,
+    ShutdownBudget,
+    remaining_timeout,
+    shutdown_budget,
+    wait_hook,
+    worker_shutdown_seconds,
+)
 
 LifecycleStage = Literal["management", "runtime", "warmup"]
 FailurePolicy = Literal["fatal", "degrade"]
@@ -49,13 +55,14 @@ class ComponentSpec:
     priority: int = 0
     stop_priority: int | None = None
     parallel_safe: bool = False
+    stop_timeout: float | None = None
 
     def __post_init__(self) -> None:
         if not self.component_id or self.component_id.strip() != self.component_id:
             raise ValueError("component_id_invalid")
         if self.component_id in self.depends_on:
             raise ValueError("component_self_dependency")
-        if self.timeout is not None and self.timeout <= 0:
+        if any(t is not None and t <= 0 for t in (self.timeout, self.stop_timeout)):
             raise ValueError("component_timeout_invalid")
 
 
@@ -237,7 +244,7 @@ class LifecycleKernel:
         self._start_order: list[str] = []
         self._operation_lock = asyncio.Lock()
         self._shutdown_requested = False
-        self._shutdown_deadline: float | None = None
+        self._shutdown_deadline: ShutdownBudget | None = None
         self._starting_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -467,7 +474,7 @@ class LifecycleKernel:
                 else registration.start()
             )
             if inspect.isawaitable(result):
-                result = await asyncio.wait_for(result, registration.spec.timeout)
+                result = await wait_hook(result, registration.spec.timeout)
             if isinstance(result, AbstractAsyncContextManager):
                 result = await context.enter_async_context(result)
             if self._shutdown_requested:
@@ -521,7 +528,11 @@ class LifecycleKernel:
             timeout: 最长关闭秒数，为 None 时使用整个关闭预算
         """
         self.request_shutdown()
-        with shutdown_budget(self.shutdown_remaining(timeout)):
+        with shutdown_budget(
+            self.shutdown_remaining(timeout), renewable=timeout is None
+        ) as budget:
+            if timeout is None:
+                self._shutdown_deadline = budget
             async with self._shutdown_operation_lock():
                 for component_id in self._start_order:
                     context = self._registrations[component_id].context
@@ -547,7 +558,7 @@ class LifecycleKernel:
         first_request = not self._shutdown_requested
         self._shutdown_requested = True
         if self._shutdown_deadline is None:
-            self._shutdown_deadline = time.monotonic() + worker_shutdown_seconds()
+            self._shutdown_deadline = ShutdownBudget.start(worker_shutdown_seconds())
         if not first_request:
             return
         current = None
@@ -568,8 +579,7 @@ class LifecycleKernel:
         """
         if self._shutdown_deadline is None:
             return worker_shutdown_seconds() if maximum is None else maximum
-        remaining = max(0.0, self._shutdown_deadline - time.monotonic())
-        return remaining if maximum is None else min(maximum, remaining)
+        return self._shutdown_deadline.remaining(maximum)
 
     @asynccontextmanager
     async def _shutdown_operation_lock(self):
@@ -623,11 +633,16 @@ class LifecycleKernel:
                 try:
                     result = registration.stop()
                     if inspect.isawaitable(result):
-                        await run_bounded(
-                            result,
-                            registration.spec.timeout or 10.0,
-                            "component_stop_timeout",
-                        )
+                        try:
+                            await wait_hook(
+                                result,
+                                registration.spec.stop_timeout
+                                or registration.spec.timeout
+                                or 10.0,
+                                stopping=True,
+                            )
+                        except HookTimeout:
+                            raise LifecycleError("component_stop_timeout") from None
                 except BaseException as caught:
                     error = caught
             if context is not None:

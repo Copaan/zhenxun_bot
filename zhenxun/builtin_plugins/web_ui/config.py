@@ -73,15 +73,25 @@ def install_cors_middleware(app: FastAPI | None = None) -> bool:
                 and path.startswith("/zhenxun/api/")
                 and not path.startswith(recovery_prefixes)
                 and not cancel_restore
-                and not (request.method == "POST" and path == "/zhenxun/api/login")
+                and not (
+                    request.method == "POST"
+                    and path in {"/zhenxun/api/login", "/zhenxun/api/backup/recovery"}
+                )
                 and not startup_coordinator.runtime_ready
             ):
                 snapshot = startup_coordinator.snapshot()
+                runtime = (snapshot.get("stages") or {}).get("runtime") or {}
+                recovering = runtime.get("error_code") == "migration_recovery_required"
                 return JSONResponse(
                     status_code=409,
                     content={
                         "code": 409,
                         "message": "startup_in_progress",
+                        "info": (
+                            "迁移回滚尚未完成，请先到「备份与迁移」检查中断任务。"
+                            if recovering
+                            else "启动尚未完成，暂不能执行此操作，请稍后重试。"
+                        ),
                         "suc": False,
                         "data": {
                             "state": snapshot["state"],

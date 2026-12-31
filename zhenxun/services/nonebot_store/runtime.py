@@ -558,6 +558,8 @@ def _run_installer(
     command: list[str],
     environment: dict[str, str],
     cancel_requested: Callable[[], bool] | None,
+    *,
+    staging: Path | None = None,
 ) -> subprocess.CompletedProcess:
     """运行正式安装或卸载，向依赖层事务返回统一的阶段错误。"""
     from zhenxun.services.installer_network import run_dependency_tool
@@ -571,6 +573,7 @@ def _run_installer(
             cwd=INSTANCE_ROOT,
             env=environment,
             timeout=900,
+            install_target=staging,
             cancel_requested=cancel_requested,
         )
     except DependencyAnalysisError as error:
@@ -679,7 +682,10 @@ def _build_generation(
             try:
                 with maintenance_stage(f"安装 {len(requested)} 个依赖包"):
                     completed = _run_installer(
-                        command, installer_environment(), cancel_requested
+                        command,
+                        installer_environment(),
+                        cancel_requested,
+                        staging=staging,
                     )
             finally:
                 if private_root is None:
@@ -1003,6 +1009,25 @@ def _startup_without_migration(transaction: dict) -> bool:
     )
 
 
+def _stop_orm_preparation(path: Path, observed: dict, process) -> None:
+    """只中止同一轮停滞的准备；升级、补偿和已提交结果均不可打断。"""
+    from zhenxun.utils.atomic_json import mutate_json_locked
+
+    def stop(current):
+        if current != observed or not current.get("preparing") or "result" in current:
+            return False
+        if not current.get("stop_requested"):
+            current["stop_requested"] = True
+            return True
+        # 协作宽限后仍卡在准备，且子进程尚未取得写入权。
+        # 不伪造完成收据，父事务仍按结果未确认处理。
+        if process.poll() is None:
+            process.kill()
+        return False
+
+    mutate_json_locked(path, {}, stop, strict=True, write_if=bool)
+
+
 def _run_orm_migration(action: str) -> tuple[int, str]:
     """在子进程中执行 ORM 迁移操作
 
@@ -1015,37 +1040,81 @@ def _run_orm_migration(action: str) -> tuple[int, str]:
     transaction = pending_transaction() or {}
     if _startup_without_migration(transaction):
         return 0, ""
-    try:
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "zhenxun.services.nonebot_store.orm_migration",
-                action,
-            ],
-            cwd=str(INSTANCE_ROOT),
-            env={
-                **os.environ,
-                "PYTHONPATH": subprocess_pythonpath(),
-                "ZHENXUN_ORM_TRANSACTION_REVISION": str(
-                    transaction.get("revision") or ""
-                ),
-            },
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        completed = subprocess.CompletedProcess([], 124, "", type(error).__name__)
-    diagnostic = (
-        safe_process_error(completed.stderr or completed.stdout or "")[-4000:]
-        if completed.returncode
-        else ""
+    from zhenxun.services.lifecycle.deadline import (
+        IDLE_LIMITS,
+        SUPERVISOR_GRACE,
+        ProgressWindow,
     )
-    return int(completed.returncode), diagnostic
+
+    revision = str(transaction.get("revision") or "")
+    with tempfile.TemporaryDirectory(prefix="zx-orm-") as directory:
+        path = Path(directory) / "progress.json"
+        window = ProgressWindow((revision, action))
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "zhenxun.services.nonebot_store.orm_migration",
+                    action,
+                ],
+                cwd=str(INSTANCE_ROOT),
+                env={
+                    **os.environ,
+                    "PYTHONPATH": subprocess_pythonpath(),
+                    "ZHENXUN_ORM_TRANSACTION_REVISION": revision,
+                    "ZHENXUN_ORM_PROGRESS": str(path),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as error:
+            return 124, type(error).__name__
+        with process:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    receipt = read_json(path, {})
+                    if receipt.get("position"):
+                        window.advance(
+                            (receipt["revision"], receipt["action"]),
+                            tuple(receipt["position"]),
+                        )
+                    level = window.notice(IDLE_LIMITS)
+                    if level:
+                        _log.warning(
+                            "ORM %s/%s 已 %.0f 秒未见进度，等待执行端确认",
+                            action,
+                            receipt.get("step", "启动"),
+                            window.idle,
+                        )
+                    if (
+                        action == "apply"
+                        and receipt.get("preparing")
+                        and (receipt.get("revision"), receipt.get("action"))
+                        == window.identity
+                        and window.idle
+                        >= IDLE_LIMITS[-1]
+                        + (SUPERVISOR_GRACE if receipt.get("stop_requested") else 0)
+                    ):
+                        _stop_orm_preparation(path, receipt, process)
+        receipt = read_json(path, {})
+        code = int(process.returncode)
+        if (receipt.get("revision"), receipt.get("action"), receipt.get("result")) != (
+            revision,
+            action,
+            code,
+        ):
+            # 崩溃或意外 exit(0) 均不能作为成功或已回滚的证据。
+            return 5, "orm_result_unconfirmed: " + safe_process_error(
+                stderr or stdout or ""
+            )[-4000:]
+        return code, safe_process_error(stderr or stdout or "")[-4000:] if code else ""
 
 
 def finalize_orm_migration() -> None:

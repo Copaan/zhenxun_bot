@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import tempfile
 from typing import Any
 
@@ -164,6 +163,7 @@ def reserve(operation_id: str, inputs: dict, values: dict) -> tuple[dict, bool]:
             "created_at": psutil.Process(launcher_pid).create_time(),
             "lease_id": os.environ.get("ZHENXUN_INSTANCE_LEASE_ID"),
         }
+        started = now()
         record = {
             **deepcopy(values),
             "record_version": 2,
@@ -172,8 +172,9 @@ def reserve(operation_id: str, inputs: dict, values: dict) -> tuple[dict, bool]:
             "revision": 1,
             "state": "preparing",
             "executor": executor,
-            "created_at": now(),
-            "updated_at": now(),
+            "created_at": started,
+            "stage_started_at": started,
+            "updated_at": started,
         }
         write_json_locked(
             mutation.OWNER_FILE,
@@ -205,6 +206,11 @@ def save(record: dict, **changes: Any) -> dict:
             "updated_at": now(),
             "revision": current["revision"] + 1,
         }
+        if current["state"] != updated["state"] or (
+            (current.get("preparation") or {}).get("phase")
+            != (updated.get("preparation") or {}).get("phase")
+        ):
+            updated["stage_started_at"] = updated["updated_at"]
         if current["state"] == "recovery_required":
             # 历史记录没有进入维护模式的时间，接管前先保存旧时间戳。
             updated["recovery_since"] = current.get("recovery_since") or current.get(
@@ -317,6 +323,13 @@ def save_terminal(record: dict, **changes: Any) -> dict:
     return record
 
 
+def publish_progress(record: dict, progress: dict) -> None:
+    """单独保存进度，不替换业务代码正在构建的嵌套收据。"""
+    saved = save(dict(record), progress={**progress, "advanced_at": now()})
+    for key in ("revision", "updated_at", "progress"):
+        record[key] = saved[key]
+
+
 def progress_writer(record: dict, stage: str):
     """按时间节流存储当前处理项，避免每个文件或数据行都重写任务记录。"""
     from time import monotonic
@@ -328,11 +341,12 @@ def progress_writer(record: dict, stage: str):
         now = monotonic()
         if last is not None and now - last < 0.75:
             return
-        last = now
         progress = {"stage": stage, "item": item, "index": index, "total": total}
-        if stage == "importing":
-            progress.update(table=item, rows=index)
-        save(record, progress=progress)
+        current = record.get("progress") or {}
+        if all(current.get(k) == v for k, v in progress.items()):
+            return
+        last = now
+        publish_progress(record, progress)
 
     return update
 
@@ -359,8 +373,14 @@ def request_cancellation(operation_id: str) -> None:
             raise RuntimeError("migration_operation_not_found")
         if record["state"] in TERMINAL:
             return
+        if record["state"] == "recovery_required":
+            raise RuntimeError("迁移回滚尚未完成，请先在备份与迁移中核验")
         if record.get("commit_decision"):
             raise RuntimeError("migration_commit_already_decided")
+        from .progress import public_status
+
+        if not public_status(record)["can_cancel"]:
+            raise RuntimeError("当前阶段不可中止，请刷新查看最新进度")
         write_json_locked(
             task_path(operation_id) / "cancel.json",
             {
@@ -371,18 +391,23 @@ def request_cancellation(operation_id: str) -> None:
         )
 
 
+STARTUP_CONFIGS = frozenset({"data/config.yaml", "data/configs/plugins2config.yaml"})
+
+
 def write_startup_configuration(path: Path, content: str) -> bool:
-    """将已绑定 worker 的受控配置写入纳入父任务文件回滚日志"""
+    """处理迁移中的自动保存。返回 True 时调用方不得再直接写入。"""
     root = mutation.INSTANCE_ROOT
     path = path.resolve()
-    if path not in {
-        root / "data/config.yaml",
-        root / "data/configs/plugins2config.yaml",
-    }:
+    if path not in {root / name for name in STARTUP_CONFIGS}:
         return False
     record = load()
-    if not record or record["state"] not in {"importing", "verifying"}:
+    if not record or record["state"] in TERMINAL or record["state"] == "preparing":
         return False
+    # 回滚、停机交接和管理模式只用内存配置，不能在日志之外补写默认值。
+    if record["state"] not in {"importing", "verifying"} or record.get(
+        "commit_decision"
+    ):
+        return True
     with owned(record), mutation.mutation_guard(record["operation_id"]):
         current = load()
         if (
@@ -423,9 +448,12 @@ class Files:
     def digest(path: Path) -> str | None:
         try:
             with path.open("rb") as stream:
+                from .progress import report
+
                 digest = sha256()
                 while chunk := stream.read(1024 * 1024):
                     digest.update(chunk)
+                    report("文件摘要", path.name, stream.tell(), "bytes")
                 return digest.hexdigest()
         except FileNotFoundError:
             return None
@@ -450,7 +478,9 @@ class Files:
             if before is not None:
                 backup = self.directory / "files" / relative
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
+                from .progress import copy_file
+
+                copy_file(target, backup)
                 if self.digest(backup) != before or self.digest(target) != before:
                     raise RuntimeError("migration_file_target_changed:" + relative)
         entry["planned"] = self.digest(source)
@@ -491,7 +521,9 @@ class Files:
         fd, temporary = tempfile.mkstemp(prefix=".zx-restore-", dir=target.parent)
         try:
             with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
-                shutil.copyfileobj(input_file, output)
+                from .progress import copy_stream
+
+                copy_stream(input_file, output, target.name)
                 output.flush()
                 os.fsync(output.fileno())
             if self.digest(target) != expected:
@@ -585,14 +617,31 @@ class Files:
         write_json_locked(self.record, record)
 
 
+def sqlite_fingerprints(connection, *, include_legacy: bool = True) -> tuple[str, str]:
+    """仅在 sqlite_sequence 的格式分歧处复制哈希状态，兼容两种历史摘要。"""
+    from .progress import begin_scan, report
+
+    begin_scan()
+    current = sha256()
+    previous = None
+    for index, statement in enumerate(connection.iterdump(), 1):
+        if index % 1000 == 0:
+            report("快照指纹", "SQLite", index, "statements", safe=True)
+        line = (statement + "\n").encode()
+        if statement == 'DELETE FROM "sqlite_sequence";':
+            if include_legacy and previous is None:
+                previous = current.copy()
+        else:
+            current.update(line)
+        if previous is not None:
+            previous.update(line)
+    digest = current.hexdigest()
+    return digest, previous.hexdigest() if previous is not None else digest
+
+
 def sqlite_fingerprint(connection, *, legacy: bool = False) -> str:
-    """计算 SQLite 逻辑内容摘要，不依赖文件页布局、WAL 或路径大小写"""
-    digest = sha256()
-    for statement in connection.iterdump():
-        if not legacy and statement == 'DELETE FROM "sqlite_sequence";':
-            continue
-        digest.update((statement + "\n").encode())
-    return digest.hexdigest()
+    current, previous = sqlite_fingerprints(connection, include_legacy=legacy)
+    return previous if legacy else current
 
 
 def restore_sqlite(
@@ -613,27 +662,33 @@ def restore_sqlite(
         or not backup.is_file()
     ):
         raise RuntimeError("migration_sqlite_snapshot_missing")
-    with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as source:
-        restored_fingerprint = sqlite_fingerprint(source)
-        if snapshot["fingerprint"] not in {
-            restored_fingerprint,
-            sqlite_fingerprint(source, legacy=True),
-        }:
-            raise RuntimeError("migration_sqlite_snapshot_changed")
-        statements = [] if check_only else list(source.iterdump())
     database = path.as_uri() + "?mode=ro" if check_only else path
-    with closing(
-        sqlite3.connect(database, uri=check_only, timeout=3, isolation_level=None)
-    ) as target:
+    with (
+        closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as source,
+        ExitStack() as stack,
+    ):
+        # 校验和流式回放共享同一只读快照，不将整库 SQL 常驻内存。
+        source.execute("BEGIN")
+        saved = sqlite_fingerprints(source)
+        if snapshot["fingerprint"] not in saved:
+            raise RuntimeError("migration_sqlite_snapshot_changed")
+        restored_fingerprint = saved[0]
+        target = stack.enter_context(
+            closing(
+                sqlite3.connect(
+                    database, uri=check_only, timeout=3, isolation_level=None
+                )
+            )
+        )
         original = target.execute("PRAGMA foreign_keys").fetchone()[0]
         target.execute("PRAGMA foreign_keys=OFF")
         target.execute("BEGIN" if check_only else "BEGIN IMMEDIATE")
         try:
-            actual = sqlite_fingerprint(target)
-            if actual == restored_fingerprint:
+            actual = sqlite_fingerprints(target)
+            if actual[0] == restored_fingerprint:
                 target.commit()
                 return restored_fingerprint
-            if expected not in {actual, sqlite_fingerprint(target, legacy=True)}:
+            if expected not in actual:
                 raise RuntimeError("migration_sqlite_rollback_target_changed")
             objects = target.execute(
                 "SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
@@ -648,7 +703,11 @@ def restore_sqlite(
             for kind, name, _ in objects:
                 quoted = '"' + name.replace('"', '""') + '"'
                 target.execute(f"DROP {kind.upper()} IF EXISTS {quoted}")
-            for statement in statements:
+            from .progress import report
+
+            for index, statement in enumerate(source.iterdump()):
+                if index % 1000 == 0:
+                    report("回滚数据库", "SQLite", index, "statements")
                 if statement not in {"BEGIN TRANSACTION;", "COMMIT;"}:
                     target.execute(statement)
             if sqlite_fingerprint(target) != restored_fingerprint:

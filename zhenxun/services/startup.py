@@ -665,13 +665,17 @@ class StartupCoordinator:
             try:
                 from zhenxun.services.lifecycle import lifecycle_kernel
 
+                components = lifecycle_kernel.status()["components"]
+                result["completed_components"] = sum(
+                    item["state"] == "ready" for item in components
+                )
                 result["running_operations"] = [
                     {
                         "name": item["component_id"],
                         "component_id": item["component_id"],
                         "stage": item["stage"],
                     }
-                    for item in lifecycle_kernel.status()["components"]
+                    for item in components
                     if item["state"] == "starting"
                 ]
             except Exception:

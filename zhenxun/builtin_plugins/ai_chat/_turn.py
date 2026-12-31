@@ -419,6 +419,8 @@ class ChatTurn:
             delivery.status = "skipped"
             return
         if not directed and AIChatManager.directed_pending(context.session_id or ""):
+            if claim := context.state.get("_interjection"):
+                claim.give_way("answered")
             delivery.status = "skipped"
             return
         attachment = context.state.pop("_qq_attachment", None)

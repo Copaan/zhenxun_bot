@@ -23,6 +23,7 @@ import psutil
 
 from zhenxun.configs.path_config import DATA_PATH
 from zhenxun.services.installer_network import (
+    installation_progress,
     installer_environment,
     resolver_failure,
     uv_binary_options,
@@ -520,7 +521,10 @@ class SdkInstaller:
             await process.wait()
         return not alive
 
-    async def _command(self, command, environment, timeout=600):
+    async def _command(self, command, environment, timeout=600, *, site=None):
+        from zhenxun.services.lifecycle.deadline import wait_for_artifacts
+
+        measure = installation_progress(site) if site else None
         tail = bytearray()
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -543,10 +547,16 @@ class SdkInstaller:
                 del tail[:-16384]
             return await process.wait()
 
+        reader = asyncio.create_task(drain())
         try:
-            code = await asyncio.wait_for(drain(), timeout)
+            await wait_for_artifacts([reader], timeout, measure)
+            code = reader.result()
         except BaseException:
-            await self._terminate()
+            try:
+                await self._terminate()
+            finally:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
             raise
         if code:
             failure = resolver_failure(tail.decode("utf-8", errors="replace"))
@@ -709,6 +719,11 @@ class SdkInstaller:
                 scripts = candidate / ("Scripts" if os.name == "nt" else "bin")
                 python = scripts / ("python.exe" if os.name == "nt" else "python")
                 executable = scripts / ("dsh.exe" if os.name == "nt" else "dsh")
+                lib = (
+                    "Lib"
+                    if os.name == "nt"
+                    else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+                )
                 self._save(phase="installing", message="正在下载并安装 SDK。")
                 await self._command(
                     uv_command(
@@ -720,6 +735,7 @@ class SdkInstaller:
                         *(f"{package}=={target}" for package in SDK_PACKAGES),
                     ),
                     environment,
+                    site=candidate / lib / "site-packages",
                 )
             self._save(
                 phase="verifying",

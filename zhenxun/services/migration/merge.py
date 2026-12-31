@@ -10,6 +10,7 @@ from zhenxun.services.orm_columns import column_converters
 
 from . import data
 from . import data_guard as guard
+from . import progress as activity
 from .merge_rules import (
     HISTORY,
     KEYS,
@@ -92,6 +93,8 @@ def validate_origins(directory: Path):
                 raise ValueError("origin_mapping_conflict")
             seen[key] = decoded[1]
             count += 1
+            if count % 1000 == 0:
+                activity.report("校验来源", "origins", count, safe=True)
         return {"records": count}
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise data.DataError("migration_invalid_origin_metadata") from error
@@ -139,6 +142,7 @@ async def export_origins(db, directory):
         local = local_rows[0]["source_identity"] if local_rows else None
     with (directory / "origins.jsonl").open("w", encoding="utf-8") as file:
         last = ""
+        scanned = 0
         while exists:
             records = await db.execute_query_dict(
                 f"SELECT * FROM {guard.quote(db, INTERNAL_TABLE)} "
@@ -162,6 +166,8 @@ async def export_origins(db, directory):
                     )
                     + "\n"
                 )
+            scanned += len(records)
+            activity.report("导出来源", "origins", scanned, safe=True)
             if len(records) < 1000:
                 break
             last = records[-1]["id"]
@@ -216,6 +222,18 @@ async def ensure_identity_in_transaction(db):
         )
 
 
+def _load_aliases(directory):
+    aliases = {}
+    if (directory / "origins.jsonl").exists():
+        for i, row in enumerate(_rows(directory / "origins.jsonl")):
+            if i % 1000 == 0:
+                activity.report("读取来源", "origins", i, safe=True)
+            aliases.setdefault(
+                (row["table_name"], _json(json.loads(row["target_pk"]))), []
+            ).append((row["source_identity"], json.loads(row["source_pk"])))
+    return aliases
+
+
 async def record_replacement(
     db, directory, tables, *, source_binding=None, archive_sha256=None
 ):
@@ -225,12 +243,7 @@ async def record_replacement(
     if not source:
         return
     source = sha256(source.encode()).hexdigest()
-    aliases = {}
-    if (directory / "origins.jsonl").exists():
-        for row in _rows(directory / "origins.jsonl"):
-            aliases.setdefault(
-                (row["table_name"], _json(json.loads(row["target_pk"]))), []
-            ).append((row["source_identity"], json.loads(row["source_pk"])))
+    aliases = await activity.blocking(_load_aliases, directory)
     known = set()
     for model in tables:
         table = data._table_key(model)
@@ -240,13 +253,26 @@ async def record_replacement(
             [table],
         )
         position = manifest["tables"][table]["fields"].index(model._meta.pk_attr)
-        for row in _rows(directory / f"{table}.jsonl"):
+        for index, row in enumerate(_rows(directory / f"{table}.jsonl")):
+            if index % 500 == 0:
+                activity.checkpoint()
+                activity.report("来源映射", table, index, safe=True)
             pk = row[position]
             for origin, old in [(source, pk), *aliases.get((table, _json(pk)), [])]:
                 key = (origin, table, _json(old))
                 if key not in known:
                     await _save_mapping(db, origin, table, old, pk)
                     known.add(key)
+
+
+def _package_digest(directory, manifest):
+    digest = sha256((directory / data.MANIFEST).read_bytes())
+    for table in sorted(manifest["tables"]):
+        with (directory / f"{table}.jsonl").open("rb") as file:
+            while chunk := file.read(1024 * 1024):
+                digest.update(chunk)
+                activity.report("数据摘要", table, file.tell(), "bytes", safe=True)
+    return digest.hexdigest()
 
 
 async def import_merge(
@@ -267,16 +293,13 @@ async def import_merge(
     **unused,
 ):
     """按业务键合并，在业务事务中写入来源映射"""
-    validate_package(directory, included_tables, excluded_tables)
+    await activity.blocking(
+        validate_package, directory, included_tables, excluded_tables
+    )
     manifest = json.loads((directory / data.MANIFEST).read_text(encoding="utf-8"))
     source = source_binding or manifest.get("source_identity") or archive_sha256
     if not source:
-        digest = sha256((directory / data.MANIFEST).read_bytes())
-        for table in sorted(manifest["tables"]):
-            with (directory / f"{table}.jsonl").open("rb") as file:
-                while chunk := file.read(1024 * 1024):
-                    digest.update(chunk)
-        source = digest.hexdigest()
+        source = await activity.blocking(_package_digest, directory, manifest)
     if not isinstance(source, str) or not source or len(source) > 255:
         raise data.DataError("migration_invalid_source_identity")
     source = sha256(source.encode()).hexdigest()
@@ -296,13 +319,7 @@ async def import_merge(
         "defaulted_fields": {},
         "restore_mode": restore_mode,
     }
-    aliases = {}
-    origins_path = directory / "origins.jsonl"
-    if origins_path.exists():
-        for row in _rows(origins_path):
-            aliases.setdefault(
-                (row["table_name"], _json(json.loads(row["target_pk"]))), []
-            ).append((row["source_identity"], json.loads(row["source_pk"])))
+    aliases = await activity.blocking(_load_aliases, directory)
     async with guard.import_transaction(client, outcome=outcome) as db:
         report["database_identity"] = await guard.require_same(db, expected_identity)
         foreign_keys = await guard.foreign_keys(db)
@@ -315,10 +332,10 @@ async def import_merge(
             and await data.database_revision(db, expected_revision) != expected_revision
         ):
             raise data.DataError("migration_target_content_changed")
-        if expected_sqlite_fingerprint and expected_sqlite_fingerprint not in {
-            await data.sqlite_revision(db),
-            await data.sqlite_revision(db, legacy=True),
-        }:
+        if (
+            expected_sqlite_fingerprint
+            and expected_sqlite_fingerprint not in await data.sqlite_revisions(db)
+        ):
             raise data.DataError("migration_target_content_changed")
         await ensure_identity_in_transaction(db)
         known = {
@@ -428,6 +445,10 @@ async def import_merge(
             fields = manifest["tables"][table]["fields"]
             with (directory / f"{table}.jsonl").open(encoding="utf-8") as file:
                 for line in file:
+                    if len(seen) % 250 == 0:
+                        activity.checkpoint()
+                        if progress:
+                            progress(table, len(seen))
                     raw = dict(zip(fields, json.loads(line), strict=True))
                     old = raw[pk]
                     if _json(old) in seen:
@@ -681,5 +702,7 @@ async def import_merge(
         if db.capabilities.dialect == "sqlite":
             report["sqlite_fingerprint"] = await data.sqlite_revision(db)
         if before_commit:
+            activity.protect("提交前核验")
             await before_commit(db, report)
+        activity.protect("提交")
     return report

@@ -142,7 +142,6 @@ async def _run_hook(
     hook_type: str = "startup",
     *,
     stage: str = "runtime",
-    timeout: float | None = None,
     context: object | None = None,
 ) -> object | None:
     name = _hook_name(func)
@@ -153,10 +152,7 @@ async def _run_hook(
     try:
         result = func(context) if context is not None else func()
         if inspect.isawaitable(result):
-            if timeout is not None:
-                result = await asyncio.wait_for(result, timeout=timeout)
-            else:
-                result = await result
+            result = await result
         return result
     except BaseException as error:
         state = "failed"
@@ -296,7 +292,6 @@ def _build_start_component(
                 func,
                 priority,
                 stage=spec.stage,
-                timeout=spec.timeout,
                 context=context if spec.pass_context else None,
             )
         except (Exception, HookPriorityException) as error:
@@ -337,7 +332,6 @@ def _build_stop_component(priority: int, func: Callable, spec: HookSpec) -> Call
             priority,
             "shutdown",
             stage="shutdown",
-            timeout=spec.timeout,
         )
 
     return stop_component
@@ -379,7 +373,8 @@ def _sync_kernel_declarations() -> None:
                 component_id=component_id,
                 stage=spec.stage,
                 depends_on=spec.depends_on,
-                timeout=spec.timeout,
+                timeout=spec.timeout if start else None,
+                stop_timeout=stop[2].timeout if stop else None,
                 failure_policy="degrade"
                 if _plugin_owner(func)
                 else spec.failure_policy,
@@ -570,7 +565,7 @@ async def _shutdown_application_lifecycle():
     # 先通知安装器中止，避免排空变更时仍在等待外部进程。
     _cancel_startup_dependencies()
     await stop_preparation()
-    with shutdown_budget(lifecycle_kernel.shutdown_remaining()):
+    with shutdown_budget(lifecycle_kernel.shutdown_remaining(), renewable=True):
         if cancelled := await startup_coordinator.drain_events(remaining_timeout(10)):
             logger.warning(f"关闭时仍有 {cancelled} 个事件未处理完，已取消。")
         if not await runtime_mutation_coordinator.quiesce(

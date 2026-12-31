@@ -103,7 +103,7 @@ class DshStopRequest(DshBindingRequest):
     "/dsh/session/recover", dependencies=[authentication()], response_model=Result
 )
 async def recover_dsh_session(payload: DshBindingRequest) -> Result:
-    """管理员显式恢复已过滤的普通聊天，仅更换远端，不重放原请求。"""
+    """管理员显式恢复已核实的普通聊天，仅更换远端，不重放原请求。"""
     from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_session import BindingConflict, DshBindings, view
@@ -116,10 +116,15 @@ async def recover_dsh_session(payload: DshBindingRequest) -> Result:
         and binding.revision == payload.expected_revision
     ):
         item = view(binding)
-        _, _, actions = await DshControl.inspect(settings, item, item["mode"])
+        reason, _, actions = await DshControl.inspect(settings, item, item["mode"])
         if "recover" in actions and settings == dsh_settings():
             try:
-                await DshBindings.replace(item, "output_filtered")
+                await DshBindings.replace(
+                    item,
+                    "interjection_yielded"
+                    if reason == "yielded"
+                    else "output_filtered",
+                )
             except BindingConflict:
                 pass
             else:
