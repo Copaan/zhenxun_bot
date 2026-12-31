@@ -14,10 +14,12 @@ from pydantic import BaseModel
 from zhenxun.services.ai.config import get_llm_config
 from zhenxun.services.ai.core.engine.token_counter import parse_usage_info
 from zhenxun.services.ai.core.exceptions import (
+    ConfigurationException,
     ControlFlowExit,
     LLMException,
     ModelRetry,
     NetworkTimeoutException,
+    error_summary,
     get_user_friendly_error_message,
 )
 from zhenxun.services.ai.core.messages import (
@@ -52,7 +54,7 @@ from zhenxun.services.ai.core.templates import wrap_untrusted
 from zhenxun.services.ai.utils.logger import log_llm as logger
 from zhenxun.utils.pydantic_compat import model_copy
 
-from .client import Route, execute, unmet_needs
+from .client import Route, _RequestBudget, execute, unmet_needs
 from .manager import get_default_model, resolve_routes
 from .protocols import lift_tool_media
 
@@ -115,6 +117,8 @@ async def _media_to_text(
     model: str | None,
     token: CancellationToken | None,
     record_usage: Callable[[UsageInfo], None] | None = None,
+    *,
+    budget: _RequestBudget | None = None,
 ) -> str | None:
     """用视觉模型描述图片或视频截帧，或用语音识别模型转写语音，结果按地址或内容缓存
 
@@ -130,9 +134,25 @@ async def _media_to_text(
     kind = "image" if is_image else "video" if isinstance(part, VideoPart) else "audio"
     converter = model or f"deepseek-tools:{get_llm_config().deepseek_tools.provider}"
     key = f"{kind}:{converter}:{await _media_key(part)}"
-    if key in _media_text_cache:
-        _media_text_cache.move_to_end(key)
-        return _media_text_cache[key]
+    context = budget.context if budget else None
+    cache = context.run.media_descriptions if context else _media_text_cache
+    if key in cache:
+        if cache is _media_text_cache:
+            _media_text_cache.move_to_end(key)
+        return cache[key]
+    extra = {}
+    if budget:
+        await budget.check_access(token)
+        # 给主请求保留一次发送；一次转述不再自行重试或递归转述。
+        if budget.remaining <= 1:
+            return None
+        extra = {
+            "_single_attempt": True,
+            "run_context": context,
+            "_media_budget": budget,
+        }
+        if context:
+            cache[key] = None
     response = None
     text = ""
     try:
@@ -140,13 +160,22 @@ async def _media_to_text(
             request = await _video_request(part)
             if not isinstance(request, ChatRequest):
                 return request
+            request.extra.update(extra)
             response = await invoke("chat", request, model, token)
         elif is_image and model is None:
             from .deepseek_tools import ocr_file, ocr_text
 
-            result = await ocr_file(
-                await part.get_raw_bytes(), "image.png", token=token
-            )
+            raw = await part.get_raw_bytes()
+            if budget:
+                await budget.check_access(token)
+                settings = get_llm_config().deepseek_tools
+                if (
+                    not settings.ocr_enabled
+                    or converter != f"deepseek-tools:{settings.provider}"
+                ):
+                    return None
+                budget.charge_media()
+            result = await ocr_file(raw, "image.png", token=token)
             if record_usage and isinstance(result.get("usage"), dict):
                 record_usage(parse_usage_info(result["usage"]))
             text = ocr_text(result)
@@ -155,9 +184,17 @@ async def _media_to_text(
                 messages=[UserMessage(content=[TextPart(text=_CAPTION_PROMPT), part])],
                 timeout=120,
             )
+            request.extra.update(extra)
             response = await invoke("chat", request, model, token)
         else:
-            request = TranscriptionRequest(audio=part, timeout=120)
+            if model is None:
+                settings = get_llm_config().deepseek_tools
+                if (
+                    not settings.asr_enabled
+                    or converter != f"deepseek-tools:{settings.provider}"
+                ):
+                    return None
+            request = TranscriptionRequest(audio=part, timeout=120, extra=extra)
             response = await invoke("stt", request, model, token)
         if response is not None:
             if record_usage:
@@ -168,18 +205,18 @@ async def _media_to_text(
             text = response.text
     except LLMException as e:
         label = {"image": "图片", "video": "视频", "audio": "语音"}[kind]
-        logger.warning(f"模型 {model} 转换{label}失败: {e}")
+        logger.warning(error_summary(e, f"转换{label}"))
         return None
     if not (text := text.strip()):
         return None
-    _media_text_cache[key] = text
-    if len(_media_text_cache) > 256:
+    cache[key] = text
+    if cache is _media_text_cache and len(_media_text_cache) > 256:
         _media_text_cache.popitem(last=False)
     return text
 
 
 def _converter(
-    modality: str, routes: list[Route], *, text_only: bool = False
+    modality: str, routes: list[Route], *, text_only: bool = False, context=None
 ) -> tuple[type[MediaPart], str | None, str] | None:
     """取对话线路不支持的媒体所对应的转换模型
 
@@ -191,7 +228,10 @@ def _converter(
         tuple | None: (片段类型, 转换模型, 标签)，任一线路支持该模态或
             未配置可用的转换模型时为 None
     """
-    if any(not unmet_needs(route, {modality}) for route in routes):
+    native = any(not unmet_needs(route, {modality}) for route in routes)
+    scope = ("media:stt" if modality == "audio" else "media:chat", "")
+    scopes = context.run.route_scopes if context else {}
+    if native and (not context or scope in scopes):
         return None
     part_type, task, label = {
         "image": (ImagePart, "vision", "图片描述"),
@@ -200,8 +240,8 @@ def _converter(
     }[modality]
     from zhenxun.services.ai.run.context import get_current_run_context
 
-    context = get_current_run_context()
-    scene = context.state.get("_scene_configuration", {}) if context else {}
+    current = context or get_current_run_context()
+    scene = current.state.get("_scene_configuration", {}) if current else {}
     model = scene.get("effective", {}).get("stt") if task == "stt" else None
     model = model or get_default_model(task)
     if text_only and not model and task == "vision":
@@ -218,6 +258,15 @@ def _converter(
             pass
     if not model:
         settings = get_llm_config().deepseek_tools
+        official = f"deepseek-tools:{settings.provider}"
+        allowed = scopes.setdefault(
+            scope,
+            frozenset([official])
+            if (settings.asr_enabled if task == "stt" else settings.ocr_enabled)
+            else frozenset(),
+        )
+        if native or official not in allowed:
+            return None
         if modality == "audio" and settings.asr_enabled:
             return part_type, None, label
         if modality == "image" and settings.ocr_enabled:
@@ -227,12 +276,21 @@ def _converter(
     try:
         candidates = resolve_routes(model, route_task)
     except LLMException as e:
+        scopes.setdefault(scope, frozenset())
+        if native:
+            return None
         if task == "stt" and scene.get("overrides", {}).get("stt"):
             raise
-        logger.warning(f"{label}模型 {model} 不可用: {e}")
+        logger.warning(error_summary(e, f"{label}模型不可用"))
         return None
-    if task == "vision" and all(unmet_needs(route, {"image"}) for route in candidates):
-        logger.warning(f"视觉模型 {model} 不支持图片输入，已跳过{label}")
+    # 原线路可直接读图时也先记住允许的转述目标，故障转移不得扩大范围。
+    ids = frozenset(
+        r.health_id
+        for r in candidates
+        if task != "vision" or not unmet_needs(r, {"image"})
+    )
+    allowed = scopes.setdefault(scope, ids)
+    if native or not ids.intersection(allowed):
         return None
     return part_type, model, label
 
@@ -264,9 +322,13 @@ async def describe_text_input(part: MediaPart, token, record_usage=None) -> str:
 
 
 async def _describe_media(
-    request: Any, routes: list[Route], token: CancellationToken | None
+    request: Any,
+    routes: list[Route],
+    token: CancellationToken | None,
+    *,
+    budget: _RequestBudget | None = None,
 ) -> Any:
-    """对话线路都不支持图片、语音或视频输入时，用视觉模型 (default_models.vision)
+    """候选线路不支持图片、语音或视频输入时，用视觉模型 (default_models.vision)
     描述图片和视频截帧、用语音识别模型 (default_models.stt) 转写语音，替换为文字
 
     转换结果同时记在原片段的 metadata["text"] 中，供短期记忆保存；转换失败或
@@ -282,8 +344,12 @@ async def _describe_media(
     """
     if not isinstance(request, ChatRequest):
         return request
+    kinds = {p.type for message in request.messages for p in message.content}
     converters = [
-        c for m in ("image", "audio", "video") if (c := _converter(m, routes))
+        c
+        for m in ("image", "audio", "video")
+        if m in kinds
+        and (c := _converter(m, routes, context=budget.context if budget else None))
     ]
     targets = {
         id(part): (part, model, label)
@@ -294,14 +360,11 @@ async def _describe_media(
     }
     if not targets:
         return request
-    results = await asyncio.gather(
-        *(_media_to_text(part, model, token) for part, model, _ in targets.values())
-    )
-    texts = {
-        key: wrap_untrusted(text, targets[key][2])
-        for key, text in zip(targets, results)
-        if text
-    }
+    texts = {}
+    for key, (part, model, label) in targets.items():
+        text = await _media_to_text(part, model, token, budget=budget)
+        if text:
+            texts[key] = wrap_untrusted(text, label)
     if not texts:
         return request
     for key, text in texts.items():
@@ -316,7 +379,9 @@ async def _describe_media(
             TextPart(text=texts[id(part)]) if id(part) in texts else part
             for part in message.content
         ]
-        messages.append(model_copy(message, update={"content": content}))
+        messages.append(
+            model_copy(message, update={"content": content, "token_cost": None})
+        )
     logger.debug(f"已将 {len(texts)} 个媒体片段转换为文字")
     return model_copy(request, update={"messages": messages})
 
@@ -353,9 +418,26 @@ async def invoke(
         and not get_default_model("stt")
         and get_llm_config().deepseek_tools.asr_enabled
     ):
-        from .deepseek_tools import transcribe
+        from zhenxun.services.ai.run.context import get_current_run_context
 
-        pending = transcribe(request.audio, token=token)
+        from .deepseek_tools import official_provider, transcribe
+
+        parent = request.extra.get("_media_budget")
+        budget = parent or _RequestBudget.start(request, 0)
+        if not parent and not budget.context:
+            budget.context = get_current_run_context()
+        account = official_provider().name
+
+        async def before_upload():
+            """转码可能跨越配置更新；上传前复核本轮授权，最后才计费。"""
+            await budget.check_access(token)
+            settings = get_llm_config().deepseek_tools
+            if not settings.asr_enabled or official_provider().name != account:
+                raise ConfigurationException("语音转写配置已变化，未上传音频。")
+            if parent:
+                parent.charge_media()
+
+        pending = transcribe(request.audio, token=token, before_upload=before_upload)
         try:
             return (
                 await asyncio.wait_for(pending, request.timeout)
@@ -364,26 +446,42 @@ async def invoke(
             )
         except asyncio.TimeoutError as exc:
             raise NetworkTimeoutException("DeepSeek ASR 请求超时，未自动重发") from exc
-    routes = resolve_routes(model, task)
+    conversion = request.extra.get("_media_budget") is not None
+
+    def candidates():
+        routes = resolve_routes(model, task)
+        if conversion and task == "chat":
+            routes = [r for r in routes if not unmet_needs(r, {"image"})]
+            if not routes:
+                raise ConfigurationException("转述模型当前无法接收图片。")
+        return routes
+
+    routes = candidates()
     if task == "chat":
         messages = lift_tool_media(request.messages)
         if messages is not request.messages:
             request = model_copy(request, update={"messages": messages})
-        request = await _describe_media(request, routes, token)
+    pending = execute(
+        task,
+        routes,
+        request,
+        token,
+        target=model,
+        resolve=candidates,
+        prepare_media=_describe_media if task == "chat" and not conversion else None,
+    )
     if not request.timeout:
-        return await execute(task, routes, request, token)
+        return await pending
     try:
-        return await asyncio.wait_for(
-            execute(task, routes, request, token), request.timeout
-        )
+        return await asyncio.wait_for(pending, request.timeout)
     except asyncio.TimeoutError as e:
         raise NetworkTimeoutException(f"请求超过 {request.timeout} 秒未完成") from e
 
 
 def _wrap_error(action: str, error: Exception) -> LLMException:
     friendly = get_user_friendly_error_message(error)
-    logger.error(f"{action}失败: {error} | 建议: {friendly}", e=error)
-    return LLMException(f"{action}失败: {friendly}", cause=error)
+    logger.error(error_summary(error, action))
+    return LLMException(f"{action}失败: {friendly}", details={"stage": action})
 
 
 async def chat(
@@ -628,7 +726,7 @@ async def generate(
         messages=messages, config=config, timeout=timeout, extra=extra or {}
     )
     capabilities = request.extra.pop("__sys_capabilities", [])
-    run_context = request.extra.pop("run_context", None)
+    run_context = request.extra.get("run_context")
     try:
         if not capabilities:
             return await invoke("chat", request, model, token)

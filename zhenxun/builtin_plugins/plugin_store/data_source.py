@@ -9,6 +9,7 @@ import tempfile
 import time
 from typing import Any, ClassVar
 
+from packaging.utils import canonicalize_name
 import ujson as json
 
 from zhenxun import ui
@@ -18,13 +19,17 @@ from zhenxun.models.plugin_info import PluginInfo
 from zhenxun.services.cache.bounded_ttl import BoundedTTLCache
 from zhenxun.services.log import logger
 from zhenxun.services.network_proxy import core_network_operation
+from zhenxun.services.plugin_declarations import DECLARATION_FILES, declaration_files
 from zhenxun.services.plugin_init import PluginInitManager
 from zhenxun.services.plugin_store.operation_journal import set_operation_progress
 from zhenxun.services.plugin_store.plugin_store_receipts import (
     StoreReceiptStore,
     store_receipt,
 )
-from zhenxun.services.plugin_store.plugin_store_transaction import stage_operation
+from zhenxun.services.plugin_store.plugin_store_transaction import (
+    replaces_source_owners,
+    stage_operation,
+)
 from zhenxun.services.runtime_mutation import (
     coordinated_store_operation,
 )
@@ -593,9 +598,12 @@ class StoreManager:
             return f"插件 {plugin_name} 已是最新版本"
         mode = operation.get("apply_mode")
         if mode == "hot_reloaded":
-            if action in {"热重载", "卸载"}:
-                return f"插件 {plugin_name} 已{action}"
-            return f"插件 {plugin_name} 已{action}并热加载"
+            info = f"插件 {plugin_name} 已{action}"
+            if action not in {"热重载", "卸载"}:
+                info += "并热加载"
+            if "plugin_cache_pending" in operation.get("notes", []):
+                info += "，运行时缓存待同步，系统将自动重试"
+            return info
         if mode == "restart_requested":
             return f"插件 {plugin_name} 已{action}，已请求受控重启"
         if mode == "restart_pending":
@@ -719,6 +727,7 @@ class StoreManager:
                 path=candidate,
                 dependency_inputs=result.dependency_inputs,
             )
+            receipt["local_path"] = path.as_posix()
 
             def stage(reason: str) -> dict[str, Any]:
                 return stage_operation(
@@ -737,7 +746,7 @@ class StoreManager:
                     operation_id=operation_id,
                 )
 
-            if result.dependency_changes:
+            if result.dependency_changes or replaces_source_owners(path):
                 set_operation_progress(
                     operation_id,
                     stage="deploy",
@@ -1259,16 +1268,18 @@ class StoreManager:
             deploy_files.append((staged_path, destination_path))
 
         required_download_files = download_files.copy()
-        requirement_files = [
-            staging_root / Path(file.path)
-            for file in files
-            if Path(file.path).name in {"requirement.txt", "requirements.txt"}
-        ]
+        # 多插件仓库根声明不能分摊给每个插件；独立同名仓库可有 src 布局。
+        entry = staging_root / repository_plugin_path
+        repo = (plugin_info.github_url or repo_url).split("/tree/")[0]
+        repo_name = repo.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        roots = [entry] if plugin_info.is_dir else []
         root_requirements: list[tuple[str, Path]] = []
-        if not requirement_files:
+        if entry != staging_root and canonicalize_name(repo_name) == canonicalize_name(
+            entry.name
+        ):
+            roots.insert(0, staging_root)
             root_requirements = [
-                ("requirement.txt", staging_root / "requirement.txt"),
-                ("requirements.txt", staging_root / "requirements.txt"),
+                (name, staging_root / name) for name in DECLARATION_FILES
             ]
             download_files.extend(root_requirements)
 
@@ -1295,13 +1306,7 @@ class StoreManager:
             ):
                 raise PluginStoreException(f"二进制文件下载为空: {source_path}")
 
-        requirement_files = [path for path in requirement_files if path.is_file()]
-        if root_requirements:
-            requirement_files = [
-                path for _, path in root_requirements if path.is_file()
-            ]
-
-        return deploy_files, requirement_files
+        return deploy_files, declaration_files(*roots)
 
     @classmethod
     async def remove_plugin(cls, index_or_module: str) -> str:

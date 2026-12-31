@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from zhenxun.services.ai.core.exceptions import error_summary
 from zhenxun.services.log import logger
 
 from ....base_model import Result
@@ -219,7 +220,7 @@ async def _run(
     try:
         await _run_console(payload, persona, queue, receipt, management_check, subject)
     except Exception as error:
-        logger.warning(f"控制台运行未完成: {type(error).__name__}", "WebUi")
+        logger.warning(error_summary(error, "控制台运行"), "WebUi")
         if not receipt.get("done_emitted"):
             queue.put_nowait(
                 {
@@ -485,6 +486,9 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
             "agent_unavailable_reason": reason,
             "diagnostics": {
                 "dsh": context.run.operations.get("dsh"),
+                "configured_model": context.run.current_model,
+                "actual_model": context.run.actual_model,
+                "model_request": context.run.model_request,
                 "tool_conflicts": context.state.get("_tool_conflicts", []),
                 "operation_uncertain": report["operation_uncertain"],
                 "tool_uncertain": report["tool_uncertain"],
@@ -557,10 +561,16 @@ async def _run_console(payload, persona, queue, receipt, management_check, subje
     except (ControlFlowExit, Exception) as error:
         if not finalized:
             await finalize(None, error)
-        logger.warning(f"控制台对话结束: {type(error).__name__}", "WebUi")
+        logger.warning(error_summary(error, "控制台对话"), "WebUi")
     finally:
         delivery = context.state.get("_delivery", {})
-        fields = ("status", "uncertain", "operation_uncertain", "tool_uncertain")
+        fields = (
+            "status",
+            "attempted",
+            "uncertain",
+            "operation_uncertain",
+            "tool_uncertain",
+        )
         await queue.put(
             {
                 "type": "settled",

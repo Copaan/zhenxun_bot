@@ -9,6 +9,8 @@ from ruamel.yaml import YAML
 from zhenxun.configs.utils import PluginExtraData, PluginSetting
 from zhenxun.models.plugin_info import PluginInfo
 from zhenxun.models.plugin_limit import PluginLimit
+from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
+from zhenxun.services.db_context.write import notify_bulk_write, write_scope
 from zhenxun.services.log import logger
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
@@ -222,56 +224,10 @@ async def _reconcile_plugins() -> list[str]:
         logger.debug("插件元数据与限制声明未变化，跳过启动期数据库写入")
         return load_plugin
 
-    existing_plugins = await PluginInfo.all()
-    existing_by_path = {plugin.module_path: plugin for plugin in existing_plugins}
-    create_list = []
-    update_list = []
-    type_updates = []
-    for plugin in plugin_list:
-        existing = existing_by_path.get(plugin.module_path)
-        if existing is None:
-            create_list.append(plugin)
-        else:
-            changed = False
-            if (
-                existing.plugin_type is None
-                or plugin.plugin_type in {PluginType.HIDDEN, PluginType.PARENT}
-            ) and existing.plugin_type != plugin.plugin_type:
-                existing.plugin_type = plugin.plugin_type
-                type_updates.append(existing)
-            for field in _PLUGIN_REFRESH_FIELDS:
-                desired = getattr(plugin, field, None)
-                if _value(getattr(existing, field, None)) != _value(desired):
-                    setattr(existing, field, desired)
-                    changed = True
-            if changed:
-                update_list.append(existing)
     if plugins_changed:
-        if create_list:
-            await PluginInfo.bulk_create(create_list, 10)
-        if update_list:
-            # 使用逐条保存替代 bulk_update，避免 SQLite 兼容性问题
-            for plugin in update_list:
-                await plugin.save(update_fields=_PLUGIN_REFRESH_FIELDS)
-        for plugin in type_updates:
-            await PluginInfo.filter(id=plugin.id).update(plugin_type=plugin.plugin_type)
-        current_loaded = {
-            plugin.module_path for plugin in existing_plugins if plugin.load_status
-        }
-        desired_loaded = set(load_plugin)
-        if current_loaded != desired_loaded:
-            if desired_loaded:
-                await PluginInfo.filter(module_path__in=desired_loaded).update(
-                    load_status=True
-                )
-            await PluginInfo.filter(module_path__not_in=desired_loaded).update(
-                load_status=False
-            )
-    from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
-
-    if plugins_changed:
-        await PluginInfoMemoryCache.refresh()
-        commit_reconcile("plugins", plugin_fingerprint)
+        await _sync_plugin_rows(plugin_list, set(load_plugin))
+        if PluginInfoMemoryCache.is_loaded():
+            commit_reconcile("plugins", plugin_fingerprint)
     if limits_changed:
         if limit_list:
             for limit in limit_list:
@@ -285,3 +241,39 @@ async def _reconcile_plugins() -> list[str]:
         }
         commit_reconcile("plugin_limits", payload_fingerprint(limit_payload))
     return load_plugin
+
+
+async def _sync_plugin_rows(plugins: list[PluginInfo], loaded: set[str]) -> None:
+    """只写入声明与加载状态的差异，批次结束时统一发布插件快照。"""
+    by_path = {row.module_path: row for row in await PluginInfo.all()}
+    current = {path for path, row in by_path.items() if row.load_status}
+    create_list = []
+    async with write_scope():
+        for plugin in plugins:
+            existing = by_path.get(plugin.module_path)
+            if existing is None:
+                plugin.load_status = plugin.module_path in loaded
+                create_list.append(plugin)
+                continue
+            changes = {
+                field: getattr(plugin, field)
+                for field in _PLUGIN_REFRESH_FIELDS
+                if _value(getattr(existing, field)) != _value(getattr(plugin, field))
+            }
+            if (
+                existing.plugin_type is None
+                or plugin.plugin_type in {PluginType.HIDDEN, PluginType.PARENT}
+            ) and existing.plugin_type != plugin.plugin_type:
+                changes["plugin_type"] = plugin.plugin_type
+            if changes:
+                await PluginInfo.filter(id=existing.id).update(**changes)
+        if create_list:
+            await PluginInfo.bulk_create(create_list, 10)
+        enable = (loaded - current) & by_path.keys()
+        disable = current - loaded
+        if enable:
+            await PluginInfo.filter(module_path__in=enable).update(load_status=True)
+        if disable:
+            await PluginInfo.filter(module_path__in=disable).update(load_status=False)
+        # 上次写入已提交但快照失败时，即使没有差异也要重新同步。
+        await notify_bulk_write(PluginInfo)

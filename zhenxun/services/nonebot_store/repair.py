@@ -15,10 +15,9 @@ from .dependencies import (
     PROJECT_NAME,
     DependencyAnalysisError,
     _compile,
+    core_constraints,
     dependency_floors,
     environment_report,
-    project_closure,
-    protected_core,
 )
 from .environment import capture_environment
 
@@ -85,10 +84,6 @@ def package_usage(snapshot) -> dict[str, dict[str, Any]]:
     返回:
         dict[str, dict[str, Any]]: 包名 -> 使用情况
     """
-    from zhenxun.services.plugin_store.plugin_store_receipts import (
-        receipt_dependency_inputs,
-    )
-
     from .environment import (
         dependency_roots,
         distribution_modules,
@@ -96,10 +91,9 @@ def package_usage(snapshot) -> dict[str, dict[str, Any]]:
         reachable_packages,
     )
 
-    roots = [raw for _, raw in dependency_roots(snapshot.manifest)]
-    roots.extend(
-        raw for values in receipt_dependency_inputs().values() for raw in values
-    )
+    roots = [
+        raw for _, raw in dependency_roots(snapshot.manifest, snapshot.store_inputs)
+    ]
     roots.extend(sorted(snapshot.layer))
     declared = reachable_packages(roots, snapshot.selected)
     imports = imported_modules([Path("zhenxun")])
@@ -251,7 +245,9 @@ def _layer_rebuild_preview(report: dict[str, Any], snapshot) -> dict[str, Any]:
     }
 
 
-async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
+async def preview_layer_repair(
+    report: dict[str, Any], *, snapshot=None
+) -> dict[str, Any]:
     """按冲突分组生成依赖层修复预览，分组外的包版本保持不变
 
     依赖层内容与清单不一致时，只给出按清单重建依赖层的分组。
@@ -262,8 +258,8 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
     返回:
         dict[str, Any]: 修复预览
     """
-    snapshot = capture_environment()
-    from .policy import ORM_PACKAGES, guard_orm_changes, retained_conflicts
+    snapshot = snapshot or await asyncio.to_thread(capture_environment)
+    from .policy import ORM_PACKAGES, removal_protected, retained_conflicts
 
     if environment_report(snapshot=snapshot)["fingerprint"] != report["fingerprint"]:
         raise DependencyAnalysisError("environment_analysis_stale")
@@ -271,8 +267,15 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
         return _layer_rebuild_preview(report, snapshot)
     manifest, current = snapshot.manifest, snapshot.versions
     base = {name: dist.version for name, dist in snapshot.base.items()}
-    core = protected_core()
+    core = core_constraints(base)
     floors = dependency_floors()
+    from .environment import dependency_roots
+
+    store_roots = [
+        Requirement(raw)
+        for owner, raw in dependency_roots(manifest, snapshot.store_inputs)
+        if owner.startswith("source:")
+    ]
     plugins = {name for name in current if name.startswith("nonebot-plugin-")}
     plugins.update(
         canonicalize_name(p["project_link"]) for p in manifest["plugins"].values()
@@ -338,6 +341,12 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
                     req.marker = None
                     inputs.append(str(req))
             inputs.extend(
+                str(req)
+                for req in store_roots
+                if canonicalize_name(req.name) in scope
+                and (not req.marker or req.marker.evaluate())
+            )
+            inputs.extend(
                 f"{name}=={core[name]}" if name in core else name
                 for name in group_roots
             )
@@ -345,6 +354,7 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
                 name: version for name, version in current.items() if name not in scope
             }
             constraints.update(fixed)
+            inputs = list(dict.fromkeys(inputs))
             resolved, detail = await _compile(
                 inputs,
                 constraints,
@@ -372,7 +382,6 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
                     detail,
                     details=group["issues"],
                 )
-            guard_orm_changes(current, {**current, **resolved})
             if (set(resolved) - scope) & (roots - group_roots):
                 raise DependencyAnalysisError("dependency_repair_scope_changed")
             for name, version in resolved.items():
@@ -404,14 +413,7 @@ async def preview_layer_repair(report: dict[str, Any]) -> dict[str, Any]:
         except DependencyAnalysisError as error:
             group.update(code=error.code, diagnostic=str(error), details=error.details)
             group["changes"], group["package_updates"] = [], {}
-    await _explain_blocked(
-        groups,
-        snapshot,
-        set(core)
-        | set(project_closure())
-        | set(ORM_PACKAGES)
-        | set(FORBIDDEN_LAYER_PACKAGES),
-    )
+    await _explain_blocked(groups, snapshot, removal_protected())
     return {
         "base_manifest": manifest,
         "bound_conflicts": retained_conflicts(snapshot, set()),

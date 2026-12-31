@@ -652,6 +652,11 @@ class Agent:
             AgentRunResult[Any]: 运行结果
         """
         config = self._effective_config()
+        context.run.route_scopes.clear()
+        context.run.working_routes.clear()
+        context.run.media_descriptions.clear()
+        context.run.actual_model = None
+        context.run.model_request = None
         context.run.user_input = text
         context.run.agent_name = self.name
         context.run.tool_max_retries = config.reflexion_retries

@@ -117,7 +117,7 @@ async def _media(part: Any, default_mime: str) -> dict[str, Any]:
     return payload
 
 
-async def _part(part: Any) -> dict[str, Any] | None:
+async def _part(part: Any, route) -> dict[str, Any] | None:
     if isinstance(part, TextPart):
         payload: dict[str, Any] | None = {"text": part.text}
     elif isinstance(part, ThoughtPart):
@@ -140,7 +140,9 @@ async def _part(part: Any) -> dict[str, Any] | None:
         }
     else:
         payload = None
-    if payload is not None and isinstance(data := replay_data(part, PROTOCOL), dict):
+    if payload is not None and isinstance(
+        data := replay_data(part, PROTOCOL, route), dict
+    ):
         payload.update(data)
     return payload
 
@@ -195,13 +197,17 @@ async def build_contents(
         elif isinstance(message, AssistantMessage):
             parts = []
             for part in message.content:
-                if isinstance(part, ThoughtPart) and not replay_data(part, PROTOCOL):
+                if isinstance(part, ThoughtPart) and not replay_data(
+                    part, PROTOCOL, route
+                ):
                     continue
-                if payload := await _part(part):
+                if payload := await _part(part, route):
                     parts.append(payload)
             append("model", parts)
         else:
-            parts = [payload for p in message.content if (payload := await _part(p))]
+            parts = [
+                payload for p in message.content if (payload := await _part(p, route))
+            ]
             append("user", parts)
     return contents, system
 
@@ -375,16 +381,14 @@ def _grounding(data: dict[str, Any]) -> LLMGroundingMetadata:
 
 def _candidate(route, payload: dict[str, Any]) -> dict[str, Any]:
     feedback = payload.get("promptFeedback") or {}
-    if reason := feedback.get("blockReason"):
+    if feedback.get("blockReason"):
         raise ContentFilteredException(
-            f"[{route.name}] 输入被安全策略拦截: {reason}",
-            details={"safety_ratings": feedback.get("safetyRatings")},
+            f"[{route.name}] 输入被安全策略拦截",
         )
     candidates = payload.get("candidates")
     if not candidates:
         raise ResponseParseException(
             f"[{route.name}] 响应中没有 candidates",
-            details={"response": str(payload)[:500]},
         )
     candidate = candidates[0]
     if not (candidate.get("content") or {}).get("parts") and (
@@ -403,7 +407,7 @@ def parse_chat(route, request: Any, payload: dict[str, Any]) -> ChatResponse:
     for item in (candidate.get("content") or {}).get("parts") or []:
         signature = item.get("thoughtSignature")
         metadata = (
-            replay_metadata(PROTOCOL, {"thoughtSignature": signature})
+            replay_metadata(PROTOCOL, route, {"thoughtSignature": signature})
             if signature
             else None
         )
@@ -474,7 +478,7 @@ async def build_embedding(route, request: EmbeddingRequest) -> HttpCall:
                 if isinstance(part, TextPart) or (
                     allowed and route.profile.accepts_input(modality)
                 ):
-                    parts.append(await _part(part))
+                    parts.append(await _part(part, route))
         else:
             parts = [{"text": request.batch.to_text_only(route.name)[index]}]
         parts = [p for p in parts if p] or [{"text": " "}]
@@ -575,7 +579,7 @@ def parse_image(route, request: ImageRequest, payload: dict[str, Any]):
     """解码图像生成响应"""
     response = parse_chat(route, request, payload)
     if not response.images:
-        raise NoImageException(f"[{route.name}] 响应中没有图片: {response.text[:200]}")
+        raise NoImageException(f"[{route.name}] 响应中没有图片")
     return ImageResponse(content_parts=response.content_parts, raw_response=payload)
 
 

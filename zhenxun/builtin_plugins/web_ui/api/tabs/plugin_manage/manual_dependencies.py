@@ -11,6 +11,7 @@ import os
 
 from zhenxun.services.nonebot_store.dependencies import (
     DependencyAnalysisError,
+    environment_report_async,
     safe_process_error,
 )
 from zhenxun.services.nonebot_store.manual import (
@@ -28,7 +29,6 @@ from zhenxun.services.nonebot_store.storage import (
 from zhenxun.services.nonebot_store.storage import (
     defer_transaction,
     draft_transaction,
-    load_manifest,
     save_manifest,
     utc_now,
 )
@@ -54,6 +54,15 @@ _OWNER = "dependencies:manual"
 
 def _revision(transaction: dict | None) -> str:
     return str((transaction or {}).get("revision") or "")
+
+
+async def _ensure_current(plan: dict, pending: dict | None) -> None:
+    """核对生成预览时的活动环境和待生效事务，不重新求解。"""
+    report = await environment_report_async()
+    if report["fingerprint"] != plan["fingerprint"] or _revision(
+        pending_transaction()
+    ) != _revision(pending):
+        raise DependencyAnalysisError("dependency_preview_changed")
 
 
 def _failure(error: Exception) -> Result:
@@ -95,7 +104,7 @@ async def preview(payload: InstallDependenciesPayload) -> Result:
             payload.manual_only or pending.get("state") != "pending_restart"
         ):
             return Result.fail("dependency_transaction_pending", code=409)
-        manifest = (pending or {}).get("target_manifest") or load_manifest()
+        manifest = (pending or {}).get("target_manifest")
         plan = await preview_manual_dependencies(
             payload.dependencies,
             payload.handle_type,
@@ -192,22 +201,23 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 resolution=payload.resolution,
             )
             plan = (
-                _PREVIEWS.get(str(payload.preview_id))
-                if payload.preview_id
-                and not payload.only_unreferenced
-                and not payload.manual_only
-                and not payload.resolution
-                and not payload.remove_conflicts
-                else None
+                _PREVIEWS.get(str(payload.preview_id)) if payload.preview_id else None
             )
-            recomputed = False
-            if (
-                not plan
-                or plan.get("request_digest") != expected_digest
+            if payload.preview_id and not plan:
+                return Result.fail("dependency_preview_changed", code=409)
+            if plan and (
+                plan.get("request_digest") != expected_digest
                 or _revision(pending) != plan.get("pending_revision")
             ):
-                recomputed = True
-                manifest = (pending or {}).get("target_manifest") or load_manifest()
+                return Result.fail("dependency_preview_changed", code=409)
+            if (
+                not plan
+                or payload.only_unreferenced
+                or payload.manual_only
+                or payload.resolution
+                or payload.remove_conflicts
+            ):
+                manifest = (pending or {}).get("target_manifest")
                 plan = await preview_manual_dependencies(
                     payload.dependencies,
                     payload.handle_type,
@@ -224,6 +234,12 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
 
                     plan["summary_revision"] = calc_summary_revision(plan)
             if (
+                payload.expected_fingerprint
+                and payload.expected_fingerprint != plan["fingerprint"]
+            ):
+                return Result.fail("dependency_preview_changed", code=409)
+            await _ensure_current(plan, pending)
+            if (
                 payload.handle_type == "uninstall"
                 and payload.only_unreferenced
                 and (in_use := plan.get("impact_warnings") or [])
@@ -237,7 +253,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                 payload.manual_only
                 or payload.resolution
                 or payload.remove_conflicts
-                or (recomputed and payload.summary_revision)
+                or payload.summary_revision
             ) and plan["summary_revision"] != payload.summary_revision:
                 return Result.fail(
                     "dependency_preview_changed",
@@ -267,6 +283,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                         "action": payload.handle_type,
                     }
                 )
+                recorded = True
                 target = deepcopy(plan["target_manifest"])
                 result = await _operation_result(
                     "applied",
@@ -277,6 +294,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                     retained=plan["retained"],
                     restart_required=False,
                 )
+                await _ensure_current(plan, pending)
                 target.setdefault("declaration_receipts", {})[identity] = {
                     **result,
                     "request_binding": binding,
@@ -345,6 +363,7 @@ async def _apply(payload: InstallDependenciesPayload, binding: str) -> Result:
                         detail="正在重建卸载后的依赖层…",
                     )
                 built = await prepare_generation(transaction)
+                await _ensure_current(plan, pending)
                 stage_generation(transaction, built)
                 staged = True
             update_pending_restart(

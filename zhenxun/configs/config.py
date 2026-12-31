@@ -30,6 +30,8 @@ class BotSetting(BaseModel):
     """官bot id:账号id"""
     ext_path: list[str] = Field(default_factory=list)
     """第三方插件路径"""
+    auto_install_plugin_dependencies: bool = True
+    """就绪后是否按手动源码插件的内容和声明自动尝试一次依赖补齐"""
     qq_adapter_load: bool = False
     """是否加载 QQ 官方适配器"""
     telegram_adapter_load: bool = False

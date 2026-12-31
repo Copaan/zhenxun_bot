@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import io
 import json
 from pathlib import Path, PurePosixPath
@@ -21,6 +22,7 @@ from packaging.utils import canonicalize_name
 from zhenxun.services.log import logger
 from zhenxun.services.nonebot_store import dependencies as dep_mod
 from zhenxun.services.nonebot_store import environment as env_mod
+from zhenxun.services.plugin_declarations import declaration_files, read_declarations
 from zhenxun.services.plugin_host import plugin_host
 from zhenxun.services.plugin_host.models import ApplyMode
 from zhenxun.services.plugin_store.operation_journal import (
@@ -30,14 +32,10 @@ from zhenxun.services.plugin_store.operation_journal import (
 from zhenxun.services.plugin_store.plugin_store_receipts import StoreReceiptStore
 from zhenxun.services.plugin_store.plugin_store_transaction import (
     preflight_source_requirements,
+    replaces_source_owners,
     stage_operation,
 )
 from zhenxun.utils.pythonpath import INSTANCE_ROOT
-
-try:
-    import tomllib
-except ImportError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore[no-redef]
 
 STAGING_ROOT = INSTANCE_ROOT / "data/runtime/plugin-archive-staging"
 PLUGINS_ROOT = INSTANCE_ROOT / "zhenxun/plugins"
@@ -53,6 +51,7 @@ _ARCHIVE_PROGRESS_STEPS: list[tuple[str, str]] = [
 ]
 
 _IGNORED_PARTS = frozenset({"__MACOSX", ".git", "__pycache__", ".DS_Store", ".venv"})
+_NON_ENTRY_DIRS = frozenset({"test", "tests", "example", "examples"})
 _UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _IMPORT_TO_PACKAGE = {
     "PIL": "pillow",
@@ -229,9 +228,9 @@ def _detect_plugin_root(extract_dir: Path, filename: str) -> tuple[str, Path, st
     current = extract_dir
     for _ in range(3):
         children = [p for p in current.iterdir() if p.name not in _IGNORED_PARTS]
-        dirs = [p for p in children if p.is_dir()]
+        dirs = [p for p in children if p.is_dir() and p.name not in _NON_ENTRY_DIRS]
         files = [p for p in children if p.is_file()]
-        if len(dirs) == 1 and not any(f.name == "__init__.py" for f in files):
+        if len(dirs) == 1 and not any(f.suffix == ".py" for f in files):
             only_dir = dirs[0]
             if (only_dir / "__init__.py").is_file():
                 return "package", only_dir, _normalize_module_name(only_dir.name)
@@ -239,7 +238,7 @@ def _detect_plugin_root(extract_dir: Path, filename: str) -> tuple[str, Path, st
             sub_dirs = [
                 p
                 for p in only_dir.iterdir()
-                if p.is_dir() and p.name not in _IGNORED_PARTS
+                if p.is_dir() and p.name not in _IGNORED_PARTS | _NON_ENTRY_DIRS
             ]
             if len(sub_dirs) == 1 and (sub_dirs[0] / "__init__.py").is_file():
                 return "package", sub_dirs[0], _normalize_module_name(sub_dirs[0].name)
@@ -256,9 +255,9 @@ def _detect_plugin_root(extract_dir: Path, filename: str) -> tuple[str, Path, st
     pkg_candidates = [
         p
         for p in sorted(current.rglob("__init__.py"))
-        if not any(part in _IGNORED_PARTS for part in p.parts)
-        and "tests" not in p.parts
-        and "test" not in p.parts
+        if not (_IGNORED_PARTS | _NON_ENTRY_DIRS).intersection(
+            p.relative_to(current).parts[:-1]
+        )
     ]
     if pkg_candidates:
         pkg_candidates.sort(key=lambda p: (not _file_has_plugin_meta(p), len(p.parts)))
@@ -269,7 +268,9 @@ def _detect_plugin_root(extract_dir: Path, filename: str) -> tuple[str, Path, st
     py_files = [
         p
         for p in sorted(current.rglob("*.py"))
-        if not any(part in _IGNORED_PARTS for part in p.parts)
+        if not (_IGNORED_PARTS | _NON_ENTRY_DIRS).intersection(
+            p.relative_to(current).parts[:-1]
+        )
     ]
     if len(py_files) == 1:
         return "file", py_files[0], _normalize_module_name(py_files[0].stem)
@@ -333,62 +334,35 @@ def _extract_static_plugin_meta(source_path: Path) -> dict[str, str]:
     return meta
 
 
-def _collect_declared_requirements(
-    extract_dir: Path,
-) -> tuple[list[str], list[Path], list[str]]:
-    req_files = [
+def _archive_declarations(extract_dir: Path, source_path: Path) -> list[Path]:
+    """只认入口及其所属的项目根，兼容 repo/src/pkg 和单文件布局。"""
+    if source_path == extract_dir:
+        return declaration_files(source_path)
+    parent = source_path.parent
+    entry = source_path if source_path.is_dir() else parent
+    siblings = [
         p
-        for p in sorted(extract_dir.rglob("*"))
-        if p.is_file() and p.name.lower() in {"requirements.txt", "requirement.txt"}
+        for p in parent.glob("*/__init__.py")
+        if p.parent != entry and p.parent.name not in _NON_ENTRY_DIRS
     ]
-    reqs: list[str] = []
+    if siblings:
+        return declaration_files(entry) if entry != parent else []
+    project = parent
+    if parent != extract_dir and parent.name in {"src", "plugins"}:
+        project = parent.parent
+    return declaration_files(project, entry)
+
+
+def _collect_declared_requirements(
+    extract_dir: Path, source_path: Path | None = None
+) -> tuple[list[str], list[Path], list[str]]:
+    files = _archive_declarations(extract_dir, source_path or extract_dir)
     warnings: list[str] = []
-    for req_file in req_files:
-        try:
-            raw_lines = req_file.read_text(
-                encoding="utf-8", errors="ignore"
-            ).splitlines()
-        except OSError:
-            continue
-        for lineno, raw_line in enumerate(raw_lines, start=1):
-            line = raw_line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            if line.startswith("-"):
-                warnings.append(
-                    f"{req_file.name}:{lineno} 包含未自动解析的选项声明: {line[:80]}"
-                )
-                continue
-            try:
-                parsed = Requirement(line)
-            except InvalidRequirement:
-                warnings.append(
-                    f"{req_file.name}:{lineno} 无法解析的依赖声明: {line[:80]}"
-                )
-                continue
-            if parsed.marker and not parsed.marker.evaluate():
-                continue
-            text = str(parsed)
-            if text not in reqs:
-                reqs.append(text)
-    for toml_file in sorted(extract_dir.rglob("pyproject.toml")):
-        try:
-            data = tomllib.loads(toml_file.read_text(encoding="utf-8"))
-        except Exception:
-            warnings.append(f"{toml_file.name} 解析失败，已跳过其中的依赖声明")
-            continue
-        for raw in data.get("project", {}).get("dependencies", []) or []:
-            try:
-                parsed = Requirement(str(raw))
-            except InvalidRequirement:
-                warnings.append(f"{toml_file.name} 无法解析的依赖声明: {str(raw)[:80]}")
-                continue
-            if parsed.marker and not parsed.marker.evaluate():
-                continue
-            text = str(parsed)
-            if text not in reqs:
-                reqs.append(text)
-    return reqs, req_files, warnings
+    try:
+        local = read_declarations(files, warnings=warnings)
+    except dep_mod.DependencyAnalysisError as error:
+        raise PluginArchiveError(error.code, str(error)) from error
+    return local.requirements, files, warnings
 
 
 def _detect_missing_imports(
@@ -456,9 +430,9 @@ async def analyze_plugin_archive(filename: str, content: bytes) -> dict[str, Any
         kind, source_path, suggested_module = _detect_plugin_root(extract_dir, filename)
         plugin_meta = _extract_static_plugin_meta(source_path)
         declared_reqs, req_files, requirement_warnings = _collect_declared_requirements(
-            extract_dir
+            extract_dir, source_path
         )
-        snapshot = env_mod.capture_environment()
+        snapshot = await asyncio.to_thread(env_mod.capture_environment)
         missing_imports = _detect_missing_imports(source_path, declared_reqs, snapshot)
 
         dir_path = PLUGINS_ROOT / suggested_module
@@ -482,14 +456,17 @@ async def analyze_plugin_archive(filename: str, content: bytes) -> dict[str, Any
         dependency_plan: dict[str, Any] = {}
         dependency_error: dict[str, Any] | None = None
         conflict_blockers: list[dict[str, Any]] = []
-        if declared_reqs:
-            combined_req_file = stage_dir / "combined-requirements.txt"
-            combined_req_file.write_text(
-                "\n".join(declared_reqs) + "\n", encoding="utf-8"
-            )
+        if requirement_warnings:
+            dependency_error = {
+                "code": "dependency_requirement_invalid",
+                "message": "请修正压缩包内的无效声明后重新上传",
+                "details": requirement_warnings,
+            }
+        elif declared_reqs:
             try:
                 dependency_plan = await preflight_source_requirements(
-                    [combined_req_file],
+                    req_files,
+                    snapshot=snapshot,
                     store_key=f"local_archive:{suggested_module}",
                     plugin_path=target_path if exists else None,
                     allow_build=True,
@@ -617,18 +594,15 @@ async def install_plugin_archive(
             "plugin_already_exists", f"插件 {target_module} 已存在，请勾选覆盖后重试"
         )
 
-    declared = list(record.get("declared_requirements") or [])
-    for raw in extra_requirements or []:
-        text = str(raw).strip()
-        if text and text not in declared:
-            declared.append(text)
+    req_files = _archive_declarations((stage_dir / "extracted").resolve(), source_path)
+    declared = []
 
     store_key = f"local_archive:{target_module}"
     runtime_module = f"zhenxun.plugins.{target_module}"
     progress_id = operation_id or upload_id
     dep_plan: dict[str, Any] = {}
     try:
-        if declared:
+        if req_files or extra_requirements:
             set_operation_progress(
                 progress_id,
                 stage="dependencies",
@@ -636,11 +610,10 @@ async def install_plugin_archive(
                 percent=25,
                 detail="正在预检插件依赖声明…",
             )
-            req_file = stage_dir / "install-requirements.txt"
-            req_file.write_text("\n".join(declared) + "\n", encoding="utf-8")
             try:
                 dep_plan = await preflight_source_requirements(
-                    [req_file],
+                    req_files,
+                    extra_requirements=extra_requirements,
                     store_key=store_key,
                     plugin_path=(
                         live_path
@@ -650,6 +623,7 @@ async def install_plugin_archive(
                     allow_build=True,
                     resolution=resolution,
                 )
+                declared = dep_plan["candidate_inputs"]
             except dep_mod.DependencyAnalysisError as exc:
                 raise PluginArchiveError(
                     exc.code,
@@ -689,12 +663,13 @@ async def install_plugin_archive(
             "source": "local_archive",
             "module": target_module,
             "runtime_module": runtime_module,
+            "local_path": (env_mod.SOURCE_PLUGIN_ROOT / live_path.name).as_posix(),
             "dependency_inputs": list(declared),
             "filename": record.get("filename", ""),
         }
 
         try:
-            if has_dep_changes:
+            if has_dep_changes or replaces_source_owners(live_path):
                 set_operation_progress(
                     progress_id,
                     stage="deploy",

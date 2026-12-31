@@ -178,6 +178,8 @@ class GroupDetail(BaseModel):
     """群组id"""
     bot_id: str | None = None
     """数据所属账号"""
+    platform_scope: str | None = None
+    channel_id: str = ""
     ava_url: str
     """头像url"""
     name: str

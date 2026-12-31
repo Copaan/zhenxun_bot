@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from zhenxun.services.ai.config import ModelConfig, ProviderConfig, get_llm_config
-from zhenxun.services.ai.core.exceptions import ConfigurationException
+from zhenxun.services.ai.core.exceptions import ConfigurationException, error_summary
 from zhenxun.services.ai.core.models import ModelProfile
 from zhenxun.services.ai.utils.logger import log_llm as logger
 from zhenxun.utils.manager.priority_manager import PriorityLifecycle
@@ -25,7 +25,7 @@ from .discovery import (
     get_snapshot,
     save_snapshots,
 )
-from .health import health_manager
+from .health import effective_provider, health_manager, scope_id
 from .profile import (
     CATALOG_MAX_AGE,
     catalog_status,
@@ -34,7 +34,6 @@ from .profile import (
 )
 from .stats import ModelStats
 
-_group_cache: dict[str, list[str]] = {}
 _profile_cache: dict[str, ModelProfile] = {}
 
 
@@ -69,43 +68,25 @@ def find_model_config(
     return None
 
 
-def _resolve_group(name: str, visited: frozenset[str] = frozenset()) -> list[str]:
+def _resolve_group(
+    name: str, groups: dict[str, list[str]], visited: frozenset[str] = frozenset()
+) -> list[str]:
+    """只展开本次配置快照，避免热加载后的撤权被旧组缓存遮盖。"""
+    if "/" in name:
+        return [name]
     if name in visited:
         logger.warning(f"模型路由组嵌套循环: {name}，已跳过")
         return []
-    groups = get_llm_config().model_groups
-    if name not in groups:
-        return []
-    result: list[str] = []
-    for item in (item.strip() for item in groups[name]):
-        if "/" not in item:
-            members = _resolve_group(item, visited | {name})
-        elif all(parse_provider_model_string(item)) and find_model_config(
-            *parse_provider_model_string(item)  # type: ignore[misc]
-        ):
-            members = [item]
-        else:
-            logger.warning(f"路由组 '{name}' 中的模型 '{item}' 未配置，已忽略")
-            members = []
-        result.extend(m for m in members if m not in result)
-    return result
+    result: dict[str, None] = {}
+    for item in groups.get(name, ()):
+        for member in _resolve_group(item.strip(), groups, visited | {name}):
+            result[member] = None
+    return list(result)
 
 
 def resolve_model_names(name: str) -> list[str]:
-    """把模型名或路由组名展开为模型全名列表
-
-    参数:
-        name: 模型全名或路由组名
-
-    返回:
-        list[str]: 模型全名列表
-    """
-    name = name.strip()
-    if "/" in name:
-        return [name]
-    if name not in _group_cache:
-        _group_cache[name] = _resolve_group(name)
-    return _group_cache[name]
+    """把模型名或路由组名展开为模型全名列表。"""
+    return _resolve_group(name.strip(), get_llm_config().model_groups)
 
 
 def get_default_model(task: str = "chat") -> str | None:
@@ -115,7 +96,8 @@ def get_default_model(task: str = "chat") -> str | None:
 
 def get_profile(provider: ProviderConfig, model: ModelConfig) -> ModelProfile:
     """获取模型能力档案 (带缓存)"""
-    key = f"{provider.name}/{model.name}"
+    provider = effective_provider(provider, model)
+    key = scope_id(provider, model.name)
     if key not in _profile_cache:
         _profile_cache[key] = resolve_profile(
             provider,
@@ -136,15 +118,21 @@ def resolve_routes(name: str | None, task: str = "chat") -> list[Route]:
     返回:
         list[Route]: 已启用且支持该任务的线路
     """
-    name = name or get_default_model(task)
+    config = get_llm_config()
+    name = name or getattr(config.default_models, task, None)
     if not name:
         raise ConfigurationException(f"尚未配置 {task} 默认模型，请选择模型后再调用。")
     routes = []
-    for full_name in resolve_model_names(name):
-        found = find_model_config(*parse_provider_model_string(full_name))  # type: ignore[arg-type]
-        if not found:
+    providers = {provider.name.lower(): provider for provider in config.providers}
+    for full_name in _resolve_group(name.strip(), config.model_groups):
+        source, model_name = parse_provider_model_string(full_name)
+        provider = providers.get((source or "").lower())
+        if (
+            not provider
+            or not model_name
+            or not (model := provider.get_model(model_name))
+        ):
             continue
-        provider, model = found
         if not model.enabled:
             continue
         profile = get_profile(provider, model)
@@ -206,8 +194,29 @@ def check_default_models() -> list[str]:
 
 
 def resolve_model_profile(name: str | None = None, task: str = "chat") -> ModelProfile:
-    """获取模型 (路由组取首个线路) 的能力档案"""
-    return resolve_routes(name, task)[0].profile
+    """读入历史时保留候选窗口的上限，实际发送前再按选中线路裁剪。"""
+    routes = resolve_routes(name, task)
+    if task != "chat":
+        return routes[0].profile
+    from zhenxun.services.ai.run.context import get_current_run_context
+
+    # Agent 在加载历史前已选定目标，准备期间新增的线路不能接收这轮历史。
+    context = get_current_run_context()
+    if context and name == context.run.current_model:
+        context.run.route_scopes.setdefault(
+            (task, name or ""), frozenset(r.health_id for r in routes)
+        )
+    if len(routes) == 1:
+        return routes[0].profile
+    available = [
+        r
+        for r in routes
+        if health_manager.available_keys(r.provider, set())
+        and health_manager.route_available(r.health_id, reserve=False)
+    ]
+    return max(
+        available or routes, key=lambda r: r.profile.context_window or 128000
+    ).profile
 
 
 def list_available_models() -> list[dict[str, Any]]:
@@ -244,8 +253,7 @@ async def get_key_usage_stats() -> dict[str, Any]:
 
 
 def clear_all_cache() -> None:
-    """清空路由组与能力档案缓存"""
-    _group_cache.clear()
+    """清空能力档案缓存"""
     _profile_cache.clear()
 
 
@@ -256,14 +264,19 @@ async def refresh_provider_models(
 
     参数:
         provider: 提供商配置
-        api_keys: 尝试的密钥，为空时使用提供商的全部密钥
+        api_keys: 尝试的密钥，不指定时使用提供商的健康密钥并保存结果
 
     返回:
         tuple[str, dict[str, dict[str, Any]]]: 成功的密钥与模型名称 -> 能力字段
     """
-    keys = api_keys or provider.api_keys
+    provider = effective_provider(provider)
+    if api_keys is None:
+        keys = health_manager.available_keys(provider, set())
+    else:
+        keys = api_keys
+        provider.headers = {}
     if not keys:
-        raise ConfigurationException(f"提供商 '{provider.name}' 未配置密钥")
+        raise ConfigurationException("服务商没有可用密钥")
     error: Exception | None = None
     for key in keys:
         try:
@@ -271,8 +284,10 @@ async def refresh_provider_models(
         except Exception as e:
             error = e
             continue
-        save_snapshots(provider, models)
-        clear_all_cache()
+        if api_keys is None:
+            health_manager.record_key_success(provider, key)
+            save_snapshots(provider, models)
+            clear_all_cache()
         return key, models
     assert error is not None
     raise error
@@ -288,7 +303,7 @@ async def _refresh_model_data() -> None:
     checked = False
 
     def failed(key: str, error: Exception) -> None:
-        message = f"模型后台刷新失败（{key}），下轮继续重试：{error}"
+        message = f"{key} 下轮继续重试：{error_summary(error,'模型后台刷新')}"
         (logger.debug if key in warned else logger.warning)(message)
         warned.add(key)
 
@@ -314,16 +329,16 @@ async def _refresh_model_data() -> None:
             except Exception as error:
                 failed("catalog", error)
             for provider in providers:
-                key = f"provider:{provider.name}"
+                key = f"provider:{scope_id(provider)}"
                 try:
                     last = max(
                         float(get_discovery(provider).get("updated_at", 0) or 0),
-                        attempted.get(provider.name, 0),
+                        attempted.get(key, 0),
                     )
                     if now - last < DISCOVERY_MAX_AGE:
                         continue
                     await refresh_provider_models(provider)
-                    attempted[provider.name] = now
+                    attempted[key] = now
                     recovered(key)
                     logger.info(f"提供商模型列表后台刷新完成：{provider.name}")
                 except Exception as error:

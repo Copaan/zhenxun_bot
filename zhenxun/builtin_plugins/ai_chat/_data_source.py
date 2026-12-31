@@ -15,7 +15,11 @@ from zhenxun.models.ai_token_usage import AITokenUsage
 from zhenxun.models.user_console import UserConsole
 from zhenxun.services.ai.context.memory.engine import chat_backend
 from zhenxun.services.ai.core.engine.token_counter import token_counter
-from zhenxun.services.ai.core.exceptions import LLMException, RunInterrupted
+from zhenxun.services.ai.core.exceptions import (
+    LLMException,
+    RunInterrupted,
+    error_summary,
+)
 from zhenxun.services.ai.core.messages import LLMMessage, TextPart
 from zhenxun.services.ai.core.models import CancellationToken
 from zhenxun.services.ai.flow.agent.agent import Agent
@@ -1290,7 +1294,7 @@ class AIChatManager:
             raise
         except Exception as error:
             logger.warning(
-                f"AI 聊天未完成: {type(error).__name__} {str(error)[:300]}".rstrip(),
+                error_summary(error, "AI 聊天"),
                 MODULE,
                 session=user_id,
             )

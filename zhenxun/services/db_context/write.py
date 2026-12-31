@@ -47,6 +47,10 @@ class CachePublicationError(CacheUnavailable):
     pass
 
 
+class CacheRefreshDeferred(CachePublicationError):
+    """写入已提交，快照因降级或并发变更需稍后刷新。"""
+
+
 def require_publication(result: Any) -> None:
     if result is False:
         raise CachePublicationError("cache_invalidation_returned_false")
@@ -99,6 +103,11 @@ class WriteBatch:
                     _request_reconciliation(key)
                     from zhenxun.services.log import logger
 
+                    if isinstance(error, CacheRefreshDeferred):
+                        logger.warning(
+                            f"写入已提交，缓存待同步: {error}", "RuntimeCache"
+                        )
+                        continue
                     logger.error(
                         f"Committed cache publication failed: {key[:2]}", e=error
                     )

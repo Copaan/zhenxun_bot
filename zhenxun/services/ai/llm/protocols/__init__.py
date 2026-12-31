@@ -150,7 +150,7 @@ def filter_modalities(
                     logger.warning(
                         f"模型 {model_name} 不支持 {modality} 输入，已替换为占位文字"
                     )
-                content.append(TextPart(text=placeholder))
+                content.append(TextPart(text=f"{placeholder}（未读取内容）"))
             else:
                 content.append(part)
         result.append(model_copy(message, update={"content": content}))
@@ -469,14 +469,18 @@ async def media_url(part: Any, default_mime: str) -> str:
     return part.url or await part.get_data_uri(default_mime)
 
 
-def replay_data(part: Any, protocol: str) -> Any:
-    """读取片段上保存的同协议回传数据"""
+def replay_data(part: Any, protocol: str, route: "Route") -> Any:
+    """推理、签名和原生工具状态仅可回传到原协议、地址和模型。"""
     replay = (part.metadata or {}).get("replay")
-    if isinstance(replay, dict) and replay.get("protocol") == protocol:
+    if (
+        isinstance(replay, dict)
+        and replay.get("protocol") == protocol
+        and replay.get("source") == route.health_id
+    ):
         return replay.get("data")
     return None
 
 
-def replay_metadata(protocol: str, data: Any) -> dict[str, Any]:
+def replay_metadata(protocol: str, route: "Route", data: Any) -> dict[str, Any]:
     """生成保存回传数据的片段元数据"""
-    return {"replay": {"protocol": protocol, "data": data}}
+    return {"replay": {"protocol": protocol, "source": route.health_id, "data": data}}

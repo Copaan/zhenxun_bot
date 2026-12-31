@@ -3,6 +3,7 @@
 用法:
     zx run          启动 launcher
     zx run-worker   启动 worker（由 launcher 调用）
+    zx recover-restore  停机后检查迁移文件回滚冲突
     zx version      显示版本信息
 
 进程环境变量:
@@ -97,6 +98,38 @@ def main() -> None:
             sys.exit(1)
         except LauncherReexec:
             _reexec_launcher()
+    elif args[0] == "recover-restore":
+        import argparse
+        import sqlite3
+
+        parser = argparse.ArgumentParser(prog="zx recover-restore")
+        parser.add_argument("--apply", action="store_true", help="重试文件和数据库回滚")
+        parser.add_argument(
+            "--archive-config",
+            action="store_true",
+            help="另存冲突的真寻配置后恢复迁移前的文件",
+        )
+        options = parser.parse_args(args[1:])
+        project = _ensure_project_root()
+        from zhenxun.services.launcher.lease import InstanceLease
+        from zhenxun.services.migration.restore import recover_restore
+
+        try:
+            with InstanceLease(project, role="launcher") as lease:
+                previous = os.environ.get("ZHENXUN_INSTANCE_LEASE_ID")
+                os.environ["ZHENXUN_INSTANCE_LEASE_ID"] = lease.identity
+                try:
+                    message = recover_restore(
+                        apply=options.apply, archive_config=options.archive_config
+                    )
+                finally:
+                    if previous is None:
+                        os.environ.pop("ZHENXUN_INSTANCE_LEASE_ID", None)
+                    else:
+                        os.environ["ZHENXUN_INSTANCE_LEASE_ID"] = previous
+            sys.stdout.write(message + "\n")
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+            sys.exit(f"迁移恢复中止：{error}")
     elif args[0] == "run-worker":
         from zhenxun.utils.pythonpath import (
             activate_dependency_layer,

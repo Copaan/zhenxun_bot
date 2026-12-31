@@ -1039,7 +1039,10 @@ def is_silent_marker(text: str) -> bool:
 
 def filter_model_reply(context, raw: str) -> tuple[str, bool]:
     """在写入历史前清理模型输出，区分主动静默、异常格式和安全拦截。"""
-    text, blocked = Safety.filter_output(clean_output(raw))
+    clean = clean_output(raw)
+    text, blocked = Safety.filter_output(clean)
+    if blocked or text != clean:
+        context.state["_output_filtered"] = True
     if context.run.operations.get("silent_correction") and not blocked:
         from ._stickers import split_sticker
 

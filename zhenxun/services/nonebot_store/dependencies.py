@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Event
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from dotenv import dotenv_values
@@ -38,7 +38,7 @@ from zhenxun.utils.pythonpath import INSTANCE_ROOT
 
 from .storage import load_manifest
 
-SOLVER_POLICY_VERSION = 13
+SOLVER_POLICY_VERSION = 15
 LOCK_FILE = INSTANCE_ROOT / "uv.lock"
 _REQ_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)")
 _SENSITIVE = re.compile(
@@ -197,7 +197,10 @@ def _lock_packages() -> tuple[dict[str, set[str]], dict[str, str], set[str], set
 def _parse_lock_packages() -> (
     tuple[dict[str, set[str]], dict[str, str], set[str], set[str]]
 ):
-    data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise DependencyAnalysisError("project_lock_stale") from error
     packages: dict[str, dict[str, Any]] = {}
     for package in data.get("package", []):
         if (
@@ -274,7 +277,9 @@ def _parse_lock_packages() -> (
                 )
         return graph
 
-    project = packages.get(PROJECT_NAME, {})
+    project = packages.get(PROJECT_NAME)
+    if not project or not project.get("dependencies"):
+        raise DependencyAnalysisError("project_lock_stale")
     graph = walk(list(project.get("dependencies", [])))
     groups = project.get("dev-dependencies") or {}
     dev_graph = walk([item for values in groups.values() for item in values])
@@ -400,28 +405,15 @@ def _version_compatible_with_project(
         return False
 
 
-def environment_drift() -> list[dict[str, str | None]]:
-    """检查核心包是否缺失或超出 pyproject.toml 声明的兼容范围
-
-    返回:
-        list[dict[str, str | None]]: 不兼容的核心包列表
-    """
-    expected = protected_core()
+def core_constraints(current: dict[str, str]) -> dict[str, str]:
+    """求解和诊断固定兼容的已安装核心版本，缺失或越界时以官方锁为基准。"""
     requirements = _project_requirement_map()
-    current = installed_inventory()
-    return [
-        {
-            "name": name,
-            "expected": str(requirements[name].specifier)
-            if name in requirements and requirements[name].specifier
-            else version,
-            "actual": current.get(name),
-        }
-        for name, version in sorted(expected.items())
-        if not _version_compatible_with_project(
-            current.get(name), requirements.get(name)
-        )
-    ]
+    return {
+        name: current[name]
+        if _version_compatible_with_project(current.get(name), requirements.get(name))
+        else locked
+        for name, locked in protected_core().items()
+    }
 
 
 def _version_relation(actual: str | None, expected: str) -> str:
@@ -489,52 +481,32 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
     requirement_conflicts = snapshot.conflicts
     immutable_drift: list[dict[str, Any]] = []
     incompatible_shared_drift: list[dict[str, Any]] = []
+    compatible_drift: list[dict[str, Any]] = []
 
-    for name, expected in sorted(immutable.items()):
+    # expected 是锁基准，requirement 是声明范围，actual 是按导入顺序生效的版本。
+    for name, expected in sorted({**shared, **immutable}.items()):
         actual = effective.get(name)
-        requirement = requirements.get(name)
-        if actual == expected or _version_compatible_with_project(actual, requirement):
-            continue
-        immutable_drift.append(
-            {
-                "name": name,
-                "tier": "immutable_core",
-                "expected": expected,
-                "actual": actual,
-                "layer": "active_generation" if name in layer else "base",
-                "requirement": (
-                    str(requirement) if requirement else f"{name}=={expected}"
-                ),
-                "kind": _version_relation(actual, expected),
-            }
-        )
-
-    for name, expected in sorted(shared.items()):
-        actual = effective.get(name)
-        if actual == expected:
+        if actual == expected and base.get(name) == expected and name not in layer:
             continue
         requirement = requirements.get(name)
-        compatible = bool(actual)
-        if compatible and requirement and requirement.specifier:
-            try:
-                compatible = requirement.specifier.contains(
-                    Version(str(actual)), prereleases=True
-                )
-            except InvalidVersion:
-                compatible = False
-        if compatible:
-            continue
-        incompatible_shared_drift.append(
-            {
-                "name": name,
-                "tier": "shared_compatible",
-                "expected": expected,
-                "actual": actual,
-                "kind": _version_relation(actual, expected),
-                "requirement": str(requirement) if requirement else None,
-                "layer": "active_generation" if name in layer else "base",
-            }
-        )
+        item = {
+            "name": name,
+            "tier": "immutable_core" if name in immutable else "shared_compatible",
+            "expected": expected,
+            "base_version": base.get(name),
+            "actual": actual,
+            "layer": "active_generation" if name in layer else "base",
+            "requirement": str(requirement) if requirement else None,
+            "kind": _version_relation(actual, expected),
+        }
+        if name in immutable and name in layer:
+            immutable_drift.append({**item, "kind": "core_dependency_in_layer"})
+        elif _version_compatible_with_project(actual, requirement):
+            compatible_drift.append(item)
+        elif name in immutable:
+            immutable_drift.append(item)
+        else:
+            incompatible_shared_drift.append(item)
 
     interpreter_mismatch = not _project_venv_active()
     lock_stale = False
@@ -566,6 +538,7 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
     )
     payload = {
         "immutable_drift": immutable_drift,
+        "compatible_drift": compatible_drift,
         "layer_mismatch": layer_mismatch,
         "requirement_conflicts": requirement_conflicts,
         "incompatible_shared_drift": incompatible_shared_drift,
@@ -593,6 +566,12 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
                 "policy": SOLVER_POLICY_VERSION,
                 "base": sorted(base.items()),
                 "layer": sorted(layer.items()),
+                "store_inputs": snapshot.store_inputs,
+                "missing_owners": sorted(snapshot.missing_owners),
+                "declarations": sorted(
+                    (item["owner"], item["requirement"])
+                    for item in snapshot.declarations
+                ),
                 "manifest": {
                     key: manifest.get(key)
                     for key in (
@@ -602,6 +581,9 @@ def environment_report(*, check_lock: bool = False, snapshot=None) -> dict[str, 
                         "manual_requirements",
                         "plugin_requirements",
                         "paused_plugins",
+                        "base_removals",
+                        "dependency_warnings",
+                        "declaration_receipts",
                         "generation_digest",
                         "pending_verification",
                     )
@@ -635,7 +617,6 @@ async def environment_report_async(
 
 
 async def preflight_environment_repair() -> tuple[bool, str]:
-    guard_orm_sync()
     from zhenxun.services.installer_network import project_environment, uv_command
 
     process = await _dependency_process(
@@ -655,22 +636,13 @@ async def preflight_environment_repair() -> tuple[bool, str]:
     return process.returncode == 0, detail
 
 
-def guard_orm_sync() -> None:
-    """Reject lock synchronization that would change any ORM distribution."""
-    from .environment import base_distributions
-    from .policy import guard_orm_changes
-
-    current = {name: dist.version for name, dist in base_distributions()[0].items()}
-    guard_orm_changes(current, {**current, **project_closure()})
-
-
 def environment_fingerprint(
-    registry_plugin: dict[str, Any], *, pending_revision: str = ""
+    registry_plugin: dict[str, Any], *, pending_revision: str = "", snapshot=None
 ) -> str:
     lock_digest = (
         sha256(LOCK_FILE.read_bytes()).hexdigest() if LOCK_FILE.exists() else "missing"
     )
-    report = environment_report()
+    report = environment_report(snapshot=snapshot)
     payload = {
         "python": platform.python_version(),
         "implementation": platform.python_implementation(),
@@ -711,7 +683,9 @@ async def fetch_pypi_metadata(project: str, version: str) -> dict[str, Any]:
     return payload
 
 
-def metadata_compatibility(metadata: dict[str, Any]) -> list[dict[str, str]]:
+def metadata_compatibility(
+    metadata: dict[str, Any], *, installed: dict[str, str] | None = None
+) -> list[dict[str, str]]:
     info = metadata["info"]
     reasons: list[dict[str, str]] = []
     requires_python = str(info.get("requires_python") or "").strip()
@@ -728,7 +702,8 @@ def metadata_compatibility(metadata: dict[str, Any]) -> list[dict[str, str]]:
                 {"code": "python_requirement_invalid", "message": requires_python}
             )
 
-    installed = installed_inventory()
+    if installed is None:
+        installed = installed_inventory()
     environment = default_environment()
     for raw in info.get("requires_dist") or []:
         try:
@@ -1168,9 +1143,12 @@ async def _diagnose_failure(
                 req_text = str(item["requirement"])
                 if req_text not in relevant_project:
                     relevant_project.append(req_text)
+    fixed = (
+        protected_core() if snapshot is None else core_constraints(snapshot.versions)
+    )
     core, core_error = await _compile(
         [*relevant_project, *requests],
-        protected_core(),
+        fixed,
         wheels_only=False,
         allow_build=allow_build,
         floors=dependency_floors(),
@@ -1244,6 +1222,67 @@ def _constraint_sources(
     return lines
 
 
+def layer_changes(snapshot, target: dict) -> list[dict]:
+    """按实际生效版本计算变更；移除覆盖层后可能回到基础环境版本。"""
+    current = snapshot.versions
+    effective = {
+        name: dist.version
+        for name, dist in snapshot.base.items()
+        if name not in target.get("base_removals", {})
+    }
+    effective.update(
+        (name, str(item["version"]))
+        for name, item in target.get("packages", {}).items()
+    )
+    return [
+        {"name": name, "from": current.get(name), "to": effective.get(name)}
+        for name in sorted(current.keys() | effective.keys())
+        if current.get(name) != effective.get(name)
+    ]
+
+
+def package_changes(changes: list[dict]) -> dict:
+    """将统一变更列表投影为两类商店共用的预览字段。"""
+    return {
+        "added": [
+            {"name": item["name"], "version": item["to"]}
+            for item in changes
+            if item["to"] and not item["from"]
+        ],
+        "changed": [item for item in changes if item["to"] and item["from"]],
+        "removed": [item for item in changes if not item["to"]],
+    }
+
+
+def _trial_warning(owner, requirement, packages, base):
+    """只为本轮实际放宽的上限生成候选校验凭据，绑定双方版本和来源。"""
+    from .policy import trial_evidence
+    from .resolution import without_upper_bounds
+
+    name = canonicalize_name(requirement.name)
+    version = packages.get(name, {}).get("version") or base.get(name)
+    if not version or requirement.specifier.contains(version, prereleases=True):
+        return None
+    owner_version = packages.get(owner, {}).get("version")
+    source = "active_generation" if name in packages else "base"
+    evidence = trial_evidence(name, owner_version, "active_generation", version, source)
+    if (
+        not evidence
+        or requirement.url
+        or not without_upper_bounds(requirement).contains(version, prereleases=True)
+    ):
+        raise DependencyAnalysisError("current_environment_dependency_conflict")
+    return {
+        "owner": owner,
+        "owner_version": owner_version,
+        "name": name,
+        "requirement": str(requirement),
+        "actual": version,
+        "layer": source,
+        "trial_evidence": evidence,
+    }
+
+
 async def resolve_layer(
     requests: list[str],
     *,
@@ -1251,8 +1290,9 @@ async def resolve_layer(
     manifest: dict[str, Any],
     sources: dict[str, list[str]] | None = None,
     replaced: frozenset[str] = frozenset(),
-    allow_build: bool = True,
-    restore: bool = False,
+    mode: Literal["install", "restore", "auto_add"] = "install",
+    managed_project: str | None = None,
+    allow_build: bool | None = None,
     preferences: dict[str, str] | None = None,
     invalid_code: str = "dependency_resolution_failed",
     resolution: dict | None = None,
@@ -1271,7 +1311,8 @@ async def resolve_layer(
         sources: 真寻商店插件的依赖声明，键为 store_key
         replaced: 声明不再参与解析的来源（被更新、替换或待卸载的非核心包）
         allow_build: 是否允许构建源码包读取依赖信息
-        restore: 是否为恢复备份
+        mode: 正式安装、恢复或仅新增 wheel 的启动补齐
+        managed_project: 本次新增的托管插件发行名
         preferences: 当前环境中没有的包优先选用的版本
         invalid_code: 请求自身无法解析时的错误码
 
@@ -1280,8 +1321,8 @@ async def resolve_layer(
             changes 为相对当前环境的版本变化，scope 为首轮解析到的包，
             source_build_required 为变化的包是否需要源码构建，diagnostic 为说明
     """
-    from .environment import dependency_roots
-    from .policy import ORM_PACKAGES, external_requirements
+    from .environment import dependency_roots, managed_projects
+    from .policy import external_requirements, removal_protected, startup_additions
 
     def active(values: list[str]) -> list[str]:
         result = []
@@ -1291,20 +1332,23 @@ async def resolve_layer(
                 result.append(raw)
         return result
 
+    if mode not in {"install", "restore", "auto_add"} or (
+        mode != "install" and resolution
+    ):
+        raise DependencyAnalysisError("dependency_plan_invalid")
+    additions_only = mode == "auto_add"
+    if additions_only and (allow_build or preferences or managed_project):
+        raise DependencyAnalysisError("dependency_plan_invalid")
+    if allow_build is None:
+        allow_build = not additions_only
+    if sources is None:
+        sources = snapshot.store_inputs
     current = snapshot.versions
     base = {name: dist.version for name, dist in snapshot.base.items()}
-    core = protected_core()
-    requirements_map = _project_requirement_map()
-    frozen = {
-        name: (
-            current[name]
-            if _version_compatible_with_project(
-                current.get(name), requirements_map.get(name)
-            )
-            else version
-        )
-        for name, version in core.items()
-    }
+    core = core_constraints(current)
+    frozen = core
+    if additions_only:
+        frozen = {**current, **frozen}
     floors = dependency_floors()
     from .resolution import affected_plugins, plugin_name, prepare, relax
 
@@ -1341,6 +1385,7 @@ async def resolve_layer(
     scope = requested.copy()
     first: set[str] | None = None
     resolved: dict[str, str] = {}
+    previous_inputs = None
     for _ in range(6):
         inputs = [
             (owner, raw)
@@ -1354,15 +1399,34 @@ async def resolve_layer(
         ]
         inputs.extend(relax(external, trials) if trials else external)
         requirements = active([*requests, *(raw for _, raw in inputs)])
+        # 传递闭包扩大但没有新增外部约束时，沿用同一轮 uv 的完整解。
+        if not requirements or requirements == previous_inputs:
+            break
+        previous_inputs = requirements
         result, detail = await _compile(
             requirements,
             frozen,
-            wheels_only=False,
+            wheels_only=additions_only,
             allow_build=allow_build,
             preferences=preferred,
             floors=floors,
         )
         if result is None:
+            if additions_only:
+                # 不为了诊断而解除版本固定或对源码包投影元数据。
+                from zhenxun.services.installer_network import resolver_failure
+
+                if resolver_failure(detail)["code"] == "dependency_source_required":
+                    raise DependencyAnalysisError("dependency_source_required")
+                absent = re.findall(
+                    r"([\w.-]+) was not found in the "
+                    r"(?:package registry|provided package locations|cache)\b",
+                    detail,
+                )
+                raise DependencyAnalysisError(
+                    invalid_code,
+                    details={"absent": [canonicalize_name(n) for n in absent]},
+                )
             error = await _diagnose_failure(
                 requests,
                 detail,
@@ -1377,9 +1441,7 @@ async def resolve_layer(
                     ("本次安装", raw) for raw in requests if raw not in declared
                 )
                 owners = _constraint_sources(detail, requirements, inputs, roots)
-                protected = (
-                    set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
-                )
+                protected = removal_protected()
                 for blocker in (error.details or {}).get("conflict_blockers", []):
                     name = blocker["name"]
                     blocker["plugins"] = affected_plugins(roots, snapshot, name)
@@ -1405,6 +1467,8 @@ async def resolve_layer(
         if set(resolved) <= scope:
             break
         scope |= set(resolved)
+    else:
+        raise DependencyAnalysisError("dependency_resolution_failed", "依赖范围未收敛")
     removed.update(base_removals)
     if removed:
         needed = removed.intersection(resolved) | {
@@ -1431,22 +1495,41 @@ async def resolve_layer(
     ]
     if core_changes:
         raise DependencyAnalysisError("core_dependency_conflict", details=core_changes)
+    # 托管发行包必须位于依赖层；基础环境碰巧同版本不能替代托管身份。
+    managed = managed_projects(manifest)
+    if managed_project:
+        managed.add(managed_project)
     for name, version in resolved.items():
         if name in core or name in FORBIDDEN_LAYER_PACKAGES:
+            if additions_only and name not in current:
+                raise DependencyAnalysisError("dependency_existing_change")
             continue
-        if base.get(name) == version:
+        if additions_only and name in current:
+            continue
+        if base.get(name) == version and name not in managed:
             packages.pop(name, None)
         else:
             packages[name] = {**packages.get(name, {}), "version": version}
-    effective = {
-        **base,
-        **{name: str(info["version"]) for name, info in packages.items()},
-    }
-    changes = [
-        {"name": name, "from": current.get(name), "to": effective.get(name)}
-        for name in sorted(set(current) | set(effective))
-        if current.get(name) != effective.get(name)
-    ]
+    target = {**manifest, "packages": packages}
+    if additions_only:
+        startup_additions(snapshot, target)
+    trial_warnings = []
+    if trials:
+        for item in snapshot.declarations:
+            owner = item["owner"]
+            if trials.get(owner) == item["name"] and (
+                warning := _trial_warning(
+                    owner, Requirement(item["requirement"]), packages, base
+                )
+            ):
+                trial_warnings.append(warning)
+    changes = layer_changes(snapshot, target)
+    if mode == "install":
+        for change in changes:
+            name = change["name"]
+            if change["from"] and name not in impacts:
+                if plugins := affected_plugins(roots, snapshot, name):
+                    impacts[name] = plugins
     installed = {name: dist.version for name, dist in snapshot.layer.items()}
     changed = [
         f"{name}=={info['version']}"
@@ -1455,10 +1538,12 @@ async def resolve_layer(
     ]
     wheels, diagnostic = (
         await _compile(changed, {}, wheels_only=True, no_dependencies=True)
-        if changed
+        if changed and not additions_only
         else ({}, "")
     )
     return {
+        "target_manifest": target,
+        "trial_warnings": trial_warnings,
         "resolution": resolution,
         "base_removals": base_removals,
         "removed_plugins": sorted(
@@ -1482,6 +1567,7 @@ async def solve_install(
     metadata: dict[str, Any],
     *,
     manifest: dict[str, Any] | None = None,
+    snapshot=None,
     prefer_existing: bool = True,
     resolution: dict | None = None,
     allow_build: bool = True,
@@ -1499,25 +1585,15 @@ async def solve_install(
         dict[str, Any]: 安装计划
     """
     from .environment import capture_environment
-    from .policy import retained_conflicts, trial_evidence
+    from .policy import retained_conflicts
 
-    snapshot = capture_environment()
+    snapshot = snapshot or await asyncio.to_thread(capture_environment)
     report = environment_report(snapshot=snapshot)
     if report.get("layer_mismatch"):
         raise DependencyAnalysisError(
             "dependency_layer_state_mismatch", details=report["layer_mismatch"]
         )
-    blocking_drift = [
-        *(
-            {
-                **item,
-                "tier": "immutable_core",
-                "kind": _version_relation(item.get("actual"), item["expected"]),
-            }
-            for item in report["immutable_drift"]
-        ),
-        *report["incompatible_shared_drift"],
-    ]
+    blocking_drift = [*report["immutable_drift"], *report["incompatible_shared_drift"]]
     if blocking_drift:
         raise DependencyAnalysisError(
             "current_environment_dependency_conflict",
@@ -1528,23 +1604,18 @@ async def solve_install(
             ),
             details=blocking_drift,
         )
-    manifest = manifest or load_manifest()
+    manifest = manifest if manifest is not None else snapshot.manifest
     candidate_name = canonicalize_name(str(plugin["project_link"]))
     current = snapshot.versions
-    from zhenxun.services.plugin_store.plugin_store_receipts import (
-        receipt_dependency_inputs,
-    )
-
-    sources = receipt_dependency_inputs()
 
     async def solve(inputs):
         return await resolve_layer(
             inputs,
             resolution=resolution,
-            sources=sources,
             snapshot=snapshot,
             manifest=manifest,
             replaced=frozenset({candidate_name}),
+            managed_project=candidate_name,
             allow_build=allow_build,
             invalid_code="plugin_dependency_invalid",
         )
@@ -1582,43 +1653,25 @@ async def solve_install(
         packages[candidate_name] = {"version": str(plugin["version"])}
     layer_packages = {name: str(info["version"]) for name, info in packages.items()}
     for item in overrides:
-        name = item["name"]
-        base_dist = snapshot.base.get(name)
-        effective = layer_packages.get(name, base_dist.version if base_dist else None)
-        evidence = trial_evidence(
-            name,
-            str(plugin["version"]),
-            "active_generation",
-            effective,
-            "active_generation" if name in layer_packages else "base",
+        warning = _trial_warning(
+            candidate_name, Requirement(item["declared_requirement"]), packages, current
         )
-        if effective != item["effective_version"] or not evidence:
+        if not warning or warning["actual"] != item["effective_version"]:
             raise DependencyAnalysisError(
                 "current_environment_dependency_conflict", details=[item]
             )
-        item["evidence"] = evidence
+        item["evidence"] = warning["trial_evidence"]
+        result["trial_warnings"].append(warning)
     shared = shared_dependencies()
-    changes = list(result["changes"])
-    if overrides and current.get(candidate_name) != str(plugin["version"]):
-        changes.append(
-            {
-                "name": candidate_name,
-                "from": current.get(candidate_name),
-                "to": str(plugin["version"]),
-            }
-        )
-    package_changes = {
-        "added": [
-            {"name": item["name"], "version": item["to"]}
-            for item in changes
-            if item["to"] and not item["from"]
-        ],
-        "changed": [item for item in changes if item["to"] and item["from"]],
-        "removed": [item for item in changes if not item["to"]],
-    }
+    changes = (
+        layer_changes(snapshot, result["target_manifest"])
+        if overrides
+        else result["changes"]
+    )
+    grouped = package_changes(changes)
     shared_changes = [item for item in changes if item["name"] in shared]
     scope = set(result["scope"]) | {candidate_name}
-    active_packages = load_manifest().get("packages", {})
+    active_packages = snapshot.manifest.get("packages", {})
     pending = {
         name
         for name, info in (manifest.get("packages") or {}).items()
@@ -1661,15 +1714,16 @@ async def solve_install(
         "adjustments": result["adjustments"],
         "requirements": candidate_inputs,
         "resolved_packages": layer_packages,
-        "package_changes": package_changes,
+        "package_changes": grouped,
         "change_sources": change_sources,
         "candidate_packages": sorted(scope),
         "shared_changes": shared_changes,
         "compatibility_overrides": overrides,
         "remaining_conflicts": retained_conflicts(
             snapshot, {candidate_name, *(item["name"] for item in changes)}
-        ),
-        "non_core_changes": [*shared_changes, *package_changes["changed"]],
+        )
+        + result["trial_warnings"],
+        "non_core_changes": [*shared_changes, *grouped["changed"]],
         "source_build_required": source_required,
         "pure_python_candidate": (
             pure_root_wheel and not source_required and not overrides
@@ -1697,7 +1751,7 @@ def orm_database_type() -> str:
 
 
 def uninstall_plan(
-    plugin: dict[str, Any], *, manifest: dict[str, Any] | None = None
+    plugin: dict[str, Any], *, manifest: dict[str, Any] | None = None, snapshot=None
 ) -> dict[str, Any]:
     """生成卸载 NoneBot 插件的依赖计划
 
@@ -1710,23 +1764,29 @@ def uninstall_plan(
     返回:
         dict[str, Any]: 卸载计划
     """
-    from .environment import capture_environment
-    from .policy import guard_orm_request, retained_conflicts
+    from .environment import capture_environment, dependency_roots
+    from .policy import retained_conflicts
 
-    manifest = manifest or load_manifest()
+    snapshot = snapshot or capture_environment()
+    manifest = manifest if manifest is not None else snapshot.manifest
     packages = {
         canonicalize_name(name): str(info["version"])
         for name, info in manifest.get("packages", {}).items()
         if isinstance(info, dict) and info.get("version")
     }
     project = canonicalize_name(str(plugin["project_link"]))
-    snapshot = capture_environment()
-    guard_orm_request({project}, snapshot.versions)
     owners = sorted(
         {
             item["owner"]
             for item in snapshot.declarations
             if item["name"] == project and item["owner"] != project
+        }
+        | {
+            owner
+            for owner, raw in dependency_roots(manifest, snapshot.store_inputs)
+            if owner.startswith("source:")
+            and canonicalize_name((req := Requirement(raw)).name) == project
+            and (not req.marker or req.marker.evaluate())
         }
     )
     if not owners:
@@ -1773,24 +1833,6 @@ def uninstall_plan(
         "database_migration_possible": False,
         "database_type": "none",
     }
-
-
-def read_requirement_files(files: list[Path]) -> list[str]:
-    """读取插件 requirements 文件中的依赖声明
-
-    只接受包依赖声明，安装器参数（如 -r、--index-url）和直链依赖会被拒绝。
-
-    参数:
-        files: requirements 文件列表
-
-    返回:
-        list[str]: 依赖声明
-    """
-    return [
-        str(parse_requirement(line))
-        for path in files
-        for line in requirement_lines(path)
-    ]
 
 
 def requirement_lines(path: Path) -> list[str]:
@@ -1850,6 +1892,7 @@ def parse_requirement(value: str) -> Requirement:
             "dependency_requirement_invalid", line[:160]
         ) from error
     requirement.name = canonicalize_name(requirement.name)
+    requirement.extras = {canonicalize_name(extra) for extra in requirement.extras}
     if requirement.url:
         raise DependencyAnalysisError(
             "dependency_requirement_direct_url", requirement.name
@@ -1857,3 +1900,39 @@ def parse_requirement(value: str) -> Requirement:
     if requirement.name == "nonebot":
         raise DependencyAnalysisError("nonebot1_plugin")
     return requirement
+
+
+def normalize_requests(values: list[str], action: str) -> dict[str, list[str]]:
+    """按包名归并安装或卸载请求，拒绝安装参数、直链和受保护的包。"""
+    if action not in {"install", "uninstall"} or not values:
+        raise DependencyAnalysisError("dependency_request_invalid")
+    result: dict[str, list[str]] = {}
+    for value in values:
+        requirement = parse_requirement(value)
+        name = requirement.name
+        if name in FORBIDDEN_LAYER_PACKAGES:
+            raise DependencyAnalysisError("dependency_requirement_unsupported", name)
+        if action == "uninstall" and (
+            requirement.specifier or requirement.extras or requirement.marker
+        ):
+            raise DependencyAnalysisError("dependency_uninstall_name_required", name)
+        raw = str(requirement)
+        if raw not in result.setdefault(name, []):
+            result[name].append(raw)
+    return {name: sorted(items) for name, items in sorted(result.items())}
+
+
+def manual_requirements(manifest: dict[str, Any]) -> dict[str, list[str]]:
+    """按清单键核验手动声明，避免将包归属到错误的名称。"""
+    values = manifest.get("manual_requirements", {})
+    if not isinstance(values, dict):
+        raise DependencyAnalysisError("manual_dependency_manifest_invalid")
+    result = {}
+    for name, requirements in values.items():
+        if not isinstance(requirements, list) or not requirements:
+            raise DependencyAnalysisError("manual_dependency_manifest_invalid")
+        normalized = normalize_requests(requirements, "install")
+        if set(normalized) != {name}:
+            raise DependencyAnalysisError("manual_dependency_manifest_invalid")
+        result.update(normalized)
+    return result

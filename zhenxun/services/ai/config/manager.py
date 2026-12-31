@@ -233,7 +233,8 @@ def register_llm_configs():
         model_dump(llm_config.client_settings),
         help=(
             "LLM客户端高级设置。\n"
-            "包含: max_retries(同线路重试次数), retry_delay(重试延迟), "
+            "包含: max_retries(普通 API 单次调用额外请求上限，含换密钥和线路), "
+            "retry_delay(重试延迟), "
             "structured_retries(结构化生成重试), rate_limit_cooldown(限流冷却秒数), "
             "quota_cooldown(额度耗尽冷却秒数), route_cooldown(线路熔断冷却秒数), "
             "catalog_url(模型能力库下载地址，models.dev 格式)"
@@ -417,7 +418,7 @@ def register_llm_configs():
             "protocol: 接口协议 (openai_chat/openai_responses/anthropic/gemini)。\n"
             "base_url: 与对应协议官方 SDK 一致的地址，如 https://api.openai.com/v1。\n"
             "api_keys: 密钥列表，多个轮询；条目写成 {key, auto_break: true} 时开启"
-            "自动熔断（认证失败停用、限流冷却），默认失败只记录不停用；\n"
+            "自动熔断（密钥明确失效才停用，临时认证异常和限流冷却），默认不停用；\n"
             "headers: 附加请求头；timeout: 超时秒数；\n"
             "params: 默认生成参数，非通用参数原样并入请求体。\n"
             "models: 模型列表，可直接写模型名，或写 name / enabled / protocol / "

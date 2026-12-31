@@ -13,7 +13,8 @@ export function visibleTools(ctx, agent) {
 }
 
 const RETRY_DELAYS = [2000, 5000, 10000, 20000]
-const RETRY_CODES = new Set(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+const RETRY_CODES = new Set(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED'])
+const AUTH_REJECTED = /invalid|incorrect|expired|revoked|disabled|blocked|forbidden|denied|not (?:valid|authorized)|insufficient|quota|missing|无效|失效|过期|撤销|禁用|(?:密钥|令牌)(?:错误|不存在)|余额不足|额度不足|无权限/i
 
 /** 守卫只向本机固定握手路由回送一次性凭据，不能借预检执行工具。 */
 export async function checkConnection(args, revision) {
@@ -88,6 +89,7 @@ export function chatTools(ctx, desktopChat = false) {
     for (const off of old?.disposers || []) off()
   }
   function bind(agent, turn, lease) {
+    if (lease?.retryOnly) { clear(agent); return }
     const old = active.get(agent)
     if (lease && old?.lease.runId===lease.runId && old.turn===null) {
       old.turn=turn
@@ -299,18 +301,29 @@ function retryDelay(ms, signal) {
   })
 }
 
-/** 对同一模型请求最多执行四次可取消重试，不重放工具或用户输入。 */
+/** 仅重试当前模型请求，整轮共用四次额度，不重放工具或用户输入。 */
 export async function retryModelRequest(payload, run, lease, revision) {
   const { agent, turn, step, provider, failure, signal } = payload
-  if (!lease || run.uncertain || !RETRY_CODES.has(failure.code)) return undefined
+  if (!lease?.requestId || run.uncertain || signal?.aborted) return undefined
+  const status = Number(failure.status ?? failure.statusCode)
+  const authRetry = failure.code === 'AUTH' && status === 401
+  if (authRetry) {
+    if (AUTH_REJECTED.test(failure.message || '')) return undefined
+  } else if (!RETRY_CODES.has(failure.code) || (status >= 400 && status < 500 && ![408,429].includes(status))) return undefined
   const url = new URL(lease.authorize || ('http://127.0.0.1:'+Number(lease.port)+'/zhenxun/api/ai/dsh/authorize'))
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/zhenxun/api/ai/dsh/authorize' || url.search || url.username || url.password) throw new Error('Invalid retry authorization target')
   async function budget(scope, retry) {
-    const response = await fetch(url, {method:'POST', redirect:'error',
-      headers:{'Content-Type':'application/json',Authorization:'Bearer '+lease.token},
-      body:JSON.stringify({sessionId:agent.id,runId:lease.runId,requestId:lease.requestId,mode:lease.mode || 'chat',tools:[],scope,revision,retry}),
-      signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])})
-    return response.ok ? await response.json() : null
+    try {
+      const response = await fetch(url, {method:'POST', redirect:'error',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+lease.token},
+        body:JSON.stringify({sessionId:agent.id,runId:lease.runId,requestId:lease.requestId,mode:lease.mode || 'chat',tools:[],scope,revision,retry,authRetry}),
+        signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])})
+      return response.ok ? await response.json() : null
+    } catch {
+      // 预算回调不可用时保留原请求错误，不推断已经获准。
+      signal.throwIfAborted()
+      return null
+    }
   }
   const state = await budget('retry-check')
   if (state?.allowed !== true || !Number.isInteger(state.used) || !(state.used >= 0 && state.used < 4)) return undefined
@@ -319,7 +332,9 @@ export async function retryModelRequest(payload, run, lease, revision) {
   const delayMs = Math.max(RETRY_DELAYS[state.used], Number.isFinite(hint) && hint > 0 ? hint : 0)
   if (!(delayMs < state.remainingMs)) return undefined
   const retryId = randomUUID()
-  agent.session.append('llm/retry', {retryId,turn,step,provider,mode:'normal',policyKey:'zhenxun-run-budget',retry,maxRetries:4,delayMs,failure})
+  const safeFailure = {code:failure.code}
+  if (Number.isInteger(status) && status >= 100 && status <= 599) safeFailure.status = status
+  agent.session.append('llm/retry', {retryId,turn,step,provider,mode:'normal',policyKey:'zhenxun-run-budget',retry,maxRetries:4,delayMs,failure:safeFailure})
   await retryDelay(delayMs, signal)
   if (run.uncertain || (await budget('retry-commit',retry))?.allowed !== true) return undefined
   signal.throwIfAborted()

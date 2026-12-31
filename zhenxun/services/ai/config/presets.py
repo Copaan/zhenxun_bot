@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import urlsplit
 
 PROTOCOLS = ("openai_chat", "openai_responses", "anthropic", "gemini")
 """支持的接口协议"""
@@ -165,6 +166,17 @@ GEMINI_SAFETY_CATEGORIES = (
     "HARM_CATEGORY_CIVIC_INTEGRITY",
 )
 """Gemini 可配置的安全过滤类别"""
+
+
+def tool_api_host(base_url: str) -> str | None:
+    """提取可复用凭据的 HTTPS 主机，具体工具还需匹配官方域名。"""
+    try:
+        url = urlsplit(base_url)
+        if url.scheme == "https" and url.username is None and url.port in (None, 443):
+            return url.hostname
+    except ValueError:
+        pass
+    return None
 
 
 def detect_preset(base_url: str | None) -> str | None:

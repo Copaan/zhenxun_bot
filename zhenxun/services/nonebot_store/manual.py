@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -11,50 +12,8 @@ from typing import Any
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
+from .dependencies import manual_requirements, normalize_requests
 from .storage import transaction_lock
-
-
-def normalize_requirements(values: list[str], action: str) -> dict[str, list[str]]:
-    """Accept package requirements, never installer arguments or direct URLs."""
-    from .dependencies import (
-        FORBIDDEN_LAYER_PACKAGES,
-        DependencyAnalysisError,
-        parse_requirement,
-    )
-
-    if action not in {"install", "uninstall"} or not values:
-        raise DependencyAnalysisError("dependency_request_invalid")
-    result: dict[str, list[str]] = {}
-    for value in values:
-        requirement = parse_requirement(value)
-        name = requirement.name
-        if name in FORBIDDEN_LAYER_PACKAGES:
-            raise DependencyAnalysisError("dependency_requirement_unsupported", name)
-        if action == "uninstall" and (
-            requirement.specifier or requirement.extras or requirement.marker
-        ):
-            raise DependencyAnalysisError("dependency_uninstall_name_required", name)
-        raw = str(requirement)
-        if raw not in result.setdefault(name, []):
-            result[name].append(raw)
-    return {name: sorted(items) for name, items in sorted(result.items())}
-
-
-def manual_requirements(manifest: dict[str, Any]) -> dict[str, list[str]]:
-    from .dependencies import DependencyAnalysisError
-
-    values = manifest.get("manual_requirements", {})
-    if not isinstance(values, dict):
-        raise DependencyAnalysisError("manual_dependency_manifest_invalid")
-    result = {}
-    for name, requirements in values.items():
-        if not isinstance(requirements, list) or not requirements:
-            raise DependencyAnalysisError("manual_dependency_manifest_invalid")
-        normalized = normalize_requirements(requirements, "install")
-        if set(normalized) != {name}:
-            raise DependencyAnalysisError("manual_dependency_manifest_invalid")
-        result.update(normalized)
-    return result
 
 
 def request_digest(
@@ -65,17 +24,17 @@ def request_digest(
 ) -> str:
     payload: list[Any] = [
         action,
-        normalize_requirements(values, action) if values else {},
+        normalize_requests(values, action) if values else {},
     ]
     if resolution and not remove_conflicts:
         payload.append(resolution)
     if remove_conflicts:
-        payload.append(sorted(normalize_requirements(remove_conflicts, "uninstall")))
+        payload.append(sorted(normalize_requests(remove_conflicts, "uninstall")))
     return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _guard_manual_uninstall(
-    snapshot, names: set[str], sources: dict[str, list[str]]
+    snapshot, names: set[str], sources: dict[str, list[str]], replaced: set[str]
 ) -> None:
     """仅允许商店移除独立登记的手动包，基础环境和其他依赖来源不受影响。"""
     from .dependencies import DependencyAnalysisError
@@ -89,7 +48,7 @@ def _guard_manual_uninstall(
     used = {
         item["name"]
         for item in snapshot.declarations
-        if item["owner"] != f"manual:{item['name']}"
+        if item["owner"] != f"manual:{item['name']}" and item["owner"] not in replaced
     }
     used.update(
         canonicalize_name(plugin["project_link"])
@@ -109,8 +68,7 @@ async def preview_manual_dependencies(
     action: str,
     *,
     manifest: dict[str, Any] | None = None,
-    restore: bool = False,
-    preferences: dict[str, str] | None = None,
+    snapshot=None,
     remove_conflicts: list[str] | None = None,
     manual_only: bool = False,
     resolution: dict | None = None,
@@ -125,44 +83,34 @@ async def preview_manual_dependencies(
         values: 依赖声明
         action: install 或 uninstall
         manifest: 作为基线的依赖层清单，为空时使用当前清单
-        restore: 是否为恢复备份生成的计划
-        preferences: 当前环境中没有的包优先选用的版本
         remove_conflicts: 安装时一并移除的非核心冲突包名
         manual_only: 商店仅卸载已登记且独占的依赖层手动包
 
     返回:
         dict[str, Any]: 依赖计划
     """
-    from zhenxun.services.plugin_store.plugin_store_receipts import (
-        receipt_dependency_inputs,
-    )
-
     from .dependencies import (
-        FORBIDDEN_LAYER_PACKAGES,
         SOLVER_POLICY_VERSION,
         DependencyAnalysisError,
         environment_report,
-        project_closure,
+        layer_changes,
         resolve_layer,
     )
     from .environment import capture_environment, package_inventory, released_packages
-    from .policy import ORM_PACKAGES, retained_conflicts, summary_revision
+    from .policy import removal_protected, retained_conflicts, summary_revision
 
-    if resolution and action != "install":
+    if (resolution or remove_conflicts) and action != "install":
         raise DependencyAnalysisError("dependency_request_invalid")
     requested = (
         {}
         if not values and (resolution or {}).get("resume")
-        else normalize_requirements(values, action)
+        else normalize_requests(values, action)
     )
     conflict_removals = (
-        normalize_requirements(remove_conflicts, "uninstall")
-        if remove_conflicts
-        else {}
+        normalize_requests(remove_conflicts, "uninstall") if remove_conflicts else {}
     )
-    snapshot = capture_environment()
+    snapshot = snapshot or await asyncio.to_thread(capture_environment)
     report = environment_report(snapshot=snapshot)
-    core_closure = set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
     target = deepcopy(manifest if manifest is not None else snapshot.manifest)
     original = deepcopy(target)
     roots = manual_requirements(target)
@@ -183,7 +131,13 @@ async def preview_manual_dependencies(
         raise DependencyAnalysisError("dependency_environment_repair_required")
     if manual_only and (action != "uninstall" or target != snapshot.manifest):
         raise DependencyAnalysisError("dependency_manual_layer_required")
-    current = snapshot.versions
+    replaced = (
+        snapshot.missing_owners
+        if target == snapshot.manifest and not target.get("pending_verification")
+        else set()
+    )
+    for owner in replaced:
+        target["plugin_requirements"].pop(owner, None)
     base = {name: dist.version for name, dist in snapshot.base.items()}
     retained: list[dict[str, Any]] = []
     impact_warnings: list[dict[str, Any]] = []
@@ -201,26 +155,23 @@ async def preview_manual_dependencies(
             [raw for items in requested.values() for raw in items],
             snapshot=snapshot,
             manifest=target,
-            sources=receipt_dependency_inputs(),
+            replaced=frozenset(replaced),
             resolution=resolution,
             allow_build=True,
-            restore=restore,
-            preferences=preferences,
         )
-        target.update(result["adjustments"])
+        target = result["target_manifest"]
         roots = manual_requirements(target)
-        target["packages"] = result["packages"]
         source_build_required = result["source_build_required"]
         diagnostic = result["diagnostic"]
     else:
-        protected_hits = sorted(set(requested) & core_closure)
+        protected_hits = sorted(set(requested) & removal_protected())
         if protected_hits:
             raise DependencyAnalysisError(
                 "dependency_core_protected", details=protected_hits
             )
         if manual_only and not stale:
             _guard_manual_uninstall(
-                snapshot, requested_names, receipt_dependency_inputs()
+                snapshot, requested_names, snapshot.store_inputs, replaced
             )
         inv_by_name = (
             {}
@@ -251,9 +202,13 @@ async def preview_manual_dependencies(
         target["manual_requirements"] = roots
         if not stale:
             try:
-                sources = receipt_dependency_inputs()
+                sources = snapshot.store_inputs
                 released, imported = released_packages(
-                    original, target, sources_before=sources, sources_after=sources
+                    original,
+                    target,
+                    snapshot=snapshot,
+                    sources_before=sources,
+                    sources_after=sources,
                 )
             except (DependencyAnalysisError, OSError, KeyError, TypeError):
                 if manual_only:
@@ -263,36 +218,29 @@ async def preview_manual_dependencies(
                 packages.pop(name, None)
             retained.extend(imported)
     base_uninstall = sorted(target.get("base_removals", {}))
-    effective = (
-        current
+    changes = (
+        []
         if stale
-        else {
-            **{
-                name: ver
-                for name, ver in base.items()
-                if name not in set(base_uninstall)
-            },
-            **{name: info["version"] for name, info in target["packages"].items()},
-        }
+        else [
+            {
+                **change,
+                "source": "managed"
+                if change["name"] in target["packages"]
+                else "base"
+                if change["to"]
+                else "removed",
+            }
+            for change in (
+                result["changes"] if result else layer_changes(snapshot, target)
+            )
+        ]
     )
-    changes = [
-        {
-            "name": name,
-            "from": current.get(name),
-            "to": effective.get(name),
-            "source": "managed"
-            if name in target["packages"]
-            else "base"
-            if effective.get(name)
-            else "removed",
-        }
-        for name in sorted(set(current) | set(effective))
-        if current.get(name) != effective.get(name)
-    ]
     if not stale:
-        target["dependency_warnings"] = retained_conflicts(
+        warnings = retained_conflicts(
             snapshot, {item["name"] for item in changes}
-        )
+        ) + result.get("trial_warnings", [])
+        if warnings or "dependency_warnings" in target:
+            target["dependency_warnings"] = warnings
     no_change = target == original and not base_uninstall
     layer_changed = not stale and any(
         target.get(k) != original.get(k)
@@ -301,6 +249,7 @@ async def preview_manual_dependencies(
     plan = {
         "resolution": resolution,
         "impacts": result.get("impacts", {}),
+        "released_owners": sorted(replaced),
         "target_manifest": target,
         "fingerprint": report["fingerprint"],
         "request_digest": request_digest(
@@ -320,21 +269,20 @@ async def preview_manual_dependencies(
         "impact_warnings": impact_warnings,
         "manual_requirements": roots,
         "source_build_required": source_build_required,
-        "database_migration_possible": restore
-        and action == "install"
-        and "nonebot-plugin-orm" in result["resolved"],
+        "database_migration_possible": False,
         "diagnostic": diagnostic,
         "no_change": no_change,
         "blocked_reasons": [],
         "remaining_conflicts": target.get("dependency_warnings", []),
         "restart_required": bool(changes or layer_changed or base_uninstall),
-        "declaration_only": not changes and not layer_changed and not base_uninstall,
+        "declaration_only": not (
+            no_change or changes or layer_changed or base_uninstall
+        ),
     }
     plan["summary_revision"] = summary_revision(plan)
     return plan
 
 
-@transaction_lock()
 def stage_requirement_files(files: list[Path]) -> bool:
     """按插件 requirements 文件更新依赖声明，写入待应用的依赖层事务
 
@@ -349,52 +297,71 @@ def stage_requirement_files(files: list[Path]) -> bool:
     返回:
         bool: 是否写入了待应用的事务
     """
-    import asyncio
-
+    from zhenxun.services.plugin_declarations import (
+        DECLARATION_FILES,
+        declaration_files,
+        read_declarations,
+    )
     from zhenxun.services.plugin_store.plugin_store_receipts import (
+        active_receipts,
         receipt_dependency_inputs,
+        receipt_owners,
     )
 
     from .dependencies import (
         DependencyAnalysisError,
-        read_requirement_files,
         resolve_layer,
     )
-    from .environment import capture_environment, released_packages
-    from .policy import retained_conflicts
+    from .environment import SOURCE_PLUGIN_ROOT, capture_environment, released_packages
     from .storage import (
         defer_transaction,
-        draft_transaction,
         load_manifest,
         pending_transaction,
+        requirement_transaction,
+        same_manifest,
         save_manifest,
-        utc_now,
     )
 
-    pending = pending_transaction()
-    if pending and pending.get("state") != "pending_restart":
-        raise DependencyAnalysisError("dependency_transaction_pending")
-    original = (pending or {}).get("target_manifest") or load_manifest()
+    with transaction_lock():
+        pending = pending_transaction()
+        if pending and pending.get("state") != "pending_restart":
+            raise DependencyAnalysisError("dependency_transaction_pending")
+        base = load_manifest()
+    original = (pending or {}).get("target_manifest") or base
     target = deepcopy(original)
     declared = target.setdefault("plugin_requirements", {})
-    owners = {path.as_posix() for path in files}
+    owners = set()
     requests = []
-    for path in files:
-        values = read_requirement_files([path]) if path.is_file() else []
-        if values:
-            declared[path.as_posix()] = values
-            if path.parent.name not in target.get("paused_plugins", []):
-                requests.extend(values)
-        else:
-            declared.pop(path.as_posix(), None)
+    active = active_receipts()
+    receipts = receipt_owners(active)
+    for directory in dict.fromkeys(path.parent for path in files):
+        local = read_declarations(declaration_files(directory))
+        # 以插件为单位同步，改名、删除文件时也一并释放旧声明。
+        keys = {(directory / name).as_posix() for name in DECLARATION_FILES}
+        managed = receipts.get(directory.name)
+        if directory.parent == SOURCE_PLUGIN_ROOT and (
+            local.owners or managed is not None
+        ):
+            keys.add(directory.as_posix())
+        for key in keys.intersection(declared):
+            del declared[key]
+            owners.add(key)
+        for path, values in local.owners.items():
+            if managed:
+                values = [value for value in values if value not in managed]
+            if values:
+                declared[path] = values
+                owners.add(path)
+                if directory.name not in target.get("paused_plugins", []):
+                    requests.extend(values)
     if target == original:
         return False
-    snapshot = capture_environment()
-    sources = receipt_dependency_inputs()
+    snapshot = capture_environment(manifest=base)
+    sources = receipt_dependency_inputs(receipts=active)
     if requests:
         result = asyncio.run(
             resolve_layer(
-                requests,
+                list(dict.fromkeys(requests)),
                 snapshot=snapshot,
                 manifest=target,
                 sources=sources,
@@ -402,132 +369,29 @@ def stage_requirement_files(files: list[Path]) -> bool:
                 allow_build=True,
             )
         )
-        target["packages"] = result["packages"]
+        target = result["target_manifest"]
     released, _ = released_packages(
-        original, target, sources_before=sources, sources_after=sources
+        original,
+        target,
+        snapshot=snapshot,
+        sources_before=sources,
+        sources_after=sources,
     )
     for name in released:
         target.get("packages", {}).pop(name, None)
     from zhenxun.services.launcher.maintenance import protect_maintenance_commit
 
-    protect_maintenance_commit()
-    before, after = original.get("packages", {}), target.get("packages", {})
-    if not pending and before == after:
-        save_manifest(target)
-        return False
-    changed = {
-        name for name in set(before) | set(after) if before.get(name) != after.get(name)
-    }
-    transaction = draft_transaction(
-        pending,
-        target,
-        action="plugin_requirements",
-        remaining_conflicts=retained_conflicts(snapshot, changed),
-    )
-    transaction["operations"].append(
-        {
-            "kind": "plugin_requirements",
-            "action": "install",
-            "name": ", ".join(sorted(owners)),
-            "created_at": utc_now(),
-            "target_manifest": deepcopy(target),
-            "database_migration_possible": False,
-            "source_build_confirmed": False,
-        }
-    )
-    defer_transaction(transaction)
-    return True
-
-
-@transaction_lock()
-def stage_plan(
-    plan: dict[str, Any],
-    requirements: list[str],
-    pending: dict | None = None,
-    *,
-    restore: bool = False,
-    parent_operation_id: str | None = None,
-) -> bool:
-    """把依赖计划写入待应用的依赖层事务，由启动器在下次启动 worker 前构建
-
-    恢复备份的计划允许构建源码包，核心及 ORM 包仍受版本保护；
-    目标依赖包含 nonebot-plugin-orm 时，启动器在启动 worker 前执行数据库迁移，
-    迁移时同时加载带迁移脚本的源码插件。
-
-    参数:
-        plan: preview_manual_dependencies 返回的计划
-        requirements: 本次登记的依赖声明
-        pending: 当前待重启的事务，在其基础上追加
-        restore: 是否为恢复备份生成的计划
-
-    返回:
-        bool: 是否写入了待应用的事务
-    """
-    from packaging.utils import canonicalize_name
-
-    from .dependencies import DependencyAnalysisError, orm_database_type
-    from .storage import (
-        active_transaction,
-        defer_transaction,
-        draft_transaction,
-        utc_now,
-    )
-
-    current = active_transaction()
-    if current and (
-        pending is None or current.get("revision") != pending.get("revision")
-    ):
-        raise DependencyAnalysisError("dependency_transaction_pending")
-    if (
-        restore
-        and current
-        and current.get("parent_operation_id") != parent_operation_id
-    ):
-        raise DependencyAnalysisError("cross_store_restore_owned")
-
-    if plan["no_change"]:
-        return False
-    migration = restore and (
-        plan.get("database_migration_possible", False)
-        or "nonebot-plugin-orm"
-        in {
-            canonicalize_name(name)
-            for name in plan["target_manifest"].get("packages", {})
-        }
-    )
-    transaction = draft_transaction(
-        pending,
-        plan["target_manifest"],
-        action="manual_dependencies",
-        remaining_conflicts=deepcopy(plan.get("remaining_conflicts", [])),
-        **(
-            {
-                "source_build_confirmed": True,
-                "orm_packages_allowed": False,
-                "restore": True,
-                "parent_operation_id": parent_operation_id,
-                "preparation_only": bool(parent_operation_id),
-            }
-            if restore
-            else {}
-        ),
-    )
-    if migration:
-        transaction.update(
-            database_migration_possible=True,
-            database_migration_confirmed=True,
-            database_type=orm_database_type(),
-        )
-    transaction["operations"].append(
-        {
-            "kind": "manual_dependencies",
-            "action": "install",
-            "name": ", ".join(requirements),
-            "created_at": utc_now(),
-            "target_manifest": deepcopy(plan["target_manifest"]),
-            "database_migration_possible": False,
-            "source_build_confirmed": restore,
-        }
-    )
-    defer_transaction(transaction)
-    return True
+    # 求解期间不持有事务锁；只允许把结果提交到规划时的那一版。
+    with transaction_lock():
+        if (
+            pending_transaction() != pending
+            or not same_manifest(base, load_manifest())
+            or active_receipts() != active
+        ):
+            raise DependencyAnalysisError("dependency_transaction_changed")
+        protect_maintenance_commit()
+        if not pending and original.get("packages", {}) == target.get("packages", {}):
+            save_manifest(target)
+            return False
+        defer_transaction(requirement_transaction(snapshot, target, owners, pending))
+        return True

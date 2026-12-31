@@ -18,6 +18,7 @@ from ....utils import authentication
 
 router = APIRouter()
 
+from ._store import reference_write
 from .console import CONSOLE_PREFIX
 
 SESSION_PREFIX = "ai_chat:"
@@ -78,12 +79,13 @@ async def update_scene_settings(scene_id: str, payload: SceneSettingsUpdate) -> 
 
     _require_scene(scene_id)
     try:
-        await Conversations.change(
-            scene_id,
-            "configure",
-            settings=payload.overrides,
-            expected_revision=payload.expected_revision,
-        )
+        async with reference_write():
+            await Conversations.change(
+                scene_id,
+                "configure",
+                settings=payload.overrides,
+                expected_revision=payload.expected_revision,
+            )
     except ConversationConflict as error:
         raise HTTPException(409, detail={"message": str(error)}) from error
     except (ValueError, LLMException) as error:
@@ -231,8 +233,16 @@ async def list_sessions(
     for session_id, binding in bindings.items():
         items[session_id]["dsh"] = {
             key: binding.get(key)
-            for key in ("remote_id", "mode", "revision", "created")
+            for key in (
+                "remote_id",
+                "mode",
+                "revision",
+                "created",
+                "pending_recovery",
+                "transport",
+            )
         }
+        items[session_id]["dsh"]["continuity"] = binding_continuity(binding)
     for item in conversations:
         row = items[item.session_id]
         scene = scenes.get(item.scene_id)
@@ -269,6 +279,26 @@ async def list_sessions(
                 archived=False,
             )
     return Result.ok({"total": rows[0]["total"], "items": list(items.values())})
+
+
+def binding_continuity(binding: dict) -> str:
+    """仅展示本地收据能证明的状态，不因查看列表而连接宿主。"""
+    from zhenxun.services.ai.run.dsh_control import DshControl
+    from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+
+    if binding.get("inflight"):
+        return "有在途请求，请在 DSH 设置核对执行状态。"
+    try:
+        DshControl.check_continuity(binding)
+    except DshUnavailable as exc:
+        return exc.message
+    if binding.get("pending_recovery"):
+        return "已预留替代绑定，恢复提交尚未确认。"
+    return (
+        "保留原绑定，续接时核验远端历史。"
+        if binding.get("created")
+        else "尚未确认远端创建。"
+    )
 
 
 ACTION_INFO = {

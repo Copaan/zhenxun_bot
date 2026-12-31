@@ -161,7 +161,12 @@ def validate_delegation(project: Path, launcher_pid: int, identity: str) -> None
         raise LeaseError("launcher_identity_unconfirmed") from None
     if not matched:
         raise LeaseError("launcher_identity_mismatch")
-    lock = FileLock(str(root / "instance.lock"), timeout=0)
+    require_locked(project)
+
+
+def require_locked(project: Path) -> None:
+    """核对登记的启动器仍然持有实例锁。"""
+    lock = FileLock(str(project.absolute() / LEASE_DIR / "instance.lock"), timeout=0)
     try:
         lock.acquire()
     except Timeout:

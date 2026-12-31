@@ -115,7 +115,18 @@ class AgentRunContext(Generic[AgentDepsT]):
     agent_name: str | None = None
     """当前正在执行的 Agent 名称。"""
     current_model: str | None = None
-    """当前实际调用的底层大模型名称 (Provider/Model)。"""
+    """本轮配置的目标（模型或路由组），不随故障转移改变。"""
+    actual_model: str | None = None
+    """本轮主对话最近成功的实际模型。"""
+    model_request: dict[str, str] | None = None
+    """本轮最近一次主模型请求的目标与结果，独立于投递和子任务。"""
+    route_scopes: dict[tuple[str, str], frozenset[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    working_routes: dict[tuple[str, str], str] = dataclasses.field(default_factory=dict)
+    """按任务和配置目标保存首轮授权及成功线路，不放入子代理共享的 operations。"""
+    media_descriptions: dict[str, str | None] = dataclasses.field(default_factory=dict)
+    """本轮转述结果，失败也不重复提交。"""
     user_input: str | None = None
     """当前轮次用户的原始文本输入。"""
     messages: list[LLMMessage] = dataclasses.field(default_factory=list)

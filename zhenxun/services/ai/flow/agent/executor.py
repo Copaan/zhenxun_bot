@@ -7,7 +7,10 @@ from zhenxun.services.ai.core.engine.token_counter import (
     parse_usage_info,
     token_counter,
 )
-from zhenxun.services.ai.core.exceptions import LLMException
+from zhenxun.services.ai.core.exceptions import (
+    ContextLengthExceededException,
+    LLMException,
+)
 from zhenxun.services.ai.core.messages import (
     AssistantMessage,
     ChatRequest,
@@ -257,7 +260,6 @@ class AgentExecutor:
             ChatResponse: 模型响应
         """
         run_context = resources.run_context
-        flattened = await self._fit_request(messages, tools, state, resources)
         budget = run_context.run.budget
         call_limit = budget.get("model_limit", resources.config.max_cycles)
         if run_context.run.parent_run_id and budget.get("reserve_summary"):
@@ -268,11 +270,8 @@ class AgentExecutor:
             raise RunBudgetExceeded("本轮模型调用预算已用完，未继续请求。")
         budget["model_calls"] = budget.get("model_calls", 0) + 1
         model_name = run_context.run.current_model
-        await run_context.run.emit(
-            LLMStartEvent(model_name=model_name or "unknown", messages=flattened)
-        )
         request = ChatRequest(
-            messages=flattened,
+            messages=messages,
             config=resources.generation_config or GenerationConfig(),
             tools=tools,
             tool_choice=tool_choice,
@@ -280,9 +279,36 @@ class AgentExecutor:
         )
 
         async def handler(ctx: LLMContext[ChatRequest, ChatResponse]) -> ChatResponse:
-            response = await invoke(
-                "chat", ctx.request, model_name, ctx.cancellation_token
-            )
+            async def fit(current, route):
+                omitted = set(state._omitted_history)
+                fitted = await self._fit_request(
+                    current, route, omitted, state, resources
+                )
+                await run_context.run.emit(
+                    LLMStartEvent(model_name=route.name, messages=fitted)
+                )
+                extra = dict(current.extra)
+                if (
+                    state._input is not None
+                    and state._origin_msg_len > 1
+                    and "context_reduction" not in run_context.run.operations
+                ):
+                    extra["_reduce_history"] = lambda values: self._reduce_history(
+                        values, fitted, state, run_context, omitted
+                    )
+                return model_copy(current, update={"messages": fitted, "extra": extra})
+
+            ctx.request.extra["_fit_route"] = fit
+            try:
+                response = await invoke(
+                    "chat", ctx.request, model_name, ctx.cancellation_token
+                )
+            except ContextLengthExceededException as exc:
+                if exc.details.get("code") == "chat_context_overflow":
+                    run_context.run.user_notice = exc.message
+                raise
+            finally:
+                ctx.request.extra.pop("_fit_route", None)
             usage = parse_usage_info(response.usage_info)
             budget = run_context.run.budget
             budget["tokens"] = budget.get("tokens", 0) + usage.total_tokens
@@ -314,6 +340,8 @@ class AgentExecutor:
         await run_context.run.emit(LLMEndEvent(response=response))
 
         assistant_message = AssistantMessage(content=response.content_parts)
+        if source := request.extra.get("_working_route"):
+            assistant_message.metadata = {"model_source": source}
         usage = parse_usage_info(response.usage_info)
         state.usage += usage
         if usage.completion_tokens > 0:
@@ -322,7 +350,49 @@ class AgentExecutor:
         return response
 
     @staticmethod
-    async def _fit_request(messages, tools, state, resources):
+    def _history_turns(old, omitted):
+        """按用户轮次保留固定消息与整组工具调用。"""
+        starts = [i for i, msg in enumerate(old) if msg.role == "user"]
+        for start, end in zip(starts, [*starts[1:], len(old)]):
+            if start not in omitted and not any(
+                (m.metadata or {}).get("pinned") or m.role == "system"
+                for m in old[start:end]
+            ):
+                yield start, end
+
+    @staticmethod
+    def _reduce_history(current, fitted, state, context, omitted):
+        """上游明确拒绝过长输入时，只从请求视图去掉可选旧轮次。"""
+        old = context.run.messages
+        end = next((i for i, msg in enumerate(old) if msg is state._input), 0)
+        head = sum(bool(text.strip()) for text in state.static_system_prompt)
+        indices = [i for i in range(end) if i not in omitted]
+        boundary = head + len(indices)
+        # 中间件或媒体转换若改变了前缀，不再按旧位置裁剪。
+        if (
+            not indices
+            or min(len(current), len(fitted)) <= boundary
+            or any(current[i] is not fitted[i] for i in range(boundary + 1))
+        ):
+            return None
+        drop = {
+            i
+            for start, stop in AgentExecutor._history_turns(old[:end], omitted)
+            for i in range(start, stop)
+        }
+        if not drop:
+            return None
+        omitted.update(drop)
+        state._omitted_history.update(omitted)
+        context.run.operations["context_reduction"] = {"messages": len(drop)}
+        return [
+            *current[:head],
+            *(current[head + pos] for pos, i in enumerate(indices) if i not in drop),
+            *current[boundary:],
+        ]
+
+    @staticmethod
+    async def _fit_request(request, route, omitted, state, resources):
         """裁剪单次请求视图，保留当前问题及工具配对，不改写持久历史。"""
         from zhenxun.services.ai.context.memory.compression import (
             ToolPrunerReducer,
@@ -331,8 +401,9 @@ class AgentExecutor:
         from zhenxun.utils.pydantic_compat import model_dump
 
         context = resources.run_context
-        model = context.run.current_model or ""
-        window = resources.model_profile.context_window or 128000
+        messages, tools = request.messages, request.tools
+        model = route.name
+        window = route.profile.context_window or 128000
         threshold = get_llm_config().context_settings.llm_summary.trigger_threshold
         if resources.memory_context:
             local = resources.memory_context.memory_config.compression.threshold
@@ -345,7 +416,7 @@ class AgentExecutor:
             if threshold <= 1
             else int(threshold)
         )
-        reserve = getattr(resources.generation_config, "max_tokens", None) or min(
+        reserve = route.generation_config(request.config).common.max_tokens or min(
             4096, window // 4
         )
         limit = max(1, min(limit, window - reserve))
@@ -367,7 +438,7 @@ class AgentExecutor:
         def count(values):
             return token_counter.count_context(values, model, overhead)
 
-        if not state._omitted_history and count(messages) <= limit:
+        if not omitted and count(messages) <= limit:
             return list(messages)
         head_size = sum(bool(text.strip()) for text in state.static_system_prompt)
         old_size = next(
@@ -377,7 +448,6 @@ class AgentExecutor:
         head = list(messages[:head_size])
         old = list(messages[head_size : head_size + old_size])
         current = list(messages[head_size + old_size :])
-        omitted = state._omitted_history
         fitted = [
             *head,
             *(msg for i, msg in enumerate(old) if i not in omitted),
@@ -387,14 +457,9 @@ class AgentExecutor:
         if total <= limit:
             return fitted
         target = int(limit * 0.85)
-        starts = [i for i, msg in enumerate(old) if msg.role == "user"]
-        for start, end in zip(starts, [*starts[1:], len(old)]):
+        for start, end in AgentExecutor._history_turns(old, omitted):
             if total <= target:
                 break
-            if start in omitted or any(
-                (m.metadata or {}).get("pinned") for m in old[start:end]
-            ):
-                continue
             omitted.update(range(start, end))
             total -= token_counter.count_context(old[start:end], model)
         fitted = [
@@ -410,9 +475,10 @@ class AgentExecutor:
             )
             fitted = [*head, *old, *current]
         if count(fitted) > limit:
-            notice = "当前输入或工具结果超过模型上下文容量，请缩短输入或分步提问。"
-            context.run.user_notice = notice
-            raise LLMException(notice, details={"code": "chat_context_overflow"})
+            notice = "输入或工具结果超出容量，请缩短输入、分步提问或换更大窗口模型。"
+            raise ContextLengthExceededException(
+                notice, details={"code": "chat_context_overflow"}
+            )
         return fitted
 
     @staticmethod
@@ -536,6 +602,9 @@ class AgentExecutor:
         }
         event_bus = resources.run_context.run.event_bus
         state.current_tool_calls = []
+        ids = {call.id for call in response.tool_calls}
+        if "" in ids or len(ids) != len(response.tool_calls):
+            raise LLMException("工具调用编号缺失或重复，未执行本批工具。")
         for call in response.tool_calls or []:
             if call.id not in returns:
                 state.current_tool_calls.append(call)

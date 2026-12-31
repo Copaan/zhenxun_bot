@@ -9,12 +9,11 @@ from packaging.utils import canonicalize_name
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .dependencies import (
-    FORBIDDEN_LAYER_PACKAGES,
     DependencyAnalysisError,
+    manual_requirements,
     parse_requirement,
-    project_closure,
 )
-from .policy import ORM_PACKAGES
+from .policy import removal_protected
 
 
 class Resolution(BaseModel):
@@ -30,7 +29,8 @@ class Resolution(BaseModel):
 def plugin_name(owner: str) -> str:
     """只识别外置源码插件的登记路径和商店来源。"""
     match = re.search(
-        r"(?:^source:[\w-]+:|(?:^|/)plugins/)(\w+)(?:/requirements\.txt)?$",
+        r"(?:^source:[\w-]+:|(?:^|/)plugins/)(\w+)"
+        r"(?:/requirements?\.txt|/pyproject\.toml)?$",
         owner.replace("\\", "/"),
     )
     return match[1] if match else ""
@@ -59,7 +59,6 @@ def affected_plugins(roots, snapshot, name: str) -> list[str]:
 def prepare(resolution, manifest, sources, snapshot, requests, replaced):
     """仅编辑副本，返回需要求解的声明、移除项和随事务提交的清单差异。"""
     from .environment import SOURCE_PLUGIN_ROOT, dependency_roots, released_packages
-    from .manual import manual_requirements
 
     try:
         choices = Resolution.model_validate(resolution)
@@ -85,7 +84,7 @@ def prepare(resolution, manifest, sources, snapshot, requests, replaced):
         target["paused_plugins"] = delta["paused_plugins"] = sorted(paused)
     roots = dependency_roots(target, sources)
     active = [raw for owner, raw in roots if plugin_name(owner) in resume]
-    protected = set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | set(ORM_PACKAGES)
+    protected = removal_protected()
     managed = {
         canonicalize_name(p["project_link"]): key
         for key, p in target.get("plugins", {}).items()
@@ -148,6 +147,7 @@ def prepare(resolution, manifest, sources, snapshot, requests, replaced):
         released, _ = released_packages(
             manifest,
             target,
+            snapshot=snapshot,
             sources_before=sources,
             sources_after=sources,
             removed_paths=[

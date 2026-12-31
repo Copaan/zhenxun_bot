@@ -293,6 +293,16 @@ async def run_bound_operation(
     return await asyncio.shield(task)
 
 
+def _clear_recovered_cache_note(result: dict) -> None:
+    """回执返回时去掉已恢复的缓存提示，不改写历史记录。"""
+    notes = result.get("notes")
+    if isinstance(notes, list) and "plugin_cache_pending" in notes:
+        from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
+
+        if PluginInfoMemoryCache.is_loaded():
+            result["notes"] = [note for note in notes if note != "plugin_cache_pending"]
+
+
 def _log_store_operation(action: str, plugin_name: str, operation: dict) -> str:
     require("plugin_store")
     from zhenxun.builtin_plugins.plugin_store import StoreManager
@@ -333,6 +343,7 @@ async def _decorate_operation(operation: dict, store_key: str) -> dict:
         }
     )
     record_operation(store_key, operation)
+    _clear_recovered_cache_note(operation)
     return operation
 
 
@@ -421,6 +432,7 @@ def _replayed_operation(
                 if key in result
             },
         )
+    _clear_recovered_cache_note(result)
     return Result.ok(result, info="重复请求已复用原操作结果")
 
 
@@ -887,6 +899,8 @@ async def get_store_operation(operation_id: str) -> Result[dict]:
         }
     if operation is None:
         return Result.fail("plugin_operation_not_found", code=404)
+    if isinstance(result := operation.get("result"), dict):
+        _clear_recovered_cache_note(result)
     return Result.ok(operation)
 
 

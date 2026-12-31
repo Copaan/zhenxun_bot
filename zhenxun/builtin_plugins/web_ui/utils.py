@@ -218,7 +218,15 @@ def public_startup_status(status: dict[str, Any]) -> dict[str, Any]:
     return {
         **{key: status.get(key) for key in _PUBLIC_STARTUP_KEYS if key in status},
         "stages": {
-            name: {"state": stage.get("state")}
+            name: (
+                {
+                    "state": stage.get("state"),
+                    "error_code": "migration_recovery_required",
+                }
+                if name == "runtime"
+                and stage.get("error_code") == "migration_recovery_required"
+                else {"state": stage.get("state")}
+            )
             for name, stage in (stages.items() if isinstance(stages, dict) else ())
             if isinstance(stage, dict)
         },

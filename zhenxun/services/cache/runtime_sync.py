@@ -15,6 +15,7 @@ from zhenxun.services.cache.config import CacheMode
 from zhenxun.services.db_context.utils import db_dialect, with_db_timeout
 from zhenxun.services.db_context.write import (
     CachePublicationError,
+    CacheRefreshDeferred,
     CacheUnavailable,
     on_publication_failed,
 )
@@ -112,9 +113,17 @@ class RuntimeMemoryCache:
         """批量写入后全量刷新，并通知其他实例刷新"""
         RuntimeCacheSync.note_local_mutation(cls.label)
         await cls.refresh()
-        if cls._last_error:
-            raise RuntimeError(f"Cache reconciliation failed: {cls.label}")
+        # 数据已提交；本地暂时读不出快照时，其他实例仍需收到失效通知。
         RuntimeCacheMutation.publish(cls.label, "refresh", {})
+        if cls._last_error:
+            detail = f"{cls.label}: {cls._last_error}"
+            if cls._last_error in {
+                "RuntimeError: database unhealthy",
+                "RuntimeError: cache_invalidated_during_refresh",
+                "RuntimeError: cache_refresh_revision_changed",
+            }:
+                raise CacheRefreshDeferred(detail)
+            raise CachePublicationError(f"Cache reconciliation failed: {detail}")
 
     @classmethod
     async def ensure_loaded(cls) -> None:
@@ -521,7 +530,8 @@ class RuntimeCacheMutation:
             ):
                 continue
             cache_cls._publication_failed = True
-            cls.mark_error(cache_cls, RuntimeError("cache_publication_failed"))
+            if not cache_cls._last_error:
+                cls.mark_error(cache_cls, RuntimeError("cache_publication_failed"))
             cache_cls._publication_generation = (
                 getattr(cache_cls, "_publication_generation", 0) + 1
             )
@@ -615,7 +625,6 @@ class RuntimeCacheMutation:
         setattr(cache_cls, "_loaded", True)
         setattr(cache_cls, "_last_refresh", time.time())
         setattr(cache_cls, "_last_error", None)
-        setattr(cache_cls, "_publication_failed", False)
 
     @staticmethod
     def mark_error(cache_cls: type, exc: Exception) -> None:
@@ -734,30 +743,37 @@ class RuntimeCacheRefreshCoordinator:
             last_refresh = float(getattr(cache_cls, "_last_refresh", 0.0) or 0.0)
             if time.time() - last_refresh <= RUNTIME_CACHE_STARTUP_REFRESH_SKIP_SECONDS:
                 return name, True
-        previous_refresh = float(getattr(cache_cls, "_last_refresh", 0.0) or 0.0)
         revision_before = RuntimeCacheSync.refresh_revision(name)
         try:
             await cache_cls._refresh_snapshot()
-            if not RuntimeCacheSync.refresh_is_stable(name, revision_before):
+            if not cache_cls._last_error and not RuntimeCacheSync.refresh_is_stable(
+                name, revision_before
+            ):
                 RuntimeCacheMutation.mark_error(
                     cache_cls, RuntimeError("cache_refresh_revision_changed")
                 )
-                self.request_refresh(cache_cls)
-                return name, False
-            current_refresh = float(getattr(cache_cls, "_last_refresh", 0.0) or 0.0)
-            current_error = getattr(cache_cls, "_last_error", None)
-            if current_error and current_refresh <= previous_refresh:
-                self._failure_counts[name] = self._failure_counts.get(name, 0) + 1
-                return name, False
-            self._failure_counts.pop(name, None)
-            return name, True
+                # 首次冲突尽快重读，连续冲突沿用调度器退避。
+                if name not in self._failure_counts:
+                    self.request_refresh(cache_cls)
         except Exception as error:
             RuntimeCacheMutation.mark_error(cache_cls, error)
-            self._failure_counts[name] = self._failure_counts.get(name, 0) + 1
             logger.warning(
                 f"runtime cache refresh failed: {name}", LOG_COMMAND, e=error
             )
+        if cache_cls._last_error:
+            failures = self._failure_counts.get(name, 0) + 1
+            self._failure_counts[name] = failures
+            if failures == 2 or failures % 10 == 0:
+                logger.warning(
+                    f"缓存 {name} 连续 {failures} 次未同步，将继续重试: "
+                    f"{cache_cls._last_error}",
+                    LOG_COMMAND,
+                )
             return name, False
+        cache_cls._publication_failed = False
+        if self._failure_counts.pop(name, 0):
+            logger.info(f"缓存 {name} 已恢复同步", LOG_COMMAND)
+        return name, True
 
     def _retry_delay(self, name: str, interval: int) -> float:
         """失败退避，与 _run 循环同一公式。"""

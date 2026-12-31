@@ -72,6 +72,12 @@ class AIChatGroup(Model):
         return settings.get(group_id)  # type: ignore[return-value]
 
     @classmethod
+    def clear_cache(cls) -> None:
+        """设置提交后废弃旧缓存和正在读取的快照。"""
+        cls._settings = None
+        cls._version += 1
+
+    @classmethod
     async def save_setting(cls, group_id: str, **values: Any) -> Self | None:
         """保存群的部分 AI 聊天设置，保存后各项都为空时删除该群设置，
         写入完成后丢弃内存中的设置
@@ -91,5 +97,4 @@ class AIChatGroup(Model):
                 return None
             return setting
         finally:
-            cls._settings = None
-            cls._version += 1
+            cls.clear_cache()

@@ -5,13 +5,14 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterable
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+from importlib.machinery import EXTENSION_SUFFIXES, PathFinder
 import importlib.metadata as metadata
 import json
 from pathlib import Path, PurePosixPath
 import sys
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urldefrag
 
 from packaging.markers import default_environment
@@ -24,14 +25,12 @@ from .storage import LAYER_ROOT, generation_path, load_manifest
 
 SOURCE_PLUGIN_ROOT = Path("zhenxun") / "plugins"
 BUILTIN_PLUGIN_ROOT = Path("zhenxun") / "builtin_plugins"
-REQUIREMENT_FILES = ("requirement.txt", "requirements.txt")
-"""源码插件声明依赖的文件名"""
 
 _AST_IMPORT_CACHE: dict[Path, tuple[int, int, tuple[str, ...]]] = {}
 """按文件 mtime 与字节大小缓存的静态顶层导入模块表"""
 
 
-def _invalid(owner: str, value: str):
+def _invalid(owner: str, value: str) -> NoReturn:
     from .dependencies import DependencyAnalysisError
 
     raise DependencyAnalysisError(
@@ -48,7 +47,7 @@ class _CachedDistribution(metadata.PathDistribution):
         return super().metadata
 
 
-def _recorded_files(distribution) -> list:
+def _recorded_files(distribution) -> list[PurePosixPath]:
     """读取包安装记录中的文件路径，不逐个检查文件是否存在
 
     参数:
@@ -58,9 +57,22 @@ def _recorded_files(distribution) -> list:
         list: 相对包安装目录的文件路径
     """
     text = distribution.read_text("RECORD")
-    if text is None:
-        return list(distribution.files or ())
-    return [PurePosixPath(row[0]) for row in csv.reader(text.splitlines()) if row]
+    # 部分 Windows wheel 的 RECORD 使用反斜杠，包括同一条记录内混用分隔符。
+    paths = (
+        (str(file) for file in distribution.files or ())
+        if text is None
+        else (row[0] for row in csv.reader(text.splitlines()) if row)
+    )
+    return [PurePosixPath(path.replace("\\", "/")) for path in paths]
+
+
+def _layer_relative(file: PurePosixPath) -> bool:
+    """依赖层文件只允许相对路径，避免盘符或父目录在拼接时改变根目录。"""
+    return (
+        bool(file.parts)
+        and not file.is_absolute()
+        and all(part != ".." and ":" not in part for part in file.parts)
+    )
 
 
 def distributions(paths=None) -> tuple[dict, dict]:
@@ -123,6 +135,15 @@ def base_distributions(paths: list[str] | None = None) -> tuple[dict, dict]:
     return distributions(base_paths() if paths is None else paths)
 
 
+def managed_projects(manifest: dict) -> set[str]:
+    """返回依赖层必须保留托管身份的发行包。"""
+    return {
+        canonicalize_name(plugin["project_link"])
+        for plugin in manifest.get("plugins", {}).values()
+        if plugin.get("state") == "managed" and plugin.get("project_link")
+    }
+
+
 def dependency_roots(
     manifest: dict[str, Any], sources: dict[str, list[str]] | None = None
 ) -> list[tuple[str, str]]:
@@ -138,8 +159,7 @@ def dependency_roots(
     返回:
         list[tuple[str, str]]: (来源, 依赖声明) 列表
     """
-    from .dependencies import project_requirements
-    from .manual import manual_requirements
+    from .dependencies import manual_requirements, project_requirements
 
     roots = [("pyproject.toml", raw) for raw in project_requirements()]
     roots.extend(
@@ -211,11 +231,14 @@ def reachable_packages(roots: Iterable[str], selected: dict) -> set[str]:
     return set(active)
 
 
-def distribution_modules(distribution) -> set[str]:
+def distribution_modules(
+    distribution, *, files: list[PurePosixPath] | None = None
+) -> set[str]:
     """读取包提供的顶层模块名
 
     参数:
         distribution: 已安装的包
+        files: 已读取的安装记录，供候选验证复用
 
     返回:
         set[str]: 顶层模块名
@@ -225,14 +248,156 @@ def distribution_modules(distribution) -> set[str]:
         modules = {line.strip() for line in text.splitlines()}
     else:
         modules = set()
-        for file in distribution.files or ():
+        if files is None:
+            files = _recorded_files(distribution)
+        for file in files:
             parts = file.parts
-            if not parts or parts[0] == "..":
+            if not _layer_relative(file):
                 continue
-            if parts[0].endswith((".dist-info", ".data")):
+            top = parts[0]
+            if top.endswith((".dist-info", ".data")):
                 continue
-            modules.add(parts[0] if len(parts) > 1 else parts[0].split(".")[0])
+            modules.add(top if len(parts) > 1 else top.split(".")[0])
     return {module for module in modules if module.isidentifier()}
+
+
+def wheel_compatible(distribution, supported) -> bool:
+    """按发行包实际 WHEEL 标签判断兼容性，允许通用 wheel 和稳定 ABI。"""
+    from packaging.tags import parse_tag
+
+    try:
+        return any(
+            not parse_tag(line.partition(":")[2].strip()).isdisjoint(supported)
+            for line in (distribution.read_text("WHEEL") or "").splitlines()
+            if line.startswith("Tag:")
+        )
+    except ValueError:
+        return False
+
+
+def _validate_startup_modules(
+    path: Path, transaction: dict, baseline, snapshot
+) -> None:
+    """按每个插件自己的依赖闭包核对模块提供者，不执行候选层代码。"""
+    from packaging.tags import sys_tags
+
+    from .dependencies import DependencyAnalysisError
+    from .policy import startup_additions
+
+    target = transaction["target_manifest"]
+    added = startup_additions(baseline, target)
+    supported = set(sys_tags())
+    if any(not wheel_compatible(dist, supported) for dist in snapshot.layer.values()):
+        raise DependencyAnalysisError("dependency_wheel_incompatible")
+    providers: dict[tuple[str, ...], set[str]] = {}
+    concrete = set()
+    recorded = set()
+    # 启动器复验时，候选自身可能已在搜索路径上。
+    path = path.resolve()
+    existing = [value for value in sys.path if Path(value).resolve() != path]
+    if baseline.layer:
+        existing.append(str(generation_path(baseline.manifest["active_generation"])))
+    for name in added:
+        dist = snapshot.layer[name]
+        files = _recorded_files(dist)
+        if not files:
+            raise DependencyAnalysisError("dependency_module_collision")
+        modules = distribution_modules(dist, files=files)
+        for file in files:
+            parts = file.parts
+            if not _layer_relative(file):
+                raise DependencyAnalysisError("dependency_module_collision")
+            if "__pycache__" in parts:
+                continue
+            relative = Path(file)
+            if relative in recorded or (len(parts) == 1 and file.suffix == ".pth"):
+                raise DependencyAnalysisError("dependency_module_collision")
+            recorded.add(relative)
+            suffix = next(
+                (
+                    ext
+                    for ext in (".py", ".pyc", *EXTENSION_SUFFIXES)
+                    if file.name.endswith(ext)
+                ),
+                None,
+            )
+            if not suffix:
+                continue
+            stem = file.name.removesuffix(suffix)
+            key = (
+                parts[:-1]
+                if stem == "__init__" and len(parts) > 1
+                else (*parts[:-1], stem)
+            )
+            if not key[0].isidentifier():
+                continue
+            actual = (path / file).resolve()
+            if (
+                key[0] not in modules
+                or key[0] in sys.stdlib_module_names
+                or not actual.is_relative_to(path)
+                or not actual.is_file()
+            ):
+                raise DependencyAnalysisError("dependency_module_collision")
+            for depth in range(1, len(key) + 1):
+                providers.setdefault(key[:depth], set()).add(name)
+            concrete.add(key)
+
+    # 每层只有隐式命名空间可共享。按父目录逐层查找，不导入父包或执行候选代码。
+    locations: dict[tuple[str, ...], list[str]] = {(): existing}
+    for key, owners in providers.items():
+        module = ".".join(key)
+        namespace = key not in concrete
+        if not namespace and len(owners) > 1:
+            raise DependencyAnalysisError("dependency_module_collision")
+        parent = locations.get(key[:-1])
+        spec = PathFinder.find_spec(key[-1], parent) if parent else None
+        if spec is not None:
+            if (
+                not namespace
+                or spec.loader is not None
+                or not spec.submodule_search_locations
+            ):
+                raise DependencyAnalysisError("dependency_module_collision")
+            locations[key] = list(spec.submodule_search_locations)
+        if module in sys.modules:
+            loaded = sys.modules[module]
+            origin = getattr(loaded, "__file__", None)
+            if origin and Path(origin).resolve().is_relative_to(path):
+                continue
+            loaded_spec = getattr(loaded, "__spec__", None)
+            if not (
+                namespace
+                and not origin
+                and loaded_spec
+                and loaded_spec.origin is None
+                and loaded_spec.submodule_search_locations
+                and all(
+                    Path(p).resolve() == path.joinpath(*key)
+                    or p in locations.get(key, ())
+                    for p in loaded_spec.submodule_search_locations
+                )
+            ):
+                raise DependencyAnalysisError("dependency_module_collision")
+
+    unmatched = []
+    used = set()
+    for plugin, item in transaction["startup_requirements"].items():
+        roots = (
+            raw
+            for owner in item["owners"]
+            for raw in target["plugin_requirements"][owner]
+        )
+        reachable = reachable_packages(roots, snapshot.selected)
+        used.update(reachable)
+        if not providers.get((item["module"],), set()).intersection(reachable):
+            unmatched.append(plugin)
+    if unmatched:
+        raise DependencyAnalysisError(
+            "dependency_module_unmatched", details={"plugins": unmatched}
+        )
+    if added - used:
+        raise DependencyAnalysisError("dependency_plan_invalid")
 
 
 def _file_imported_modules(file: Path, resolved: Path) -> tuple[str, ...]:
@@ -371,21 +536,11 @@ def package_inventory(
     返回:
         dict[str, Any]: 包含 total、counts、items 的依赖清单视图
     """
-    from zhenxun.services.plugin_store.plugin_store_receipts import (
-        receipt_dependency_inputs,
-    )
-
-    from .dependencies import (
-        FORBIDDEN_LAYER_PACKAGES,
-        PROJECT_NAME,
-        dev_packages,
-        project_closure,
-    )
+    from .dependencies import PROJECT_NAME, dev_packages
+    from .policy import removal_protected
 
     snapshot = snapshot or capture_environment()
-    from .policy import ORM_PACKAGES
-
-    core_closure = set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
+    core_closure = removal_protected()
     dev_only = dev_packages()
 
     scan_paths: list[Path] = []
@@ -426,17 +581,25 @@ def package_inventory(
     for item in snapshot.declarations:
         declared_by.setdefault(item["name"], set()).add(item["owner"])
 
-    manual_roots = set(snapshot.manifest.get("manual_requirements", {}))
-    managed_plugins = {
-        canonicalize_name(p["project_link"])
-        for p in snapshot.manifest.get("plugins", {}).values()
-        if p.get("state") == "managed"
+    # require 等动态导入未必留下静态 import，仍应计入活跃插件及其传递依赖。
+    plugin_owners = snapshot.manifest.get("plugin_requirements", {})
+    plugin_roots = {
+        name
+        for name, owners in declared_by.items()
+        if owners.intersection(plugin_owners)
     }
+    manual_roots = set(snapshot.manifest.get("manual_requirements", {}))
+    managed_plugins = managed_projects(snapshot.manifest)
     store_declared: set[str] = set()
-    for vals in receipt_dependency_inputs().values():
+    for key, vals in snapshot.store_inputs.items():
         for raw in vals:
             try:
-                store_declared.add(canonicalize_name(Requirement(raw).name))
+                req = Requirement(raw)
+                if req.marker and not req.marker.evaluate({"extra": ""}):
+                    continue
+                name = canonicalize_name(req.name)
+                store_declared.add(name)
+                declared_by.setdefault(name, set()).add(f"source:{key}")
             except InvalidRequirement:
                 continue
 
@@ -452,6 +615,7 @@ def package_inventory(
             | direct_loaded
             | managed_plugins
             | manual_roots
+            | plugin_roots
             | store_declared
         )
         - core_closure
@@ -520,6 +684,7 @@ def package_inventory(
             and name not in managed_plugins
             and name not in store_declared
             and name not in manual_roots
+            and name not in plugin_roots
         ):
             tags.append("transitive_of_used")
         if name in conflict_owners or name in conflict_targets:
@@ -594,8 +759,6 @@ def identify_conflict_blockers(
     """
     import re
 
-    from .policy import ORM_PACKAGES
-
     requested = {canonicalize_name(name) for name in requested_names}
     inventory = package_inventory(snapshot)
     by_name = {item["name"]: item for item in inventory["items"]}
@@ -642,7 +805,7 @@ def identify_conflict_blockers(
     blockers = [
         by_name[name]
         for name in mentioned
-        if name in by_name and by_name[name]["removable"] and name not in ORM_PACKAGES
+        if name in by_name and by_name[name]["removable"]
     ]
     blockers.sort(key=lambda item: (order.get(item["risk"], 9), item["name"]))
     return blockers
@@ -693,6 +856,7 @@ def released_packages(
     before: dict[str, Any],
     after: dict[str, Any],
     *,
+    snapshot: EnvironmentSnapshot | None = None,
     sources_before: dict[str, list[str]] | None = None,
     sources_after: dict[str, list[str]] | None = None,
     removed_paths: Iterable[Path] = (),
@@ -720,21 +884,18 @@ def released_packages(
     from .dependencies import protected_core
     from .policy import ORM_PACKAGES
 
-    snapshot = capture_environment(manifest=before)
+    snapshot = snapshot or capture_environment(manifest=before)
     selected = snapshot.selected
     layer = set(snapshot.layer)
 
     def roots(manifest: dict[str, Any], sources) -> list[str]:
         values = [raw for _, raw in dependency_roots(manifest, sources)]
-        values.extend(
-            str(plugin["project_link"])
-            for plugin in manifest.get("plugins", {}).values()
-            if plugin.get("state") == "managed"
-        )
+        values.extend(sorted(managed_projects(manifest)))
         return values
 
     needed = reachable_packages(roots(before, sources_before), selected)
-    keep_roots = [*roots(after, sources_after), *sorted(layer - needed)]
+    remaining_roots = roots(after, sources_after)
+    keep_roots = [*remaining_roots, *sorted(layer - needed)]
     if exclusive_only:
         keep_roots.extend(snapshot.base.keys() - after.get("base_removals", {}).keys())
     kept = reachable_packages(keep_roots, selected)
@@ -742,7 +903,7 @@ def released_packages(
     released = (
         []
         if exclusive_only
-        else _restorable_downgrades(snapshot, kept, roots(after, sources_after))
+        else _restorable_downgrades(snapshot, kept, remaining_roots)
     )
     if not candidates:
         return released, []
@@ -781,6 +942,46 @@ class EnvironmentSnapshot:
     sources: dict
     duplicates: dict
     loaded_mismatches: list[dict]
+    layer_duplicates: dict = field(default_factory=dict)
+
+    @cached_property
+    def missing_owners(self) -> set[str]:
+        """识别已删除的标准插件入口，供显式变更及预览指纹共用。"""
+        from zhenxun.services.plugin_declarations import DECLARATION_FILES
+
+        declared = self.manifest.get("plugin_requirements", {})
+        if not declared:
+            return set()
+        try:
+            present = set(SOURCE_PLUGIN_ROOT.iterdir())
+        except OSError:
+            return set()
+        missing = set()
+        for key in declared:
+            path = Path(key)
+            if path.name in DECLARATION_FILES:
+                path = path.parent
+            if path.parent != SOURCE_PLUGIN_ROOT or not path.name.isidentifier():
+                continue
+            if path not in present and path.with_suffix(".py") not in present:
+                missing.add(key)
+        return missing
+
+    @cached_property
+    def store_receipts(self) -> dict:
+        """固定本次规划所用的有效商店回执。"""
+        from zhenxun.services.plugin_store.plugin_store_receipts import active_receipts
+
+        return active_receipts()
+
+    @cached_property
+    def store_inputs(self) -> dict[str, list[str]]:
+        """仅在本次快照内复用源码商店约束，不跨预览、提交或验证。"""
+        from zhenxun.services.plugin_store.plugin_store_receipts import (
+            receipt_dependency_inputs,
+        )
+
+        return receipt_dependency_inputs(receipts=self.store_receipts)
 
     @property
     def versions(self) -> dict[str, str]:
@@ -952,6 +1153,7 @@ def capture_environment(
         sources,
         {**duplicates, **layer_duplicates},
         loaded,
+        layer_duplicates,
     )
 
 
@@ -1050,18 +1252,21 @@ def dropped_core_packages(previous: set[str]) -> list[str]:
         receipt_dependency_inputs,
     )
 
-    from .dependencies import PROJECT_NAME
+    from .dependencies import FORBIDDEN_LAYER_PACKAGES, PROJECT_NAME
     from .policy import ORM_PACKAGES
 
     snapshot = capture_environment()
-    candidates = (previous - {PROJECT_NAME}) & set(snapshot.base) - ORM_PACKAGES
+    candidates = previous & snapshot.base.keys()
+    candidates -= FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
     if not candidates:
         return []
-    roots = [raw for _, raw in dependency_roots(snapshot.manifest)]
-    roots.extend(
-        raw for values in receipt_dependency_inputs().values() for raw in values
-    )
+    roots = [
+        raw
+        for _, raw in dependency_roots(snapshot.manifest, receipt_dependency_inputs())
+    ]
     roots.extend(sorted(snapshot.layer))
+    # --inexact 保留的额外发行包仍可能依赖旧核心包；本体旧元数据不能反向保留它们。
+    roots.extend(snapshot.base.keys() - candidates - {PROJECT_NAME})
     candidates -= reachable_packages(roots, snapshot.selected)
     imports = set(imported_modules([SOURCE_PLUGIN_ROOT]))
     return sorted(
@@ -1076,8 +1281,8 @@ def verify_effective_environment() -> dict:
     from .dependencies import DependencyAnalysisError, environment_report
     from .policy import unresolved_conflict
 
-    report = environment_report()
     snapshot = capture_environment()
+    report = environment_report(snapshot=snapshot)
     permitted = snapshot.manifest.get("dependency_warnings", [])
     failures = [
         *report["layer_mismatch"],
@@ -1101,7 +1306,7 @@ def validate_candidate(
     transaction: dict[str, Any],
     *,
     snapshot: EnvironmentSnapshot | None = None,
-    migrate_trials: bool = False,
+    baseline: EnvironmentSnapshot | None = None,
 ) -> dict:
     """校验候选依赖层：包版本与计划一致，不引入新的依赖冲突
 
@@ -1109,11 +1314,13 @@ def validate_candidate(
         path: 候选依赖层目录
         transaction: 依赖层事务
         snapshot: 已按目标清单与候选依赖层采集的环境快照
+        baseline: 本次构建读取的原环境，提交和重启复核时重新采集
 
     返回:
         dict: state 为 passed / partial，remaining_conflicts 为保留的冲突
     """
     from .dependencies import (
+        FORBIDDEN_LAYER_PACKAGES,
         DependencyAnalysisError,
         _project_requirement_map,
         _version_compatible_with_project,
@@ -1135,25 +1342,33 @@ def validate_candidate(
         }
         if set(removals) & (consumers | expected.keys()):
             raise DependencyAnalysisError("dependency_in_use_blocked")
-    _, duplicate_layer = distributions([str(path)])
-    if duplicate_layer:
+    if snapshot.layer_duplicates:
         raise DependencyAnalysisError(
-            "dependency_layer_state_mismatch", details=duplicate_layer
+            "dependency_layer_state_mismatch", details=snapshot.layer_duplicates
         )
-    from .policy import guard_orm_changes, unresolved_conflict
+    from .policy import trial_evidence, unresolved_conflict
 
-    baseline = capture_environment(
-        manifest=transaction.get("base_manifest") or load_manifest()
-    )
-    if not transaction.get("orm_packages_allowed"):
-        guard_orm_changes(baseline.versions, snapshot.versions)
+    if baseline is None:
+        baseline = capture_environment(
+            manifest=transaction.get("base_manifest") or load_manifest()
+        )
+    if transaction.get("startup_requirements"):
+        _validate_startup_modules(path, transaction, baseline, snapshot)
+    previous = {conflict_key(item) for item in baseline.conflicts}
     permitted = transaction.get(
         "remaining_conflicts", snapshot.manifest.get("dependency_warnings", [])
     )
     remaining_core = []
     project_reqs = _project_requirement_map()
-    for name, version in protected_core().items():
-        actual_version = snapshot.versions.get(name)
+    protected = protected_core()
+    shadowed = snapshot.layer.keys() & (protected.keys() | FORBIDDEN_LAYER_PACKAGES)
+    if shadowed:
+        raise DependencyAnalysisError(
+            "core_dependency_in_layer", details=sorted(shadowed)
+        )
+    versions = snapshot.versions
+    for name, version in protected.items():
+        actual_version = versions.get(name)
         if actual_version != version and not _version_compatible_with_project(
             actual_version, project_reqs.get(name)
         ):
@@ -1182,22 +1397,37 @@ def validate_candidate(
                     }
                 ],
             )
-    migrations = [] if migrate_trials else None
-    errors = [
-        error
-        for item in snapshot.conflicts
+    # 旧环境的非核心告警可保留；新冲突只能是本次明确预演过的上限试运行。
+    trials = {
+        conflict_key(item): item["trial_evidence"]
+        for item in permitted
+        if item.get("trial_evidence")
+    }
+    errors = []
+    for item in snapshot.conflicts:
+        key = conflict_key(item)
+        if key in previous:
+            if error := unresolved_conflict(snapshot, item, permitted):
+                errors.append(error)
+            continue
+        evidence = trials.get(key)
         if (
-            error := unresolved_conflict(
-                snapshot, item, permitted, migrations=migrations
+            transaction.get("startup_requirements")
+            or not evidence
+            or evidence
+            != trial_evidence(
+                item["name"],
+                item.get("owner_version"),
+                snapshot.sources.get(item["owner"], {}).get("layer"),
+                item.get("actual"),
+                item.get("layer"),
             )
-        )
-    ]
+        ):
+            errors.append(item)
     if errors:
         raise DependencyAnalysisError(
             "current_environment_dependency_conflict", details=errors
         )
-    for item, evidence in migrations or []:
-        item["evidence"] = evidence
     return {
         "state": "partial" if snapshot.conflicts or remaining_core else "passed",
         "remaining_conflicts": [*snapshot.conflicts, *remaining_core],

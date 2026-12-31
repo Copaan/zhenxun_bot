@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextvars import Context
 from dataclasses import dataclass
 import inspect
 import time
-from typing import ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 import nonebot
 
@@ -18,6 +19,9 @@ from zhenxun.services.startup import (
 )
 from zhenxun.utils.enum import PriorityLifecycleType
 from zhenxun.utils.exception import HookPriorityException
+
+if TYPE_CHECKING:
+    from zhenxun.services.startup_load import StartupLoadPlanner
 
 driver = nonebot.get_driver()
 
@@ -426,6 +430,38 @@ async def _run_stage(
 
 
 _post_management_task: asyncio.Task[None] | None = None
+_startup_dependency_task: asyncio.Task[None] | None = None
+
+
+def _cancel_startup_dependencies() -> None:
+    """停机排空和组件关闭共用一次取消，避免第二次取消打断子进程回收。"""
+    global _startup_dependency_task
+    if _startup_dependency_task is not None:
+        _startup_dependency_task.cancel()
+        _startup_dependency_task = None
+
+
+def _schedule_startup_dependencies(planner: StartupLoadPlanner) -> None:
+    """仅在正常启动时派生一次，不继承插件或迁移任务的变更权限。"""
+    global _startup_dependency_task
+    if _startup_dependency_task is not None or not any(
+        entry.missing_dependency
+        for key in planner.failed_plugins
+        if (entry := planner.entries.get(key)) is not None
+    ):
+        return
+    from zhenxun.services.plugin_host.startup_dependencies import (
+        run_startup_dependencies,
+    )
+
+    context = lifecycle_kernel.component_context("management:runtime_concurrency")
+    _startup_dependency_task = Context().run(
+        context.spawn_task,
+        run_startup_dependencies(planner),
+        name="zhenxun-startup-dependencies",
+        cancel=_cancel_startup_dependencies,
+        degrade_on_error=False,
+    )
 
 
 async def _run_post_management() -> None:
@@ -449,6 +485,10 @@ async def _run_post_management() -> None:
         )
         return
     startup_coordinator.finish_stage("runtime")
+    try:
+        _schedule_startup_dependencies(startup_load_planner)
+    except Exception as error:
+        logger.warning(f"跳过启动依赖检查：{type(error).__name__}", "插件依赖")
 
     startup_coordinator.begin_stage("warmup")
     try:
@@ -478,9 +518,9 @@ async def _start_application_lifecycle() -> None:
     from zhenxun.builtin_plugins.web_ui.api.configure.setup_access import setup_access
 
     setup_required = setup_access.state() in {"unconfigured", "partial"}
-    from zhenxun.services.nonebot_store.runtime import recovery_required
+    from zhenxun.services.nonebot_store.runtime import recovery_reason
 
-    store_recovery = recovery_required()
+    store_recovery = recovery_reason()
     if setup_required:
         startup_coordinator.enter_setup_mode()
     startup_coordinator.begin_stage("management")
@@ -500,9 +540,7 @@ async def _start_application_lifecycle() -> None:
         raise
     startup_coordinator.finish_stage("management")
     if store_recovery:
-        startup_coordinator.fail_stage(
-            "runtime", "dependency_transaction_recovery_required"
-        )
+        startup_coordinator.fail_stage("runtime", store_recovery)
         return
     if setup_required:
         logger.info(
@@ -529,6 +567,8 @@ async def _shutdown_application_lifecycle():
     from zhenxun.services.startup import startup_coordinator
 
     startup_coordinator.begin_shutdown()
+    # 先通知安装器中止，避免排空变更时仍在等待外部进程。
+    _cancel_startup_dependencies()
     await stop_preparation()
     with shutdown_budget(lifecycle_kernel.shutdown_remaining()):
         if cancelled := await startup_coordinator.drain_events(remaining_timeout(10)):

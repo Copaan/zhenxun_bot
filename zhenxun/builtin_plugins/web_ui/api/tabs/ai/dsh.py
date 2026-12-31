@@ -90,10 +90,43 @@ class DshSessionChoice(BaseModel):
     connection_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-class DshStopRequest(BaseModel):
+class DshBindingRequest(BaseModel):
     remote_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
     expected_revision: int = Field(ge=0)
+
+
+class DshStopRequest(DshBindingRequest):
     run_id: str = Field(min_length=1, max_length=64)
+
+
+@router.post(
+    "/dsh/session/recover", dependencies=[authentication()], response_model=Result
+)
+async def recover_dsh_session(payload: DshBindingRequest) -> Result:
+    """管理员显式恢复已过滤的普通聊天，仅更换远端，不重放原请求。"""
+    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+    from zhenxun.services.ai.run.dsh_control import DshControl
+    from zhenxun.services.ai.run.dsh_session import BindingConflict, DshBindings, view
+
+    settings = dsh_settings()
+    binding = await DshBindings.of_remote(settings.transport, payload.remote_id)
+    if (
+        binding
+        and binding.state != "closed"
+        and binding.revision == payload.expected_revision
+    ):
+        item = view(binding)
+        _, _, actions = await DshControl.inspect(settings, item, item["mode"])
+        if "recover" in actions and settings == dsh_settings():
+            try:
+                await DshBindings.replace(item, "output_filtered")
+            except BindingConflict:
+                pass
+            else:
+                return Result.ok(info="已保留本地对话，下次提问将从可见历史恢复。")
+    raise HTTPException(
+        409, detail={"message": "会话状态已变化或仍有任务，请刷新后再试。"}
+    )
 
 
 @router.post(
@@ -288,6 +321,39 @@ async def choose_desktop_session(payload: DshSessionChoice) -> Result:
     )
 
 
+class DshProbeRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    mode: Literal["chat", "agent"]
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirmed_paid_request: bool = Field(default=False, strict=True)
+
+
+@router.post("/dsh/sdk/probe", dependencies=[authentication()], response_model=Result)
+async def probe_sdk_model(payload: DshProbeRequest) -> Result:
+    """显式确认后用现有执行端检查模型流式调用及合成工具回传。"""
+    from zhenxun.builtin_plugins.ai_chat._runner import dsh_settings
+    from zhenxun.services.ai.core.exceptions import RunInterrupted
+    from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+    from zhenxun.services.ai.run.dsh_sdk import SdkClient
+
+    if not payload.confirmed_paid_request:
+        raise HTTPException(409, detail={"message": "请确认模型测试可能产生费用。"})
+    settings = dsh_settings()
+    if settings.transport != "sdk" or settings.migration_required:
+        raise HTTPException(409, detail={"message": "请先保存并连接独立 SDK。"})
+    try:
+        result = await SdkClient.probe_model(settings, payload.mode, payload.revision)
+    except (DshUnavailable, RunInterrupted) as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "message": "未确认探测结果，执行端可能正忙或已变化。"
+                "请刷新后核对，未自动重试。"
+            },
+        ) from exc
+    return Result.ok(result)
+
+
 @router.get("/dsh/status", dependencies=[authentication()], response_model=Result)
 async def desktop_status(summary: bool = False) -> Result:
     """快速开始仅读取执行能力；管理页另查磁盘配置和会话绑定。"""
@@ -348,6 +414,8 @@ async def _with_sessions(settings: DshSettings, status: dict) -> None:
     from zhenxun.services.ai.run.dsh_control import DshControl
     from zhenxun.services.ai.run.dsh_session import DshBindings
 
+    from .sessions import binding_continuity
+
     clients = {}
     status["last_check"] = DshConnection.last_check(settings)
     try:
@@ -405,8 +473,10 @@ async def _with_sessions(settings: DshSettings, status: dict) -> None:
                 else ("offline", "宿主不可达，请先连接", [])
             )
             item.update(
+                continuity=binding_continuity(item),
                 reason_code=reason,
                 allowed_actions=actions,
+                recovery_revision=item["_cas"] if "recover" in actions else None,
                 shared=item["mode"] == "agent",
             )
             run_id = (item.get("inflight") or {}).get("run_id")
@@ -494,7 +564,7 @@ async def sdk_host_action(
             else:
                 result = {"stopped": True}
         else:
-            result = await client.call("status")
+            result = {"started": True, "mode": payload.mode}
     except (DshUnavailable, RunInterrupted) as error:
         raise HTTPException(409, detail={"message": str(error)}) from error
     info = (

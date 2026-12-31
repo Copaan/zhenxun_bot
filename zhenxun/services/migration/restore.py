@@ -257,7 +257,7 @@ def inspect(path: Path, password: str | None = None) -> dict:
         ignored = archive_check(path, password)
     except (RuntimeError, OSError, zipfile.BadZipFile) as error:
         raise backup.BackupError(str(error)) from error
-    manifest = backup.read_manifest(path, password)
+    manifest = backup.read_manifest(path, password, preview=True)
     saved = manifest.pop("dependencies")
     warnings = []
     python = platform.python_version()
@@ -1301,7 +1301,129 @@ def verification_pending() -> bool:
     return bool(request and request["state"] in {"verifying", "rollback_verifying"})
 
 
-def rollback_after_stop(request: dict | None = None) -> None:
+def _require_settled_dependency(request: dict) -> None:
+    """没有活动子事务时，必须能找到本任务对应的依赖回滚凭据。"""
+    from zhenxun.services.nonebot_store import storage
+
+    revision = (request.get("dependencies") or {}).get("revision")
+    if revision and not any(
+        item.get("revision") == revision
+        and item.get("parent_operation_id") == request["operation_id"]
+        and item.get("rollback_confirmed")
+        for item in storage.settled_transactions()
+    ):
+        raise RestoreError("migration_dependency_rollback_unconfirmed")
+
+
+def _rollback_fingerprint(request: dict, snapshot: dict) -> str:
+    return (
+        (request.get("report") or {}).get("sqlite_fingerprint")
+        or request.get("preimport_sqlite_fingerprint")
+        or request.get("orm_sqlite_fingerprint")
+        or request.get("target_last_fingerprint")
+        or snapshot["fingerprint"]
+    )
+
+
+def recover_restore(*, apply: bool, archive_config: bool) -> str:
+    """在本机独占实例锁时核验并重试中断的文件回滚，默认不变更任务。"""
+    from zhenxun.services.nonebot_store import storage
+
+    request = _load()
+    if not request or request["state"] != "recovery_required":
+        raise RestoreError("没有待处理的迁移回滚任务")
+    owner = tasks.mutation.mutation_owner() or {}
+    components = request.get("rollback_components") or {}
+    if (
+        request.get("record_version") != 2
+        or request.get("kind") != "restore"
+        or policy.mode(request) != "empty"
+        or request.get("commit_decision")
+        or request.get("report")
+        or request.get("target_rollback")
+        or request.get("target_native_backup")
+        or storage.pending_transaction()
+        or owner.get("kind") != "restore"
+        or owner.get("operation_id") != request["operation_id"]
+        or components.get("files") != "pending"
+        or not str(request.get("rollback_error")).startswith(
+            "migration_file_rollback_target_changed:"
+        )
+        or any(
+            components.get(k) not in {"confirmed", "not_applicable"}
+            for k in ("dependencies", "orm")
+        )
+        or (
+            request.get("import_started")
+            and not request.get("import_rollback_confirmed")
+        )
+    ):
+        raise RestoreError("本任务并非已确认导入回退的文件冲突，请保留现场人工核验")
+    _require_settled_dependency(request)
+    _, rollback = _paths(request)
+    files = tasks.Files(tasks.mutation.INSTANCE_ROOT, rollback)
+    journal, conflicts = files.review_rollback()
+    original = request["rollback_error"].split(":", 1)[1]
+    if original not in journal["files"]:
+        raise RestoreError("文件冲突与回滚日志不一致")
+    if request.get("schema_started") or request.get("import_started"):
+        snapshot = request.get("target_sqlite_snapshot")
+        identity = request.get("target_identity") or {}
+        if (
+            not snapshot
+            or identity.get("engine") != "sqlite"
+            or snapshot.get("file") != identity.get("file")
+            or Path(snapshot["backup"]).resolve()
+            != (rollback / "target.sqlite3").resolve()
+        ):
+            raise RestoreError("目标 SQLite 回滚点缺失或身份不符")
+        tasks.restore_sqlite(
+            snapshot,
+            _rollback_fingerprint(request, snapshot),
+            backup_root=rollback,
+            check_only=True,
+        )
+    allowed = {"data/config.yaml", "data/configs/plugins2config.yaml"}
+    if any(
+        not digest or path not in allowed or files.target(path) != files.root / path
+        for path, digest in conflicts.items()
+    ):
+        raise RestoreError(
+            "存在不能自动处理的文件冲突，请人工核对：" + "、".join(conflicts)
+        )
+    if not apply:
+        return (
+            "仅检查，未执行回滚。冲突文件："
+            + ("、".join(conflicts) or "无")
+            + "。确认回滚请加 --apply；"
+            "若需先另存冲突配置再回滚，请同时加 --archive-config。"
+        )
+    if conflicts and not archive_config:
+        raise RestoreError(
+            "存在配置冲突；请先备份，确认另存并回滚时加 --archive-config"
+        )
+    archived = {}
+    message = ""
+    with tasks.owned(request):
+        if conflicts:
+            directory = rollback.parent / ("conflicts-" + str(request["revision"]))
+            directory.mkdir(mode=0o700)
+            for relative, digest in conflicts.items():
+                saved = directory / Path(relative).name
+                shutil.copyfile(files.target(relative), saved)
+                if files.digest(saved) != digest:
+                    raise RestoreError("冲突配置另存校验失败")
+                archived[relative] = digest
+            message = f"冲突配置已另存至 {directory}，请妥善保管。"
+        rollback_after_stop(request, archived=archived)
+    if request["state"] == "recovery_required":
+        raise RestoreError(message + "回滚未完成，请检查任务的 rollback_error。")
+    return message + f"当前状态：{request['state']}。请重新启动真寻。"
+
+
+def rollback_after_stop(
+    request: dict | None = None, *, archived: dict[str, str] | None = None
+) -> None:
     """worker 已确认退出后仅回退本任务的子事务和文件"""
     from zhenxun.services.nonebot_store import runtime, storage
 
@@ -1318,7 +1440,12 @@ def rollback_after_stop(request: dict | None = None) -> None:
             "target_database": "pending",
             "original_instance": "pending",
         }
-        _save(request, rollback_components=components)
+        _save(
+            request,
+            rollback_components=components,
+            rollback_error=None,
+            recovery_reason=None,
+        )
         try:
             child = storage.pending_transaction()
             database_started = bool(
@@ -1332,14 +1459,7 @@ def rollback_after_stop(request: dict | None = None) -> None:
             if revision and (
                 not child or child.get("parent_operation_id") != request["operation_id"]
             ):
-                confirmed = any(
-                    item.get("revision") == revision
-                    and item.get("parent_operation_id") == request["operation_id"]
-                    and item.get("rollback_confirmed")
-                    for item in storage.settled_transactions()
-                )
-                if not confirmed:
-                    raise RestoreError("migration_dependency_rollback_unconfirmed")
+                _require_settled_dependency(request)
             if child and child.get("parent_operation_id") == request["operation_id"]:
                 if revision and revision != child["revision"]:
                     raise RestoreError("migration_dependency_revision_changed")
@@ -1364,7 +1484,9 @@ def rollback_after_stop(request: dict | None = None) -> None:
             )
             _save(request, rollback_components=components)
             _, rollback = _paths(request)
-            tasks.Files(tasks.mutation.INSTANCE_ROOT, rollback).rollback()
+            tasks.Files(tasks.mutation.INSTANCE_ROOT, rollback).rollback(
+                archived=archived
+            )
             components["files"] = "confirmed"
             _save(request, rollback_components=components)
             _require_rollback_evidence(request)
@@ -1417,14 +1539,7 @@ def rollback_after_stop(request: dict | None = None) -> None:
                     "migration_original_data_unrecoverable_without_backup"
                 )
             if database_started and (snapshot := _target_snapshot(request)):
-                report = request.get("report") or {}
-                expected = (
-                    report.get("sqlite_fingerprint")
-                    or request.get("preimport_sqlite_fingerprint")
-                    or request.get("orm_sqlite_fingerprint")
-                    or request.get("target_last_fingerprint")
-                    or snapshot["fingerprint"]
-                )
+                expected = _rollback_fingerprint(request, snapshot)
                 restored_fingerprint = tasks.restore_sqlite(snapshot, expected)
                 components["target_database"] = "confirmed"
                 _save(request, rollback_components=components)

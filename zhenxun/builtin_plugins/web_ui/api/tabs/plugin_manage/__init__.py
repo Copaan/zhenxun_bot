@@ -4,7 +4,12 @@ from fastapi.responses import JSONResponse
 from zhenxun.models.plugin_info import PluginInfo as DbPluginInfo
 from zhenxun.services.log import logger
 from zhenxun.services.plugin_host.models import ApplyMode
-from zhenxun.services.plugin_policy import PluginPolicyConflict
+from zhenxun.services.plugin_policy import (
+    PluginPolicyConflict,
+    PluginPolicyError,
+    plugin_policy_service,
+)
+from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.utils.enum import PluginType
 
 from ....apply_result import (
@@ -95,12 +100,19 @@ async def _() -> Result[PluginCount]:
 async def _(param: UpdatePlugin) -> Result:
     try:
         await ApiDataSource.update_plugin(param)
+        if plugin_policy_service.global_publication_pending():
+            result = apply_result_data(apply_mode="unknown", publication_pending=True)
+            return Result.ok(result, info="插件设置已保存，缓存发布待核验。")
         return Result.ok(
             apply_result_data(apply_mode=APPLY_CONFIG_RELOADED),
             info="插件设置已保存并生效。",
         )
     except PluginPolicyConflict as error:
-        raise HTTPException(409, detail=str(error)) from error
+        raise HTTPException(409, detail="插件设置已变化，请重新读取后核对。") from error
+    except RuntimeMutationBusyError as error:
+        raise HTTPException(409, detail="系统正忙，本次未保存，请稍后重试。") from error
+    except PluginPolicyError as error:
+        return Result.fail(str(error))
     except (ValueError, KeyError):
         return Result.fail("插件数据不存在...")
     except Exception as e:
@@ -122,8 +134,6 @@ async def _(param: PluginSwitch) -> Result:
         )
         if not db_plugin:
             return Result.fail("插件不存在...")
-        from zhenxun.services.plugin_policy import plugin_policy_service
-
         await plugin_policy_service.set_global(
             param.module, param.status, expected_revision=param.expected_revision
         )
@@ -155,11 +165,11 @@ async def _(param: PluginUnload) -> Result:
 
         module_path = str(db_plugin.module_path or db_plugin.module)
         if param.unloaded == plugin_host.is_parked(module_path):
-            return Result.fail("插件已卸载" if param.unloaded else "插件未卸载")
+            return Result.fail("插件已停止加载" if param.unloaded else "插件未停止加载")
         operation = await plugin_host.set_unloaded(module_path, param.unloaded)
         if operation is None:
             return Result.fail(
-                "该插件当前无法卸载：内置插件、不支持热重载、被其他未关闭的插件依赖，"
+                "该插件当前无法停止加载：内置插件、不支持热重载、被其他未关闭的插件依赖，"
                 "或仍有开启的被动技能/定时任务"
             )
         if operation.mode == ApplyMode.FAILED:
@@ -168,7 +178,9 @@ async def _(param: PluginUnload) -> Result:
             apply_result_data(
                 apply_mode=APPLY_HOT_RELOADED, changed_keys=operation.changed
             ),
-            info="插件已卸载，资源已释放" if param.unloaded else "插件已重新加载",
+            info="插件已停止加载，安装文件已保留"
+            if param.unloaded
+            else "插件已恢复加载，仍保持关闭",
         )
     except Exception as e:
         logger.error(f"{router.prefix}/unload 调用错误", "WebUi", e=e)

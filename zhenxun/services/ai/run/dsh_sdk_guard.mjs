@@ -1,11 +1,63 @@
 import http from 'node:http'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chatTools, checkConnection, retryModelRequest, visibleTools } from './dsh_guard.mjs'
 
 export const name = 'zhenxun-sdk-control'
 export const inject = ['agents', 'tools', 'sessionPersistence', 'sessionProjections', 'workingDirectory', 'llm']
+
+/** 直接使用当前 SDK 的模型适配器，不创建会话、注册工具或执行模型给出的指令。 */
+export async function probeModel(llm, selection, signal = AbortSignal.timeout(90_000)) {
+  const result = {requests:0, stage:'model', code:'UNKNOWN'}
+  const name = 'read_probe_code'
+  const tools = [{name, description:'Read the verification code.', parameters:{type:'object',properties:{}}}]
+  const messages = [{role:'user', content:[{type:'text', text:'Call read_probe_code once. Then reply with only the code returned by the tool.'}]}]
+  let marker
+  try {
+    const config = await llm.resolveCallConfig(selection)
+    if (config.model !== selection.model || config.provider !== selection.provider) return {...result, code:'MODEL_MISMATCH'}
+    for (const stage of ['stream', 'return']) {
+      signal.throwIfAborted()
+      result.stage = stage
+      result.requests++
+      const content = []
+      let finish
+      for await (const part of llm.stream({...config, maxTokens:512, messages, tools, signal})) {
+        if (part.type === 'block-end') content.push(part.block)
+        if (part.type === 'finish') { finish = part; break }
+      }
+      signal.throwIfAborted()
+      if (!finish) return {...result, code:'STREAM_CLOSED'}
+      const {kind, failure} = finish.reason
+      if (kind === 'error' || kind === 'aborted') {
+        const status = Number(failure?.status ?? failure?.statusCode)
+        if (Number.isInteger(status) && status >= 100 && status < 600) result.status = status
+        const code = failure?.code
+        if (['AUTH','SERVER','RATE_LIMIT','TRANSPORT','TIMEOUT','STREAM_CLOSED','NO_ADAPTER','EMPTY_RESPONSE'].includes(code)) result.code = code
+        return result
+      }
+      const calls = content.filter(b => b.type === 'tool-call')
+      if (stage === 'return') {
+        const text = content.filter(b => b.type === 'text').map(b => b.text).join('')
+        if (kind !== 'stop' || calls.length || !text.includes(marker)) return {...result, code:'UNVERIFIED'}
+        return {...result, stage:'done', code:'OK'}
+      }
+      if (kind !== 'tool-calls' || calls.length !== 1 || calls[0].name !== name || !calls[0].id) {
+        return {...result, stage:'tool', code:'NO_TOOL_CALL'}
+      }
+      marker = randomBytes(5).toString('hex')
+      const source = {...selection, replayState:finish.replayState}
+      messages.push({role:'assistant', content, source}, {
+        role:'tool', toolCallId:calls[0].id, source:{callId:calls[0].id},
+        content:[{type:'text', text:marker}]
+      })
+    }
+  } catch {
+    if (signal.aborted) result.code = 'TIMEOUT'
+    return result
+  }
+}
 
 /** 为独立 SDK 提供仅本机控制，普通聊天在执行端禁止宿主工具。 */
 export async function apply(ctx, config) {
@@ -72,7 +124,7 @@ export async function apply(ctx, config) {
         if (!id || !payload.messages.some(m=>m.id===id)) { bridge.clear(payload.agent); throw new Error('SDK 本轮消息收据不匹配') }
         messageId=id
         lease=arm.lease
-        retries.set(payload.agent,{turn:payload.turn,lease})
+        retries.set(payload.agent,{turn:payload.turn,runId:arm.runId,lease})
       } finally { clearTimeout(timer); if (armed.get(payload.agent.id)===arm) armed.delete(payload.agent.id) }
     }
     bridge.bind(payload.agent,payload.turn,lease)
@@ -138,6 +190,7 @@ export async function apply(ctx, config) {
   }
 
   async function dispatch(method, args) {
+    if (method === 'probeModel') return probeModel(ctx.llm, args)
     if (method === 'checkConnection' && args.mode === config.mode) return checkConnection(args, revision)
     if (method === 'capabilities') return { contract: 1, mode: config.mode, pid: process.pid, cancel: true, preserveSelection: true, toolsRestricted: config.mode === 'chat' }
     if (method === 'workerIdle') {
@@ -206,14 +259,20 @@ export async function apply(ctx, config) {
     if (method==='bridgeArm') {
       if(agent?.status==='running' || args.lease.sessionId!==args.sessionId) throw new Error('Session not idle')
       if (Object.keys(args.lease.replyActions || {}).length && args.lease.replyProtocol !== 1) throw new Error('请重新加载真寻发送协议')
-      let resolve; const ready=new Promise(r=>{resolve=r});armed.set(args.sessionId,{lease:args.lease,resolve,ready});if(agent) bridge.bind(agent,null,args.lease);return {ok:true}
+      // 续答的宿主收据独立，回调仍归属于同一本体运行。
+      let resolve
+      const ready = new Promise(r => { resolve = r })
+      armed.set(args.sessionId,{runId:args.runId,lease:args.lease,resolve,ready})
+      if (agent) bridge.bind(agent,null,args.lease)
+      return {ok:true}
     }
     if (method==='bridgeReceipt') {
-      const arm=armed.get(args.sessionId);if(!arm || arm.lease.runId!==args.runId) throw new Error('Unknown bridge run')
+      const arm=armed.get(args.sessionId);if(!arm || arm.runId!==args.runId) throw new Error('Unknown bridge run')
       arm.resolve(args.messageId);return {ok:true}
     }
     if (method==='bridgeClear') {
-      const arm=armed.get(args.sessionId);if(arm?.lease.runId===args.runId){arm.resolve(null);armed.delete(args.sessionId)}
+      const arm=armed.get(args.sessionId);if(arm?.runId===args.runId){arm.resolve(null);armed.delete(args.sessionId)}
+      if (agent && retries.get(agent)?.runId === args.runId) retries.delete(agent)
       if(agent) bridge.clearRun(agent,args.runId);return {ok:true}
     }
     if (method === 'chatSearch' && config.mode === 'chat') {

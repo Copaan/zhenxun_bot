@@ -129,7 +129,7 @@ async def _content(parts: list[Any], route) -> str | list[dict[str, Any]]:
     return [item for item in items if item]
 
 
-def _assistant_message(message: AssistantMessage) -> dict:
+def _assistant_message(message: AssistantMessage, route) -> dict:
     """编码助手消息，推理内容按收到时的字段原样回传"""
     result: dict[str, Any] = {
         "role": "assistant",
@@ -137,7 +137,7 @@ def _assistant_message(message: AssistantMessage) -> dict:
     }
     for part in message.content:
         data = (
-            replay_data(part, PROTOCOL)
+            replay_data(part, PROTOCOL, route)
             if isinstance(part, TextPart | ThoughtPart)
             else None
         )
@@ -159,7 +159,7 @@ def _assistant_message(message: AssistantMessage) -> dict:
                     "arguments": dump_arguments(call.args),
                 },
             }
-            if extra := replay_data(call, PROTOCOL):
+            if extra := replay_data(call, PROTOCOL, route):
                 item.update(extra)
             calls.append(item)
         result["tool_calls"] = calls
@@ -189,7 +189,7 @@ async def build_messages(request: ChatRequest, route) -> list[dict[str, Any]]:
                 for item in message.tool_returns
             )
         elif isinstance(message, AssistantMessage):
-            item = _assistant_message(message)
+            item = _assistant_message(message, route)
             if item["content"] or item.get("tool_calls"):
                 result.append(item)
         elif isinstance(message, SystemMessage):
@@ -356,7 +356,7 @@ async def build_chat(route, request: ChatRequest) -> HttpCall:
     return HttpCall("/chat/completions", json=deep_merge(body, config.params))
 
 
-def _reasoning_parts(message: dict[str, Any]) -> list[ThoughtPart]:
+def _reasoning_parts(message: dict[str, Any], route) -> list[ThoughtPart]:
     details = message.get("reasoning_details")
     if isinstance(details, list) and details:
         text = "\n".join(
@@ -367,7 +367,9 @@ def _reasoning_parts(message: dict[str, Any]) -> list[ThoughtPart]:
         return [
             ThoughtPart(
                 thought_text=text,
-                metadata=replay_metadata(PROTOCOL, {"reasoning_details": details}),
+                metadata=replay_metadata(
+                    PROTOCOL, route, {"reasoning_details": details}
+                ),
             )
         ]
     text = message.get("reasoning_content") or message.get("reasoning")
@@ -375,13 +377,13 @@ def _reasoning_parts(message: dict[str, Any]) -> list[ThoughtPart]:
         return [
             ThoughtPart(
                 thought_text=text,
-                metadata=replay_metadata(PROTOCOL, {"reasoning_content": text}),
+                metadata=replay_metadata(PROTOCOL, route, {"reasoning_content": text}),
             )
         ]
     return []
 
 
-def parse_message(message: dict[str, Any]) -> list[Any]:
+def parse_message(message: dict[str, Any], route) -> list[Any]:
     """把 Chat Completions 的 message 解码为内容片段
 
     参数:
@@ -391,8 +393,8 @@ def parse_message(message: dict[str, Any]) -> list[Any]:
         list[Any]: 内容片段
     """
     if message.get("refusal"):
-        raise ContentFilteredException(f"模型拒绝回答: {message['refusal']}")
-    parts: list[Any] = _reasoning_parts(message)
+        raise ContentFilteredException("模型拒绝回答")
+    parts: list[Any] = _reasoning_parts(message, route)
     content = message.get("content")
     if isinstance(content, str):
         if not parts and (match := _THINK_TAG.match(content)):
@@ -425,7 +427,7 @@ def parse_message(message: dict[str, Any]) -> list[Any]:
                 id=call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
                 tool_name=function.get("name") or "",
                 args=function.get("arguments") or "{}",
-                metadata=replay_metadata(PROTOCOL, extra) if extra else None,
+                metadata=replay_metadata(PROTOCOL, route, extra) if extra else None,
             )
         )
     if calls := message.get("server_tool_calls"):
@@ -433,45 +435,21 @@ def parse_message(message: dict[str, Any]) -> list[Any]:
         if target is None:
             target = ThoughtPart(thought_text="")
             parts.append(target)
-        target.metadata = replay_metadata(PROTOCOL, {"server_tool_calls": calls})
+        target.metadata = replay_metadata(PROTOCOL, route, {"server_tool_calls": calls})
     return parts
-
-
-def _body_error(payload: dict[str, Any]) -> str | None:
-    """提取状态码为 200 但响应体携带的错误信息
-
-    参数:
-        payload: 响应体
-
-    返回:
-        str | None: 错误描述，没有错误时为 None
-    """
-    error = payload.get("error")
-    if isinstance(error, dict):
-        return str(error.get("message") or error)
-    if error:
-        return str(error)
-    base = payload.get("base_resp") or {}
-    if base.get("status_code"):
-        return f"{base.get('status_msg')} ({base['status_code']})"
-    return None
 
 
 def parse_chat(route, request: ChatRequest, payload: dict[str, Any]) -> ChatResponse:
     """解码对话响应"""
     choices = payload.get("choices")
     if not choices:
-        if message := _body_error(payload):
-            raise UpstreamServerException(
-                f"[{route.name}] 服务端返回错误: {message}",
-                details={"response": str(payload)[:500]},
-            )
+        if payload.get("error") or (payload.get("base_resp") or {}).get("status_code"):
+            raise UpstreamServerException("服务端返回业务错误")
         raise ResponseParseException(
             f"[{route.name}] 响应中没有 choices",
-            details={"response": str(payload)[:500]},
         )
     choice = choices[0]
-    parts = parse_message(choice.get("message") or {})
+    parts = parse_message(choice.get("message") or {}, route)
     if not parts and choice.get("finish_reason") == "content_filter":
         raise ContentFilteredException(f"[{route.name}] 响应被内容审核拦截")
     ensure_content(

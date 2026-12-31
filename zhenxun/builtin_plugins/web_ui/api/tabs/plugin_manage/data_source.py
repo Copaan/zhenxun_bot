@@ -1,3 +1,4 @@
+from collections import Counter
 import re
 from urllib.parse import quote
 
@@ -9,6 +10,13 @@ from zhenxun.models.plugin_info import PluginInfo as DbPluginInfo
 from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
 from zhenxun.services.nonebot_store.storage import (
     load_manifest as load_nonebot_manifest,
+)
+from zhenxun.services.plugin_policy import (
+    PluginPolicyError,
+    _revision,
+    plugin_block_type,
+    plugin_policy_service,
+    policy_transaction,
 )
 from zhenxun.services.plugin_store.plugin_store_receipts import StoreReceiptStore
 from zhenxun.services.runtime_mutation import managed_mutation
@@ -134,6 +142,25 @@ def _loaded_commands(runtime_module: str, module: str, loaded=None) -> list[str]
     return result[:100]
 
 
+def _detail_revision(plugin: DbPluginInfo) -> str:
+    """同一条插件记录的权限、范围与基础设置共同参与并发校验。"""
+    return _revision(
+        {
+            "id": plugin.id,
+            "module": plugin.module,
+            "policy_revision": plugin.policy_revision,
+            "status": plugin.status,
+            "block_type": plugin.block_type,
+            "default_status": plugin.default_status,
+            "level": plugin.level,
+            "limit_superuser": plugin.limit_superuser,
+            "cost_gold": plugin.cost_gold,
+            "menu_type": plugin.menu_type,
+            "ignore_statistics": plugin.ignore_statistics,
+        }
+    )
+
+
 class ApiDataSource:
     @classmethod
     async def get_plugin_list(
@@ -153,29 +180,32 @@ class ApiDataSource:
             list[PluginInfo]: 插件数据列表
         """
         plugin_list: list[PluginInfo] = []
-        filters = {}
-        if plugin_type:
-            filters["plugin_type__in"] = plugin_type
-        if menu_type:
-            filters["menu_type"] = menu_type
-        if module:
-            filters["module"] = module
-        plugins = await DbPluginInfo.get_plugins(
-            load_status=None if module else True,
-            filter_parent=False,
-            include_parked=True,
-            **filters,
-        )
+        from zhenxun.services.plugin_host import plugin_host
+        from zhenxun.services.startup_load import startup_load_planner
+
+        rows = await DbPluginInfo.all().order_by("id")
+        counts = Counter(row.module for row in rows)
+        policy_revision = plugin_policy_service._global_snapshot(rows, task=False)[
+            "revision"
+        ]
+        plugins = [
+            row
+            for row in rows
+            if (not plugin_type or row.plugin_type in plugin_type)
+            and (not menu_type or row.menu_type == menu_type)
+            and (not module or row.module == module)
+            and row.load_status
+            and (
+                startup_load_planner.plugin_available(row.module_path)
+                or plugin_host.is_parked(row.module_path)
+            )
+        ]
         receipts = StoreReceiptStore.load()
         nonebot_plugins = {
             str(item.get("module_name") or ""): (store_key, item)
             for store_key, item in load_nonebot_manifest().get("plugins", {}).items()
             if isinstance(item, dict) and item.get("state") == "managed"
         }
-        from zhenxun.services.plugin_host import plugin_host
-        from zhenxun.services.plugin_policy import plugin_policy_service
-
-        policy_revision = (await plugin_policy_service.global_state())["revision"]
         loaded = {p.module_name: p for p in nonebot.get_loaded_plugins()}
         for plugin in plugins:
             runtime_module = str(plugin.module_path or plugin.module)
@@ -232,12 +262,17 @@ class ApiDataSource:
             plugin_info = PluginInfo(
                 id=plugin.id,
                 policy_revision=policy_revision,
+                detail_revision=_detail_revision(plugin) if module else None,
+                ambiguous=counts[plugin.module] > 1,
                 store_key=store_key,
                 runtime_module=runtime_module,
                 uninstall_supported=bool(store_key or nonebot_managed)
+                and counts[plugin.module] == 1
                 and not is_builtin,
                 uninstall_reason=(
-                    "系统内置插件不可卸载"
+                    "同名模块无法确定卸载目标"
+                    if counts[plugin.module] > 1
+                    else "系统内置插件不可卸载"
                     if is_builtin
                     else None
                     if store_key or nonebot_managed
@@ -260,10 +295,12 @@ class ApiDataSource:
                 level=plugin.level,
                 status=plugin.status,
                 author=plugin.author,
-                block_type=plugin.block_type,
+                block_type=plugin_block_type(plugin.status, plugin.block_type),
                 is_builtin=is_builtin,
-                allow_setting=plugin.plugin_type != PluginType.HIDDEN,
-                allow_switch=plugin.plugin_type != PluginType.HIDDEN,
+                allow_setting=plugin.plugin_type != PluginType.HIDDEN
+                and counts[plugin.module] == 1,
+                allow_switch=plugin.plugin_type != PluginType.HIDDEN
+                and counts[plugin.module] == 1,
                 parked=plugin_host.is_parked(runtime_module),
             )
             plugin_list.append(plugin_info)
@@ -280,71 +317,43 @@ class ApiDataSource:
         返回:
             DbPluginInfo: 插件数据
         """
-        db_plugin = await DbPluginInfo.get_plugin(
-            module=param.module, include_parked=True
-        )
-        if not db_plugin:
-            raise ValueError("插件不存在")
-        previous_db = {
-            key: getattr(db_plugin, key)
-            for key in (
-                "default_status",
-                "limit_superuser",
-                "cost_gold",
-                "level",
-                "menu_type",
-                "block_type",
-                "status",
-                "ignore_statistics",
+        async with policy_transaction() as connection:
+            query = DbPluginInfo.all().using_db(connection).select_for_update()
+            if param.expected_revision:
+                rows = await query.order_by("id")
+                state = plugin_policy_service._global_snapshot(rows, task=False)
+                plugin_policy_service._check_revision(
+                    param.expected_revision, state["revision"]
+                )
+                matches = [row for row in rows if row.module == param.module]
+            else:
+                matches = await query.filter(module=param.module)
+            if not matches:
+                raise PluginPolicyError("插件不存在")
+            if len(matches) != 1:
+                raise PluginPolicyError("模块标识不唯一，请先处理同名记录")
+            plugin = matches[0]
+            if not plugin.load_status or plugin.plugin_type == PluginType.HIDDEN:
+                raise PluginPolicyError("插件未加载或不允许编辑")
+            if param.expected_detail_revision:
+                plugin_policy_service._check_revision(
+                    param.expected_detail_revision, _detail_revision(plugin)
+                )
+            fields = param.model_dump(
+                exclude_unset=True,
+                exclude={"module", "expected_revision", "expected_detail_revision"},
             )
-        }
-        from zhenxun.services.plugin_policy import plugin_policy_service
-
-        applied_policy = await plugin_policy_service.set_global_settings(
-            param.module,
-            default_status=param.default_status,
-            block_type=param.block_type,
-            expected_revision=param.expected_revision,
-        )
-        try:
-            await db_plugin.refresh_from_db()
-            db_plugin.limit_superuser = param.limit_superuser
-            db_plugin.cost_gold = param.cost_gold
-            db_plugin.level = param.level
-            db_plugin.menu_type = param.menu_type
-            if param.ignore_statistics is not None:
-                db_plugin.ignore_statistics = param.ignore_statistics
-            await db_plugin.save(
-                update_fields=[
-                    "limit_superuser",
-                    "cost_gold",
-                    "level",
-                    "menu_type",
-                    "ignore_statistics",
-                ]
-            )
-        except BaseException:
-            await plugin_policy_service.set_global_settings(
-                param.module,
-                default_status=previous_db["default_status"],
-                block_type=previous_db["block_type"],
-                expected_revision=applied_policy["revision"],
-            )
-            await db_plugin.refresh_from_db()
-            for key, value in previous_db.items():
-                setattr(db_plugin, key, value)
-            await db_plugin.save(
-                update_fields=[
-                    "limit_superuser",
-                    "cost_gold",
-                    "level",
-                    "menu_type",
-                    "ignore_statistics",
-                ]
-            )
-            raise
-        await db_plugin.refresh_from_db()
-        return db_plugin
+            if fields.get("ignore_statistics") is None:
+                fields.pop("ignore_statistics", None)
+            if "block_type" in fields:
+                if fields["block_type"] == plugin_block_type(
+                    plugin.status, plugin.block_type
+                ):
+                    fields.pop("block_type")
+                else:
+                    fields["status"] = fields["block_type"] != BlockType.ALL
+            await plugin_policy_service.save_global_fields(plugin, fields, connection)
+            return plugin
 
     @classmethod
     async def batch_update_plugins(cls, params: BatchUpdatePlugins) -> dict:
@@ -361,11 +370,8 @@ class ApiDataSource:
         updated_count = 0
         errors = []
         modules = [item.module for item in params.updates]
-        plugin_records = await DbPluginInfo.get_plugins(
-            module__in=modules,
-            load_status=None,
-            filter_parent=False,
-        )
+        plugin_records = await DbPluginInfo.filter(module__in=modules)
+        counts = Counter(row.module for row in plugin_records)
         plugin_map = {plugin.module: plugin for plugin in plugin_records}
 
         for item in params.updates:
@@ -373,6 +379,8 @@ class ApiDataSource:
                 db_plugin = plugin_map.get(item.module)
                 if db_plugin is None:
                     raise DoesNotExist(DbPluginInfo)
+                if counts[item.module] > 1:
+                    raise PluginPolicyError("模块标识不唯一，请先处理同名记录")
                 plugin_changed_other = False
                 plugin_changed_block = False
 
@@ -520,15 +528,14 @@ class ApiDataSource:
         返回:
             PluginDetail: 插件详情数据
         """
-        db_plugin = await DbPluginInfo.get_plugin(module=module, include_parked=True)
-        if not db_plugin:
-            raise ValueError("插件不存在")
         summary = next(
             iter(await cls.get_plugin_list(plugin_type=None, module=module)),
             None,
         )
         if summary is None:
             raise ValueError("插件不存在")
+        if summary.ambiguous:
+            raise ValueError("模块标识不唯一，请先处理同名记录")
         simple = simple_config_groups(cls.config_modules(module))
         env_cfg = plugin_env_config(module)
         return PluginDetail(

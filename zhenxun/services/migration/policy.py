@@ -117,6 +117,26 @@ def select_items(items: list[dict], indices: list[int]) -> list[dict]:
     return [items[i] for i in sorted(set(indices))]
 
 
+def skipped_sources(request: dict) -> dict[str, set[str | None]]:
+    """返回尚未补充恢复的源码证据；失败的补充任务不撤销原跳过决定。"""
+    if request.get("state") == "done_partial":
+        items = remaining(request)
+    elif request.get("state") in {"canceled", "rolled_back", "failed"}:
+        scope = request.get("supplement") or {}
+        items = scope.get("items", []) + scope.get("deferred", [])
+    else:
+        return {}
+    result: dict[str, set[str | None]] = {}
+    for item in items:
+        if item["kind"] not in {"plugin", "requirement"}:
+            continue
+        for key, digest in item.get("sources", {}).items():
+            result.setdefault(key, set()).add(digest)
+        if "sources" not in item and item["kind"] == "plugin" and item.get("module"):
+            result.setdefault(item["module"], set()).add(None)
+    return result
+
+
 def remaining(request: dict) -> list[dict]:
     """只保留真实失败且来源仍在备份中的项目；未选择的表不属于失败。"""
     supplement = request.get("supplement") or {}

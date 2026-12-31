@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
+import logging
 from pathlib import Path
 import shutil
 import threading
@@ -125,8 +126,17 @@ def load_manifest() -> dict[str, Any]:
     return manifest
 
 
+def same_manifest(before: dict, after: dict) -> bool:
+    """空清单每次读取会生成更新时间，只比较实际的变更内容。"""
+    return {**before, "updated_at": None} == {**after, "updated_at": None}
+
+
 def save_manifest(manifest: dict[str, Any]) -> None:
     manifest = deepcopy(manifest)
+    if digests := manifest.pop("release_digests", None):
+        owners = manifest.get("plugin_requirements", {})
+        if kept := {k: v for k, v in digests.items() if k in owners}:
+            manifest["release_digests"] = kept
     manifest["version"] = 1
     manifest["updated_at"] = utc_now()
     write_json(MANIFEST_FILE, manifest)
@@ -172,6 +182,13 @@ _OUTCOME_KEYS = (
 )
 
 
+def startup_evidence(transaction: dict) -> dict:
+    """启动批次被显式计划接管后，来源仍需复核，但不再限制为只新增。"""
+    return transaction.get("startup_requirements") or transaction.get(
+        "inherited_sources", {}
+    )
+
+
 def draft_transaction(
     pending: dict[str, Any] | None, target_manifest: dict[str, Any], **fields: Any
 ) -> dict[str, Any]:
@@ -187,11 +204,28 @@ def draft_transaction(
     """
     now = utc_now()
     if pending:
+        # 新的手动方案有自己的求解范围，不能把旧启动批次当成全部依赖来源。
+        excluded = {
+            *_OUTCOME_KEYS,
+            "startup_requirements",
+            "startup_receipts",
+            "inherited_sources",
+        }
         transaction = {
             key: deepcopy(value)
             for key, value in pending.items()
-            if key not in _OUTCOME_KEYS
+            if key not in excluded
         }
+        declared = target_manifest.get("plugin_requirements", {})
+        inherited = {
+            key: deepcopy(item)
+            for key, item in startup_evidence(pending).items()
+            if any(owner in declared for owner in item["owners"])
+        }
+        if inherited:
+            transaction["inherited_sources"] = inherited
+            if "startup_receipts" in pending:
+                transaction["startup_receipts"] = pending["startup_receipts"]
     else:
         transaction = {
             "version": 2,
@@ -213,6 +247,37 @@ def draft_transaction(
     return transaction
 
 
+def requirement_transaction(
+    snapshot, target: dict, owners: set[str], pending=None
+) -> dict:
+    """按插件声明归属生成依赖事务草案，不写清单、不触发重启。"""
+    from .policy import retained_conflicts
+
+    original = (pending or {}).get("target_manifest") or snapshot.manifest
+    before, after = original.get("packages", {}), target.get("packages", {})
+    changed = {
+        name for name in set(before) | set(after) if before.get(name) != after.get(name)
+    }
+    transaction = draft_transaction(
+        pending,
+        target,
+        action="plugin_requirements",
+        remaining_conflicts=retained_conflicts(snapshot, changed),
+    )
+    transaction["operations"].append(
+        {
+            "kind": "plugin_requirements",
+            "action": "install",
+            "name": ", ".join(sorted(owners)),
+            "created_at": utc_now(),
+            "target_manifest": deepcopy(target),
+            "database_migration_possible": False,
+            "source_build_confirmed": False,
+        }
+    )
+    return transaction
+
+
 @transaction_lock()
 def defer_transaction(transaction: dict[str, Any]) -> None:
     """保存推迟到重启后构建的事务，并移除已失效的候选层
@@ -227,12 +292,26 @@ def defer_transaction(transaction: dict[str, Any]) -> None:
         "preparing" if transaction.get("preparation_only") else "pending_restart"
     )
     save_pending_transaction(transaction)
-    remove_generation(generation)
+    discard_candidate(generation)
 
 
-def remove_generation(generation: int | str | None) -> None:
+def discard_candidate(generation: int | None) -> None:
+    """无效候选不再参与事务；清理失败不覆盖已保存的结果。"""
+    try:
+        remove_generation(generation, retire=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        logging.getLogger(__name__).warning(
+            "候选依赖层 %s 清理失败: %s", generation, type(error).__name__
+        )
+
+
+def remove_generation(generation: int | str | None, *, retire: bool = False) -> None:
     if generation is None:
         return
+    if isinstance(generation, str) and generation.isdecimal():
+        generation = int(generation)
+    if type(generation) is not int or generation < 1:
+        raise ValueError("dependency_generation_invalid")
     path = generation_path(generation)
     manifest = load_manifest()
     current = pending_transaction() or {}
@@ -250,20 +329,40 @@ def remove_generation(generation: int | str | None) -> None:
     if generation in referenced:
         return
     if path.is_dir():
+        if path.resolve() != LAYER_ROOT.resolve() / path.name:
+            raise OSError("dependency_generation_path_invalid")
+        if retire:
+            # 已无事务引用的候选先转为临时目录，删除中断后由启动清理接手。
+            path = path.rename(path.with_name(f"{path.name}-{uuid.uuid4().hex[:8]}"))
         shutil.rmtree(path)
 
 
-def prune_generations(keep: set[int]) -> None:
-    """Remove generations that can no longer be activated or rolled back to."""
-    if not LAYER_ROOT.is_dir():
-        return
-    for path in LAYER_ROOT.glob("generation-*"):
-        suffix = path.name.removeprefix("generation-")
-        if not suffix.isdecimal():
-            continue
-        generation = int(suffix)
-        if generation not in keep and path.is_dir():
-            remove_generation(generation)
+def prune_generations(
+    keep: set[int],
+    referenced: Callable[[], set[int]],
+    candidates: set[int] | None = None,
+) -> list[int]:
+    """只在有旧代时检查模块引用，逐个回收并返回被占用的代号。"""
+    if candidates is None:
+        candidates = {
+            int(suffix)
+            for path in LAYER_ROOT.glob("generation-*")
+            if (suffix := path.name.removeprefix("generation-")).isdecimal()
+            and path.is_dir()
+        }
+    unused = candidates - keep - {0}
+    deferred = []
+    if unused:
+        retained = referenced()
+        for generation in sorted(unused):
+            if generation in retained:
+                deferred.append(generation)
+                continue
+            try:
+                remove_generation(generation)
+            except OSError:
+                deferred.append(generation)
+    return deferred
 
 
 def pending_transaction() -> dict[str, Any] | None:
@@ -297,8 +396,10 @@ def save_pending_transaction(value: dict[str, Any]) -> None:
 
 
 @transaction_lock()
-def clear_pending_transaction(expected: dict[str, Any]) -> None:
-    """仅清除调用者已读取并核对修订的事务记录"""
+def clear_pending_transaction(
+    expected: dict[str, Any], *, discard: bool = False
+) -> None:
+    """核对修订后清除事务；撤销时在同一锁内先释放引用，再回收候选。"""
     current = pending_transaction()
     if current is None:
         return
@@ -307,6 +408,8 @@ def clear_pending_transaction(expected: dict[str, Any]) -> None:
     ) != expected.get("record_revision", 0):
         raise RuntimeError("dependency_transaction_changed")
     write_json_locked(PENDING_FILE, None)
+    if discard:
+        discard_candidate(current.get("generation"))
 
 
 def remove_orm_backups(revision: str | None = None) -> None:
@@ -316,6 +419,8 @@ def remove_orm_backups(revision: str | None = None) -> None:
         raise AtomicJsonRecordError("dependency_backup_owner_missing")
     root = STORE_ROOT / "orm-backups" / revision
     if root.is_dir():
+        if root.resolve() != STORE_ROOT.resolve() / "orm-backups" / revision:
+            raise OSError("dependency_backup_path_invalid")
         shutil.rmtree(root)
 
 
@@ -334,7 +439,7 @@ def is_settled(transaction: dict[str, Any] | None) -> bool:
     """
     if not transaction or not transaction.get("revision"):
         return False
-    if transaction.get("state") in {"settling", "rolling_back"}:
+    if transaction.get("state") in {"settling", "rolling_back", "recovery_required"}:
         return False
     manifest = load_manifest()
     if manifest.get("pending_verification"):
@@ -362,6 +467,56 @@ def active_transaction() -> dict[str, Any] | None:
     return None if is_settled(value) else value
 
 
+def startup_attempts_path() -> Path:
+    """实例本地的启动尝试记录，不属于扫描缓存、依赖清单或迁移数据。"""
+    return STORE_ROOT / "startup-attempts-v1.json"
+
+
+def claim_startup_attempts(
+    fingerprints: dict[str, str], missing: dict[str, str]
+) -> dict[str, str]:
+    """原子登记新指纹，返回已尝试插件的上次结果；全部命中时不重写文件。"""
+
+    def claim(records):
+        previous = {}
+        for key, fingerprint in fingerprints.items():
+            if key in records and records[key]["fingerprint"] == fingerprint:
+                previous[key] = records[key]["result"]
+                continue
+            records[key] = {
+                "fingerprint": fingerprint,
+                "missing_module": missing[key],
+                "result": "dependency_attempt_interrupted",
+            }
+        return previous
+
+    return mutate_json_locked(
+        startup_attempts_path(),
+        {},
+        claim,
+        strict=True,
+        write_if=lambda previous: len(previous) < len(fingerprints),
+    )
+
+
+def finish_startup_attempts(results: dict[str, tuple[str, str]]) -> None:
+    """按指纹回填结果；回填失败也不撤销开始记录或阻塞事务结清。"""
+
+    def update(records):
+        changed = False
+        for key, (fingerprint, reason) in results.items():
+            item = records.get(key)
+            if item and item["fingerprint"] == fingerprint:
+                item["result"] = reason
+                changed = True
+        return changed
+
+    if results:
+        mutate_json_locked(
+            startup_attempts_path(), {}, update, strict=True, write_if=bool
+        )
+
+
 def settled_transactions() -> list[dict[str, Any]]:
     """读取已归档的事务记录，最新的在前
 
@@ -376,6 +531,75 @@ def settled_transactions() -> list[dict[str, Any]]:
     return sorted(result, key=lambda value: value.get("settled_at", ""), reverse=True)
 
 
+def retry_settled_cleanup(referenced: Callable[[], set[int]]) -> None:
+    """启动时只重试已确认事务的文件清理，不重放业务操作或补写操作回执。"""
+    if not (STORE_ROOT / "settled").is_dir():
+        return
+    with transaction_lock(timeout=0):
+        manifest = load_manifest()
+        if pending_transaction() or manifest.get("pending_verification"):
+            return
+        retained = None
+        for record in settled_transactions():
+            error = record.get("cleanup_error")
+            if not isinstance(error, dict):
+                continue
+            if record.get("state") == "cleanup_pending" and record.get(
+                "verification_confirmed"
+            ):
+                if error.get("code") not in {
+                    "dependency_commit_cleanup_pending",
+                    "database_migration_cleanup_failed",
+                }:
+                    continue
+                state = "committed"
+            elif record.get("state") == "failed" and record.get("rollback_confirmed"):
+                if error.get("code") != "dependency_rollback_cleanup_pending":
+                    continue
+                state = "failed"
+            else:
+                continue
+            try:
+                rollback = read_json_locked(ROLLBACK_FILE, None, strict=True)
+                own_rollback = isinstance(rollback, dict) and same_manifest(
+                    record.get("base_manifest") or {}, rollback
+                )
+                protected = {
+                    manifest.get("active_generation"),
+                    manifest.get("previous_generation"),
+                }
+                if rollback and not own_rollback:
+                    protected.add(rollback.get("active_generation"))
+                for generation in error.get("generations", []):
+                    if type(generation) is not int or generation < 1:
+                        raise ValueError("dependency_generation_invalid")
+                    if generation in protected:
+                        raise OSError("dependency_generation_in_use")
+                    if not generation_path(generation).is_dir():
+                        continue
+                    if retained is None:
+                        retained = referenced()
+                    if generation in retained:
+                        raise OSError("dependency_generation_in_use")
+                    remove_generation(generation)
+                remove_orm_backups(record["revision"])
+                if own_rollback:
+                    ROLLBACK_FILE.unlink(missing_ok=True)
+                record.pop("cleanup_error")
+                record["state"] = state
+                write_json(_settled_path(record["revision"]), record)
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                logging.getLogger(__name__).warning(
+                    "已归档依赖事务的文件清理未完成: %s", type(exc).__name__
+                )
+
+
 @transaction_lock()
 def archive_settled() -> dict[str, Any] | None:
     """归档已结束的事务并释放事务槽，只保留最近的若干条记录
@@ -388,6 +612,20 @@ def archive_settled() -> dict[str, Any] | None:
         return None
     record = {**deepcopy(transaction), "settled_at": utc_now()}
     write_json(_settled_path(record["revision"]), record)
+    if items := startup_evidence(record):
+        reason = "plugin_dependency_installed"
+        if record.get("rollback_confirmed"):
+            reason = record.get("error_code") or "dependency_activation_rolled_back"
+        try:
+            finish_startup_attempts(
+                {
+                    key: (item["attempt_fingerprint"], reason)
+                    for key, item in items.items()
+                    if item.get("attempt_fingerprint")
+                }
+            )
+        except (OSError, AtomicJsonRecordError, KeyError, TypeError, AttributeError):
+            pass
     for old in settled_transactions()[SETTLED_LIMIT:]:
         if not old.get("cleanup_error"):
             _settled_path(old["revision"]).unlink(missing_ok=True)
@@ -454,6 +692,14 @@ def merge_source_dependencies(
         return None
     if current and current.get("restore"):
         return "cross_store_restore_owned"
+    if (
+        current
+        and current.get("state") == "verification_pending"
+        and current.get("source_transaction_revision")
+        and current["source_transaction_revision"] == (source or {}).get("revision")
+    ):
+        # 依赖已切换但源码尚未应用，重启后接续同一笔事务。
+        return current
     if current and current.get("state") != "pending_restart":
         return "cross_store_transaction_not_mutable"
     source_revision = (source or {}).get("revision")
@@ -467,7 +713,7 @@ def merge_source_dependencies(
         )
         if not source_identity or not same_owner:
             return "cross_store_transaction_owner_changed"
-    base = deepcopy(current.get("base_manifest") if current else load_manifest())
+    base = deepcopy(current["base_manifest"] if current else load_manifest())
     target = deepcopy(current.get("target_manifest") if current else base) or {}
     target_packages = target.setdefault("packages", {})
     base_packages = base.get("packages", {})
@@ -498,6 +744,7 @@ def merge_source_dependencies(
             "paused_plugins",
             "base_removals",
             "plugins",
+            "dependency_warnings",
         ):
             if key in adjustment:
                 target[key] = deepcopy(adjustment[key])

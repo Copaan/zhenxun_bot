@@ -10,6 +10,7 @@ import wave
 import httpx
 
 from zhenxun.services.ai.config import get_llm_config
+from zhenxun.services.ai.config.presets import tool_api_host
 from zhenxun.services.ai.core.exceptions import (
     ConfigurationException,
     InvalidRequestException,
@@ -38,26 +39,31 @@ _STATUS = {
 }
 
 
-def api_key() -> str:
-    """读取指定的官方服务商密钥，不读取 DSH 登录凭据或中转站密钥。"""
+def official_provider():
+    """按当前设置解析实际可用的官方账号，包括未显式指定服务商的情况。"""
+    from .health import health_manager
+
     config = get_llm_config()
     name = config.deepseek_tools.provider.strip()
     for provider in config.providers:
         if name and provider.name != name:
             continue
-        url = urlsplit(provider.base_url)
-        if (
-            url.scheme == "https"
-            and url.hostname == "api.deepseek.com"
-            and not url.username
-            and not url.password
-            and url.port in (None, 443)
-        ):
-            if provider.api_keys:
-                return provider.api_keys[0]
+        if tool_api_host(provider.base_url) == "api.deepseek.com":
+            if health_manager.available_keys(provider, set()):
+                return provider
     raise ConfigurationException(
         "请先配置官方 DeepSeek 服务商及 API Key，并检查工具服务商名称"
     )
+
+
+def api_key() -> str:
+    """只从官方账号选择健康密钥。"""
+    from .health import health_manager
+
+    key = health_manager.pick_key(official_provider(), set())
+    if not key:
+        raise ConfigurationException("DeepSeek 工具服务商暂无可用密钥。")
+    return key
 
 
 async def request(
@@ -107,23 +113,14 @@ async def request(
                     return bytes(body)
                 try:
                     payload = json.loads(body)
-                except (ValueError, UnicodeError) as exc:
+                except (ValueError, UnicodeError):
                     raise ResponseParseException(
                         "DeepSeek 工具响应不是有效 JSON"
-                    ) from exc
+                    ) from None
                 if not isinstance(payload, dict):
                     raise ResponseParseException("DeepSeek 工具响应结构无效")
-                if error := payload.get("error"):
-                    code = error.get("code") if isinstance(error, dict) else None
-                    code = (
-                        code
-                        if isinstance(code, str)
-                        and re.fullmatch(r"[a-zA-Z0-9_]{1,80}", code)
-                        else "unknown"
-                    )
-                    raise LLMException(
-                        f"DeepSeek {operation} 处理失败（{code}），未自动重发"
-                    )
+                if payload.get("error"):
+                    raise LLMException(f"DeepSeek {operation} 处理失败，未自动重发")
                 if operation == "tts":
                     raise ResponseParseException("DeepSeek TTS 返回的不是音频")
                 return payload
@@ -133,10 +130,10 @@ async def request(
         token.link_future(future)
     try:
         return await asyncio.wait_for(future, timeout)
-    except (httpx.TransportError, asyncio.TimeoutError) as exc:
+    except (httpx.HTTPError, asyncio.TimeoutError):
         raise LLMException(
             f"DeepSeek {operation} 通信失败，执行结果未确认，未自动重发"
-        ) from exc
+        ) from None
 
 
 async def search(query: str, count: int, *, keys: list[str] | None = None) -> dict:
@@ -258,7 +255,7 @@ def _wav(data: bytes) -> tuple[bytes, float] | None:
 
 
 async def transcribe(
-    audio, *, token: CancellationToken | None = None
+    audio, *, token: CancellationToken | None = None, before_upload=None
 ) -> TranscriptionResponse:
     """转写语音，上传前转换并检查大小、采样率及两分钟时长上限。"""
     data = await audio.get_raw_bytes()
@@ -279,6 +276,8 @@ async def transcribe(
         raise InvalidRequestException(
             "DeepSeek ASR 仅接受不超过 120 秒、8 MiB 的有效音频"
         )
+    if before_upload:
+        await before_upload()
     result = await request(
         "asr", token=token, files={"file": ("audio.wav", data, "audio/wav")}
     )

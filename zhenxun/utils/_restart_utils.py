@@ -233,24 +233,21 @@ async def request_restart(
 
 
 def _validated_dependency_paths(paths: set[Path]) -> list[str]:
-    from zhenxun.services.nonebot_store.environment import (
-        REQUIREMENT_FILES,
-        SOURCE_PLUGIN_ROOT,
-    )
+    from zhenxun.services.nonebot_store.environment import SOURCE_PLUGIN_ROOT
+    from zhenxun.services.plugin_declarations import DECLARATION_FILES
 
     root = Path().resolve()
-    root_files = {
-        (root / "pyproject.toml").resolve(),
-        (root / "uv.lock").resolve(),
-    }
-    plugin_root = (root / SOURCE_PLUGIN_ROOT).resolve()
+    root_files = {root / "pyproject.toml", root / "uv.lock"}
+    plugin_root = root / SOURCE_PLUGIN_ROOT
     result: list[str] = []
     for raw_path in paths:
         path = raw_path.resolve()
+        if path != raw_path.absolute():
+            raise ValueError("dependency_path_not_allowed")
         if path in root_files:
             result.append(path.relative_to(root).as_posix())
             continue
-        if path.name not in REQUIREMENT_FILES or not path.is_relative_to(plugin_root):
+        if path.name not in DECLARATION_FILES or path.parent.parent != plugin_root:
             raise ValueError("dependency_path_not_allowed")
         result.append(path.relative_to(root).as_posix())
     return sorted(set(result))

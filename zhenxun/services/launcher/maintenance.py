@@ -149,10 +149,8 @@ def _execute_action(action: str, result: dict) -> None:
 
         result["value"] = apply_pending_update(Path.cwd())
     elif action == "sync-core":
-        from zhenxun.services.nonebot_store.dependencies import guard_orm_sync
         from zhenxun.services.update.update_service import _sync_dependencies
 
-        guard_orm_sync()
         _sync_dependencies()
         result["value"] = True
     elif action == "plugin-requirements":
@@ -271,11 +269,12 @@ async def sync_dependencies(paths: list[str]) -> None:
     参数:
         paths: 发生变化的依赖文件
     """
-    from zhenxun.services.nonebot_store.environment import REQUIREMENT_FILES
+    from zhenxun.services.nonebot_store.environment import SOURCE_PLUGIN_ROOT
     from zhenxun.services.nonebot_store.storage import (
         dependency_sync_status,
         save_dependency_sync_status,
     )
+    from zhenxun.services.plugin_declarations import DECLARATION_FILES
 
     context = {
         key: value
@@ -289,7 +288,10 @@ async def sync_dependencies(paths: list[str]) -> None:
             await run("sync-core")
             resynced = await run("nonebot-resync")
         requirement_paths = [
-            path for path in paths if Path(path).name in REQUIREMENT_FILES
+            path
+            for path in paths
+            if Path(path).name in DECLARATION_FILES
+            and Path(path).parent.parent == SOURCE_PLUGIN_ROOT
         ]
         if requirement_paths:
             await run("plugin-requirements", requirement_paths)

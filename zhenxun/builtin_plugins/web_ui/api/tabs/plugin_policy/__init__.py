@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
@@ -9,17 +11,22 @@ from zhenxun.services.plugin_policy import (
     plugin_policy_service,
 )
 from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
+from zhenxun.utils.enum import BlockType
 
 from ....base_model import Result
 from ....utils import authentication
 from .model import (
     AccountPolicyUpdate,
+    FeatureGroupsUpdate,
+    GlobalToggle,
     GroupPolicyUpdate,
+    PluginRangeUpdate,
     PolicyBindingUpdate,
     PolicyCopy,
     PolicyCreate,
     PolicyDocument,
     PolicyUpdate,
+    TaskDefaultUpdate,
 )
 
 router = APIRouter(prefix="/plugin-policy")
@@ -66,6 +73,35 @@ async def get_account_groups(bot_id: str):
         groups = await bot_group_policy_service.list_groups(bot_id)
         return Result.ok({"groups": groups, "sync": bot_group_sync.status.get(bot_id)})
     except PluginPolicyError as error:
+        _raise_api_error(error)
+
+
+@router.get("/accounts/{bot_id}/feature-groups", dependencies=[authentication()])
+async def get_feature_groups(
+    bot_id: str,
+    kind: Literal["plugins", "tasks"],
+    module: str = Query(min_length=1, max_length=255),
+):
+    from zhenxun.services.bot_group_policy import bot_group_policy_service
+
+    try:
+        return Result.ok(
+            await bot_group_policy_service.feature_groups(bot_id, kind, module)
+        )
+    except PluginPolicyError as error:
+        _raise_api_error(error)
+
+
+@router.put("/accounts/{bot_id}/feature-groups", dependencies=[authentication()])
+async def update_feature_groups(bot_id: str, payload: FeatureGroupsUpdate):
+    from zhenxun.services.bot_group_policy import bot_group_policy_service
+
+    try:
+        results = await bot_group_policy_service.update_feature_groups(
+            bot_id, **payload.model_dump()
+        )
+        return Result.ok({"results": results}, "请核对各群处理结果")
+    except (PluginPolicyError, RuntimeMutationBusyError) as error:
         _raise_api_error(error)
 
 
@@ -141,7 +177,78 @@ def _raise_api_error(error: Exception) -> None:
     response_class=JSONResponse,
 )
 async def get_catalog() -> Result[dict]:
-    return Result.ok(await plugin_policy_service.catalog())
+    return Result.ok(await plugin_policy_service.catalog(display=True))
+
+
+@router.get("/global", dependencies=[authentication()])
+async def get_global_settings() -> Result[dict]:
+    return Result.ok(await plugin_policy_service.global_catalog())
+
+
+@router.put("/global", dependencies=[authentication()])
+async def update_global_settings(payload: GlobalToggle) -> Result[dict]:
+    """同一事务只写一类功能的一个开关，不混用插件与被动修订。"""
+    task = payload.target != "plugin_defaults"
+    default = payload.target != "tasks"
+    try:
+        state = await plugin_policy_service.set_global(
+            frozenset(payload.modules),
+            payload.enabled,
+            expected_revision=payload.expected_revision,
+            task=task,
+            default=default,
+        )
+        pending = plugin_policy_service.global_publication_pending(task=task)
+        return _saved(
+            {"revision": state["revision"], "publication_pending": pending},
+            "新群默认设置" if default else "被动全局设置",
+        )
+    except (PluginPolicyError, RuntimeMutationBusyError) as error:
+        _raise_api_error(error)
+
+
+@router.put("/plugin-range", dependencies=[authentication()])
+async def update_plugin_range(payload: PluginRangeUpdate) -> Result[dict]:
+    """按同一修订切换所选插件，已开启项不因批量开启而扩大范围。"""
+    try:
+        state = await plugin_policy_service.set_global(
+            frozenset(payload.modules),
+            payload.block_type != BlockType.ALL,
+            block_type=payload.block_type,
+            set_range=payload.set_range,
+            expected_revision=payload.expected_revision,
+        )
+        pending = plugin_policy_service.global_publication_pending()
+        return _saved(
+            {"revision": state["revision"], "publication_pending": pending},
+            "插件可用范围",
+        )
+    except (PluginPolicyError, RuntimeMutationBusyError) as error:
+        _raise_api_error(error)
+
+
+@router.get("/task-defaults", dependencies=[authentication()])
+async def get_task_defaults() -> Result[dict]:
+    return Result.ok(await plugin_policy_service.global_state(task=True))
+
+
+@router.put("/task-defaults", dependencies=[authentication()])
+async def update_task_default(payload: TaskDefaultUpdate) -> Result[dict]:
+    """设置单个被动技能的新群初始状态，不修改全局启停或已有群策略。"""
+    try:
+        state = await plugin_policy_service.set_global(
+            payload.module,
+            payload.default_status,
+            task=True,
+            default=True,
+            expected_revision=payload.expected_revision,
+        )
+        state["publication_pending"] = plugin_policy_service.global_publication_pending(
+            task=True
+        )
+        return _saved(state, "新群默认设置")
+    except (PluginPolicyError, RuntimeMutationBusyError) as error:
+        _raise_api_error(error)
 
 
 @router.get(
@@ -284,6 +391,7 @@ async def bind_accounts(payload: PolicyBindingUpdate) -> Result[dict]:
     try:
         result = await plugin_policy_service.bind_accounts(
             policy_id=payload.policy_id,
+            expected_policy_revision=payload.expected_policy_revision,
             bot_ids=payload.bot_ids,
             expected_revisions=payload.expected_revisions,
         )
@@ -322,7 +430,10 @@ async def policy_migration_preview():
 async def export_policy_configuration():
     from zhenxun.services.bot_group_policy import bot_group_policy_service
 
-    return Result.ok(await bot_group_policy_service.export_document())
+    try:
+        return Result.ok(await bot_group_policy_service.export_document())
+    except PluginPolicyError as error:
+        _raise_api_error(error)
 
 
 @router.post("/import", dependencies=[authentication()])
@@ -331,6 +442,14 @@ async def import_policy_configuration(payload: PolicyDocument):
 
     try:
         applied = await bot_group_policy_service.import_document(payload)
-        return Result.ok({"applied": applied, "source": "database"})
+        return _saved(
+            {
+                "applied": applied,
+                "source": "database",
+                "publication_pending": bot_group_policy_service.import_pending(payload),
+            },
+            "策略",
+            "已导入",
+        )
     except (PluginPolicyError, RuntimeMutationBusyError) as error:
         _raise_api_error(error)

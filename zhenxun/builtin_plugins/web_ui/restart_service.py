@@ -537,10 +537,7 @@ async def request_webui_restart(
 
     sync = dependency_sync_status()
     if sync.get("status") == "prepared":
-        from zhenxun.services.nonebot_store.dependencies import (
-            environment_report_async,
-            guard_orm_sync,
-        )
+        from zhenxun.services.nonebot_store.dependencies import environment_report_async
         from zhenxun.services.runtime_mutation import (
             StoreOperationBusyError,
             store_operation,
@@ -556,7 +553,6 @@ async def request_webui_restart(
                     "fingerprint"
                 ] != sync.get("fingerprint"):
                     return False, "environment_analysis_stale", status
-                guard_orm_sync()
                 save_dependency_sync_status({**sync, "status": "pending"})
                 ok, message = await request_dependency_restart(
                     source, {Path("uv.lock"), Path("pyproject.toml")}

@@ -18,6 +18,7 @@ from zhenxun.services.ai.core.exceptions import (
     InvalidRequestException,
     LLMException,
     UpstreamServerException,
+    error_summary,
 )
 from zhenxun.services.ai.core.messages import ChatRequest, ImagePart
 from zhenxun.services.ai.core.models import ModelProfile
@@ -184,17 +185,41 @@ def server_tool_types(request: Any) -> list[str]:
     ]
 
 
-def _rejected_tools(text: str, body: dict[str, Any], types: list[str]) -> list[str]:
+def rejection_hints(text: str) -> dict[str, Any]:
+    """只保留参数降级所需的枚举和索引，不保存服务商原文。"""
+    return {
+        "tools": [
+            name
+            for name, aliases in _TOOL_ALIASES.items()
+            if any(alias in text for alias in aliases)
+        ],
+        "indices": [int(i) for i in re.findall(r"tools\[(\d{1,5})\]", text)[:32]],
+        "structured": bool(_STRUCTURED.search(text)),
+        "image": bool(
+            _IMAGE.search(text)
+            and _UNSUPPORTED.search(text)
+            and not _IMAGE_FORMAT.search(text)
+        ),
+        "thinking": bool(_THINKING.search(text)),
+        "fields": [
+            f
+            for f in ("maxOutputTokens", "thinkingConfig", "safetySettings", "tools")
+            if f.lower() in text
+        ],
+    }
+
+
+def _rejected_tools(hints: dict, body: dict[str, Any], types: list[str]) -> list[str]:
     def named(source: str) -> list[str]:
         return [
             t for t in types if any(a in source for a in _TOOL_ALIASES.get(t, (t,)))
         ]
 
-    found = named(text)
+    found = [t for t in types if t in hints.get("tools", ())]
     tools = body.get("tools") or []
-    for index in re.findall(r"tools\[(\d+)\]", text):
-        if int(index) < len(tools):
-            entry = json.dumps(tools[int(index)], ensure_ascii=False).lower()
+    for index in hints.get("indices", ()):
+        if index < len(tools):
+            entry = json.dumps(tools[index], ensure_ascii=False).lower()
             found += [t for t in named(entry) if t not in found]
     return found
 
@@ -243,9 +268,9 @@ def adapt_route(
         return None
     profile = route.profile
     sources = profile.sources
-    text = f"{error.message} {error.details.get('response', '')}".lower()
+    hints = error.details
     sent = [t for t in server_tool_types(request) if t not in profile.native_tools_off]
-    if rejected := _rejected_tools(text, body, sent):
+    if rejected := _rejected_tools(hints, body, sent):
         forced = [t for t in rejected if sources.get(f"native_tools.{t}") == "user"]
         learned = [t for t in rejected if t not in forced]
         if forced:
@@ -268,7 +293,7 @@ def adapt_route(
     if (
         (output.response_format == "json" or output.response_schema)
         and profile.structured_output != "none"
-        and _STRUCTURED.search(text)
+        and hints.get("structured")
     ):
         mode = "json_object"
         if profile.structured_output == "json_object" or route.protocol == "anthropic":
@@ -281,13 +306,7 @@ def adapt_route(
             {"fields": {"structured_output": mode}},
         )
         return _copy(route, structured_output=mode)
-    if (
-        _has_image(request)
-        and profile.accepts_input("image")
-        and _IMAGE.search(text)
-        and _UNSUPPORTED.search(text)
-        and not _IMAGE_FORMAT.search(text)
-    ):
+    if _has_image(request) and profile.accepts_input("image") and hints.get("image"):
         _warn_or_record(
             route,
             "图片输入",
@@ -297,7 +316,7 @@ def adapt_route(
         inputs = {m for m in profile.input_modalities if m != "image"}
         return _copy(route, input_modalities=inputs)
     flip = _REASONING_FLIP.get(route.protocol, {}).get(profile.reasoning_param)
-    if flip and "thinking" in json.dumps(body) and _THINKING.search(text):
+    if flip and "thinking" in json.dumps(body) and hints.get("thinking"):
         _warn_or_record(
             route,
             f"推理参数写法 {profile.reasoning_param}",
@@ -444,13 +463,13 @@ async def probe_once(route: Route, task: str, request: Any, api_key: str) -> Any
     返回:
         Any: 统一响应对象
     """
-    from .client import send
+    from .client import decode_response, send
     from .protocols import get_task
 
     build, parse = get_task(route.protocol, task)
     call = await build(route, request)
     payload = await send(route, call, api_key)
-    return parse(route, request, payload)
+    return decode_response(parse, route, request, payload)
 
 
 def _chat(content: Any, **kwargs: Any) -> ChatRequest:
@@ -539,7 +558,7 @@ def _row(item: str, status: str, value: Any = None, detail: str = "") -> dict:
 
 
 def _error_text(error: Exception) -> str:
-    return str(getattr(error, "message", "") or error)[:200]
+    return error_summary(error, "核验")
 
 
 async def _probe_tools(route: Route, key: str) -> dict:
@@ -817,8 +836,7 @@ async def check_unverified_models() -> None:
     ):
         return
     logger.info(f"默认对话模型 {route.name} 尚未核验，开始核验能力")
-    available = health_manager.available_keys(provider, set())
-    keys = [*available, *(k for k in provider.api_keys if k not in available)]
+    keys = health_manager.available_keys(provider, set())
     error: Exception | None = None
     for key in keys:
         try:
@@ -829,6 +847,7 @@ async def check_unverified_models() -> None:
         except Exception as e:
             error = e
             break
+        health_manager.record_key_success(provider, key)
         logger.info(f"模型 {route.name} 核验完成: {format_results(results)}")
         return
     if error is not None:

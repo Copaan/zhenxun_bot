@@ -47,7 +47,7 @@ class ClientSettings(BaseModel):
     """LLM 客户端重试、冷却与能力库设置"""
 
     max_retries: int = Field(default=3, ge=0)
-    """同一线路上可重试错误的最大重试次数"""
+    """普通 API 单次调用额外请求上限，换密钥、故障转移及能力降级共享"""
     retry_delay: int = Field(default=2, ge=0)
     """请求重试的基础延迟时间 (秒)"""
     structured_retries: int = Field(default=2, ge=0)
@@ -157,8 +157,8 @@ class ProviderConfig(BaseModel):
     """API 密钥列表，多个密钥轮询使用；条目写成 {key, auto_break: true} 时
     开启该密钥的自动熔断"""
     auto_break_keys: list[str] = Field(default_factory=list)
-    """开启自动熔断的密钥：认证失败后停用，限流或额度不足时暂停一段时间；
-    未开启的密钥失败后只记录，不影响后续调用"""
+    """开启自动熔断的密钥：明确失效后停用，临时认证异常、限流或额度不足时冷却；
+    未开启的密钥仍可使用"""
     headers: dict[str, str] = Field(default_factory=dict)
     """附加请求头"""
     params: dict[str, Any] = Field(default_factory=dict)

@@ -274,6 +274,9 @@ class BotSnapshot:
         )
 
 
+QQ_API_GROUP_LEVEL = 5
+
+
 @dataclass(frozen=True)
 class GroupSnapshot:
     group_id: str

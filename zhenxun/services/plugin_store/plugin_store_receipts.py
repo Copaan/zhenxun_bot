@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from zhenxun.utils.atomic_json import (
+    AtomicJsonRecordError,
     mutate_json_locked,
     read_json_locked,
     write_json_locked,
@@ -49,10 +50,22 @@ def source_digest(path: Path, *, python_only: bool = False) -> str | None:
     return digest.hexdigest()
 
 
+def receipt_module(receipt: dict) -> str:
+    """以登记的运行入口识别源码插件，不根据依赖包名推断。"""
+    module = str(receipt.get("runtime_module") or "")
+    if module.startswith("zhenxun.plugins."):
+        return module.removeprefix("zhenxun.plugins.")
+    if path := receipt.get("local_path"):
+        return Path(path).stem
+    return str(receipt.get("module") or "")
+
+
 class StoreReceiptStore:
     @staticmethod
-    def load() -> dict[str, dict[str, Any]]:
-        data = read_json_locked(RECEIPT_FILE, {})
+    def load(*, strict: bool = False) -> dict[str, dict[str, Any]]:
+        data = read_json_locked(RECEIPT_FILE, {}, strict=strict)
+        if strict and not isinstance(data, dict):
+            raise AtomicJsonRecordError("plugin_store_receipts_invalid")
         return data if isinstance(data, dict) else {}
 
     @staticmethod
@@ -62,6 +75,14 @@ class StoreReceiptStore:
     @classmethod
     def set(cls, store_key: str, receipt: dict[str, Any]) -> None:
         def update(data: dict[str, dict[str, Any]]) -> None:
+            # 压缩包和源码商店可能先后接管同一入口，旧约束随收据一起退出。
+            if module := receipt_module(receipt):
+                for key, previous in list(data.items()):
+                    if (
+                        isinstance(previous, dict)
+                        and receipt_module(previous) == module
+                    ):
+                        del data[key]
             data[store_key] = receipt
 
         mutate_json_locked(RECEIPT_FILE, {}, update)
@@ -75,23 +96,48 @@ class StoreReceiptStore:
         )
 
 
+def active_receipts() -> dict[str, dict]:
+    """新收据按部署相对路径判断是否仍在，旧收据没有路径时保留。"""
+    return {
+        key: item
+        for key, item in StoreReceiptStore.load().items()
+        if isinstance(item, dict)
+        and (not item.get("local_path") or Path(item["local_path"]).exists())
+    }
+
+
+def receipt_owners(receipts: dict) -> dict[str, set[str]]:
+    """同一源码入口已经由收据认领的声明不再记到目录或文件名下。"""
+    result: dict[str, set[str]] = {}
+    for item in receipts.values():
+        if isinstance(item, dict) and (module := receipt_module(item)):
+            result.setdefault(module, set()).update(item.get("dependency_inputs") or [])
+    return result
+
+
 def receipt_dependency_inputs(
     overrides: dict[str, list[str] | None] | None = None,
+    *,
+    replaced_modules: set[str] | None = None,
+    receipts: dict[str, dict] | None = None,
 ) -> dict[str, list[str]]:
     """读取商店插件回执中记录的依赖声明，源码目录已被删除的本地回执不再计入
 
     参数:
         overrides: 按 store_key 覆盖的依赖声明，None 表示移除
+        replaced_modules: 本次源码事务接管的实际插件入口
+        receipts: 规划快照中的有效回执，省略时读取当前回执
 
     返回:
         dict[str, list[str]]: store_key 到依赖声明的映射
     """
     result = {
         key: [str(value) for value in receipt["dependency_inputs"]]
-        for key, receipt in StoreReceiptStore.load().items()
-        if isinstance(receipt, dict)
-        and isinstance(receipt.get("dependency_inputs"), list)
-        and (not receipt.get("local_path") or Path(receipt["local_path"]).exists())
+        for key, receipt in (
+            active_receipts() if receipts is None else receipts
+        ).items()
+        if isinstance(receipt.get("dependency_inputs"), list)
+        and not (replaced_modules and receipt_module(receipt) in replaced_modules)
     }
     for key, values in (overrides or {}).items():
         if values is None:
@@ -218,8 +264,11 @@ def store_receipt(
 
 __all__ = [
     "StoreReceiptStore",
+    "active_receipts",
     "artifact_version",
     "receipt_dependency_inputs",
+    "receipt_module",
+    "receipt_owners",
     "source_digest",
     "store_receipt",
 ]

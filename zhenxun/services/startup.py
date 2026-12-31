@@ -333,6 +333,50 @@ class StartupCoordinator:
         """插件热重载提交成功后解除对应告警。"""
         self.resolve_failures("plugin", owners)
 
+    def update_plugin_failure(
+        self,
+        owner: str,
+        previous: str,
+        code: str,
+        summary: str,
+        *,
+        missing_module: str | None = None,
+        fields: list[str] | None = None,
+        dependency_source: str | None = None,
+    ) -> None:
+        """在原插件诊断上更新恢复结果，不重开已解除的告警或覆盖其他故障。"""
+        with self._lock:
+            for reason in self._degraded_reasons:
+                if (
+                    reason["source_type"] != "plugin"
+                    or reason["source_id"] != owner
+                    or reason["code"] != previous
+                ):
+                    continue
+                message = _sanitize_diagnostic_text(summary)
+                reason.update(code=code, summary=message)
+                for item in self._diagnostics:
+                    if item.diagnostic_id == reason["diagnostic_id"]:
+                        item.details.setdefault("original_code", item.code)
+                        item.details.setdefault("original_summary", item.summary)
+                        if dependency_source:
+                            item.details["dependency_source"] = (
+                                _sanitize_diagnostic_text(dependency_source)
+                            )
+                        if fields or missing_module:
+                            if original := item.details.pop("missing_module", None):
+                                item.details.setdefault(
+                                    "original_missing_module", original
+                                )
+                        if missing_module:
+                            item.details["missing_module"] = missing_module
+                        if fields:
+                            item.details["fields"] = fields
+                        item.code = code
+                        item.summary = message
+                        break
+                return
+
     def resolve_failures(
         self, source_type: Literal["plugin", "component"], ids: set[str]
     ) -> None:
@@ -354,6 +398,8 @@ class StartupCoordinator:
             for item in self._diagnostics:
                 if item.diagnostic_id in resolved:
                     item.resolved_at = now
+                    if item.code == "plugin_dependency_installed":
+                        item.summary = "依赖已安装，插件已恢复"
             if (
                 self._state == "degraded"
                 and not self._degraded_reasons

@@ -57,7 +57,6 @@ from zhenxun.services.nonebot_store.storage import (
     draft_transaction,
     load_manifest,
     read_json,
-    remove_generation,
     save_dependency_sync_status,
     save_pending_transaction,
     utc_now,
@@ -141,16 +140,19 @@ class EnvironmentRepairPayload(BaseModel):
 _BoundPayload = TypeVar("_BoundPayload", ApplyPayload, EnvironmentRepairPayload)
 
 
-async def _environment_view() -> dict[str, Any]:
+async def _environment_view(snapshot=None, *, check_lock=True) -> dict[str, Any]:
     try:
-        result = await environment_report_async(check_lock=True)
+        result = await environment_report_async(
+            check_lock=check_lock, snapshot=snapshot
+        )
     except DependencyAnalysisError as error:
+        invalid_project = error.code in {
+            "project_lock_missing",
+            "project_lock_stale",
+            "project_metadata_missing",
+        }
         result = {
-            "status": (
-                "project_lock_stale"
-                if error.code in {"project_lock_missing", "project_metadata_missing"}
-                else "failed"
-            ),
+            "status": "project_lock_stale" if invalid_project else "failed",
             "fingerprint": "",
             "repairable": False,
             "immutable_drift": [],
@@ -571,11 +573,15 @@ def _public_analysis(analysis: dict[str, Any]) -> dict[str, Any]:
 
 async def _analyze(analysis: dict[str, Any]) -> None:
     analysis["status"] = "analyzing"
+    snapshot = None
     try:
+        from zhenxun.services.nonebot_store.environment import capture_environment
+
         pending = pending_transaction()
-        manifest = _effective_manifest(pending)
-        pending_revision = _pending_revision(pending)
-        inventory = installed_inventory()
+        snapshot = await asyncio.to_thread(capture_environment)
+        manifest = _effective_manifest(pending) if pending else snapshot.manifest
+        pending_revision = _pending_revision(pending) if pending else ""
+        inventory = snapshot.versions
         managed = _managed_plugin(analysis["project_link"], manifest)
         if analysis["action"] == "uninstall" and managed:
             plugin, registry_meta = _local_registry_item(managed), {"source": "local"}
@@ -602,7 +608,7 @@ async def _analyze(analysis: dict[str, Any]) -> None:
             )
             reasons.extend(
                 item
-                for item in metadata_compatibility(metadata)
+                for item in metadata_compatibility(metadata, installed=inventory)
                 if not item["code"].endswith("_version_incompatible")
             )
         if reasons:
@@ -616,12 +622,13 @@ async def _analyze(analysis: dict[str, Any]) -> None:
             return
 
         plan = (
-            uninstall_plan(managed or plugin, manifest=manifest)
+            uninstall_plan(managed or plugin, manifest=manifest, snapshot=snapshot)
             if action == "uninstall"
             else await solve_install(
                 plugin,
                 metadata or {},
                 manifest=manifest,
+                snapshot=snapshot,
                 prefer_existing=analysis.get("prefer_existing", True),
                 resolution=analysis.get("resolution"),
                 allow_build=analysis.get("allow_source_build", True),
@@ -655,12 +662,14 @@ async def _analyze(analysis: dict[str, Any]) -> None:
                 "registry_plugin": plugin,
                 "metadata": metadata,
                 "fingerprint": environment_fingerprint(
-                    plugin, pending_revision=pending_revision
+                    plugin, pending_revision=pending_revision, snapshot=snapshot
                 ),
                 "pending_revision": pending_revision,
                 "base_manifest": manifest,
                 "plan": plan,
-                "environment": await _shared_environment_view(),
+                "environment": await _environment_view(
+                    snapshot, check_lock=action != "uninstall"
+                ),
                 "plugin": _catalog_item(plugin, manifest=manifest, inventory=inventory),
             }
         )
@@ -676,7 +685,9 @@ async def _analyze(analysis: dict[str, Any]) -> None:
                 "status": "blocked",
                 "compatible": False,
                 "blocked_reasons": [reason],
-                "environment": await _shared_environment_view(),
+                "environment": await _environment_view(snapshot, check_lock=False)
+                if snapshot is not None
+                else await _shared_environment_view(),
             }
         )
     except KeyError:
@@ -990,9 +1001,14 @@ async def dependency_environment() -> Result[dict]:
     response_model=Result[dict],
 )
 async def preview_dependency_repair() -> Result[dict]:
+    from zhenxun.services.nonebot_store.environment import capture_environment
     from zhenxun.services.nonebot_store.repair import preview_layer_repair
 
-    view = await _environment_view()
+    try:
+        snapshot = await asyncio.to_thread(capture_environment)
+    except DependencyAnalysisError as error:
+        return Result.fail(error.code, code=409)
+    view = await _environment_view(snapshot)
     if not view.get("repairable"):
         return Result.fail("dependency_environment_not_repairable", code=409)
     if pending_transaction() or dependency_sync_status().get("status") in {
@@ -1003,7 +1019,7 @@ async def preview_dependency_repair() -> Result[dict]:
         return Result.fail("dependency_transaction_pending", code=409)
     try:
         if view.get("repair_mode") == "layer":
-            preview = await preview_layer_repair(view)
+            preview = await preview_layer_repair(view, snapshot=snapshot)
         else:
             ok, detail = await preflight_environment_repair()
             if not ok:
@@ -1691,9 +1707,9 @@ async def _apply_analysis(payload: ApplyPayload, binding: str) -> Result[dict]:
             )
             pending = latest_pending or {}
             if not operations:
-                remove_generation(pending.get("generation"))
                 finalize_orm_migration()
-                clear_pending_transaction(pending)
+                clear_pending_transaction(pending, discard=True)
+                previous_pending = None
                 return _completed(
                     analysis,
                     operation_id,
@@ -1932,9 +1948,8 @@ async def _clear_transaction(transaction: dict[str, Any]) -> Result[dict]:
     返回:
         Result[dict]: 撤销结果
     """
-    remove_generation(transaction.get("generation"))
     finalize_orm_migration()
-    clear_pending_transaction(transaction)
+    clear_pending_transaction(transaction, discard=True)
     record_manual_operations(transaction, "rolled_back", "rolled_back")
     failed = transaction.get("state") == "failed"
     return Result.ok(

@@ -107,6 +107,60 @@ class Foreground(Enum):
 
 
 class DshControl:
+    @staticmethod
+    def check_continuity(item):
+        """新一轮准入前核对上轮收据。前台空闲不能证明旧输入未执行。"""
+        flight = item.get("inflight")
+        if item.get("unresolved_run") or (
+            flight and flight.get("submission") != "not_submitted"
+        ):
+            raise DshUnavailable(
+                "上轮提交或停止结果待确认，已保留原会话。"
+                "请先在 DSH 设置中核对任务，必要时停止原任务。"
+            )
+        reason = item.get("quarantined")
+        if reason in (
+            None,
+            "interrupted",
+            "previous_boot_interrupted",
+            "context_overflow",
+        ):
+            return
+        if reason == "output_filtered":
+            raise DshUnavailable(
+                "上轮输出已过滤，原生历史仍含原文。请在 DSH 设置中"
+                + (
+                    "从可见历史恢复。"
+                    if item.get("mode") == "chat"
+                    else "手动切换 Agent 会话。"
+                )
+            )
+        if reason in ("delivery_or_filter_changed", "settlement_unconfirmed"):
+            raise DshUnavailable(
+                "上轮投递或过滤结果尚未核对，已暂停并保留原会话。"
+                "请核对运行记录与实际收件情况，无法确认时请手动新建对话，勿重复执行。"
+            )
+        raise DshUnavailable(
+            "上轮操作结果尚未确认，已保留原会话。请核对原任务，勿重复执行。"
+        )
+
+    @staticmethod
+    def check_missing(item, client):
+        """仅在原存储确认丢失托管普通聊天时允许重建，不替换待确认的恢复。"""
+        if item["mode"] != "chat" or item.get("origin") != "managed":
+            raise DshUnavailable(
+                "未找到原生会话，未自动替换。请核对原存档后手动新建或重新接入。"
+            )
+        if item.get("pending_recovery"):
+            raise DshUnavailable("上次恢复尚未确认，未重复新建。请检查原数据目录。")
+        identity = item.get("home_identity")
+        if (
+            not item.get(item["transport"] + "_home")
+            or not identity
+            or identity != DshControl.home_identity(client)
+        ):
+            raise DshUnavailable("未能确认原数据目录身份，已保留绑定，请核对目录。")
+
     @classmethod
     async def actions(cls, settings, item, client):
         """按绑定和远端前台状态给出可执行的停止与接入操作，写入时仍需复核。"""
@@ -124,26 +178,37 @@ class DshControl:
         except (DshUnavailable, ValueError):
             return "local_active", "有运行或排队输入", stop
         cls.verify_home(item, client, required=agent and item.get("created") is True)
+        activity = None
         if item.get("created") or flight:
             activity = await Foreground.observe(
                 client, settings.transport, item["remote_id"]
             )
             if activity is Foreground.BUSY:
                 return "remote_busy", "正在执行或等待输入", stop
-            if flight:
+            if flight and flight.get("submission") != "not_submitted":
                 return (
                     "previous_unknown",
                     "旧结果待核验，可新建对话",
                     ["select", *stop] if agent else stop,
                 )
-            if activity is Foreground.MISSING:
-                return (
-                    "missing",
-                    "远端会话不存在，可新建对话或接入其他远端会话"
-                    if agent
-                    else "远端会话不存在，下次提问将自动新建",
-                    ["select"] if agent else [],
-                )
+        try:
+            cls.check_continuity(item)
+            if item.get("created") and activity is Foreground.MISSING:
+                cls.check_missing(item, client)
+                return "missing", "远端会话不存在，下次提问将复核后重建", []
+        except DshUnavailable as error:
+            if (
+                item.get("quarantined") == "output_filtered"
+                and not flight
+                and not item.get("unresolved_run")
+                and not item.get("pending_recovery")
+                and item.get("origin") == "managed"
+                and item.get("mode") == "chat"
+                and activity
+                in (Foreground.IDLE, Foreground.UNLOADED, Foreground.MISSING)
+            ):
+                return "filtered", "上轮输出已过滤，不能续用原生历史。", ["recover"]
+            return "previous_unknown", error.message, ["select"] if agent else []
         return (
             "idle",
             "空闲，上轮已中断" if item.get("quarantined") else "空闲",
@@ -441,6 +506,7 @@ class DshControl:
                 **selected,
                 "home": str(client.home),
                 "home_identity": cls.home_identity(client),
+                "sdk_route": getattr(client, "route_id", None),
             }
         finally:
             await client.close()

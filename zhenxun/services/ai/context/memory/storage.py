@@ -253,6 +253,10 @@ def _settled_message(msg: LLMMessage, run_id: str, revision: int, delivery: dict
         "delivery": delivery.get("status", "unknown"),
     }
     content = msg.content
+    if "dsh_recoverable" in delivery:
+        meta["dsh_recoverable"] = delivery["dsh_recoverable"]
+        if delivery.get("dsh_scope"):
+            meta["dsh_scope"] = delivery["dsh_scope"]
     if meta.get("chat_final"):
         content = [TextPart(text=delivery.get("text", ""))]
         if failure := delivery.get("tool_delivery_failure"):

@@ -18,7 +18,18 @@ import uuid
 
 import psutil
 
-from zhenxun.services.ai.core.exceptions import RunInterrupted
+from zhenxun.services.ai.core.exceptions import (
+    AuthenticationException,
+    QuotaExceededException,
+    RateLimitException,
+    RunInterrupted,
+)
+from zhenxun.services.ai.llm.health import (
+    effective_provider,
+    health_manager,
+    key_id,
+    scope_id,
+)
 from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
 from zhenxun.services.ai.run.dsh_session import (
     PERMISSION_PRESETS,
@@ -81,13 +92,39 @@ def sdk_api_base(base_url: str) -> str:
     return cleaned or SDK_API_BASE
 
 
-def eligible_providers():
+def _sdk_provider(provider):
+    """按宿主实际使用的 Anthropic 接口结算，不复用普通 API 的健康记录。"""
+    target = effective_provider(provider)
+    target.protocol = "anthropic"
+    target.base_url = sdk_api_base(provider.base_url)
+    return target
+
+
+def _worker_key(provider, data, worker):
+    """匹配本次宿主启动的凭据证明，原始密钥仅用于内部健康结算。"""
+    if not provider or sdk_api_base(provider.base_url) != worker.get("api_base"):
+        return None
+    for key in provider.api_keys:
+        proof = hmac.digest(
+            hashlib.sha256(key.encode()).digest(), data["boot"].encode(), "sha256"
+        ).hex()
+        if hmac.compare_digest(proof, worker.get("credential_proof", "")):
+            return key
+    return None
+
+
+def sdk_route_id(name: str, base_url: str) -> str:
+    """按服务商和 SDK 实际接口标识会话来源。"""
+    return hashlib.sha256(f"{name}\0{sdk_api_base(base_url)}".encode()).hexdigest()
+
+
+def eligible_providers(providers=None):
     """返回可供独立 SDK 使用的模型提供商，官方 DeepSeek 排在前面。"""
     from zhenxun.services.ai.llm.manager import get_configured_providers
 
     official = []
     custom = []
-    for provider in get_configured_providers():
+    for provider in get_configured_providers() if providers is None else providers:
         try:
             address = urlsplit(provider.base_url)
         except ValueError:
@@ -105,12 +142,30 @@ def eligible_providers():
     return [*official, *custom]
 
 
+def _route_label(provider, base, generation):
+    """仅展示配置别名、主机名和绑定凭据的进程代次，不展示地址路径或密钥摘要。"""
+    host = urlsplit(base).hostname or ""
+    sensitive = re.compile(r"(?i)sk[-_]|bearer |(?:token|secret)[-_]")
+    return {
+        "provider": provider
+        if re.fullmatch(r"[\w. ()-]{1,80}", provider) and not sensitive.search(provider)
+        else "",
+        "host": host
+        if re.fullmatch(r"[\w.:-]{1,253}", host) and not sensitive.search(host)
+        else "",
+        "generation": generation[:10],
+    }
+
+
 class SdkClient:
     closing = False
     _epoch = 0
     _drains: ClassVar[dict[tuple, asyncio.Task]] = {}
     _launches: ClassVar[dict[Path, asyncio.Task]] = {}
     _owned: ClassVar[dict[Path, tuple[str, int, float]]] = {}
+    # 只保留两种模式的线路与密钥摘要，不随普通 API 轮询重启 SDK。
+    _preferred: ClassVar[dict[str, tuple[str, str]]] = {}
+    _probes: ClassVar[dict[str, dict]] = {}
     _starting = asyncio.Lock()
     _sandbox: tuple[float, dict] | None = None
 
@@ -119,6 +174,11 @@ class SdkClient:
         self.run_id = None
         self.generation = None
         self.message_id = None
+        self.route_id = ""
+        self._provider = None
+        self._key_id = ""
+        self._default_model = ""
+        self.enabled_models: list[str] = []
         self.context = None
         self.closed = False
 
@@ -272,17 +332,16 @@ class SdkClient:
                         await writer.wait_closed()
         raise RunInterrupted("SDK 宿主通信中断") from last_exc
 
-    @classmethod
-    def credentials(cls, settings) -> dict:
-        """从已配置的提供商取密钥与接口地址，支持官方 DeepSeek 与自定义兼容代理。"""
-        from zhenxun.services.ai.llm.manager import get_profile
-
-        from .dsh_install import sdk_installer
-        from .dsh_sdk_host import SDK_API_BASE, VISION_ALIAS
-
+    @staticmethod
+    def _select_provider(settings, providers=None):
+        """选择已授权的 SDK 服务商，不因密钥不可用而向其他服务商转发。"""
         eligible = [
             p
-            for p in eligible_providers()
+            for p in (
+                eligible_providers()
+                if providers is None
+                else eligible_providers(providers)
+            )
             if not settings.sdk_provider or p.name == settings.sdk_provider
         ]
         if not settings.sdk_provider and len(eligible) > 1:
@@ -295,7 +354,17 @@ class SdkClient:
                 eligible = official
         if len(eligible) != 1:
             raise DshUnavailable("请在「DSH 设置」中选择一个已配置的模型服务商。")
-        provider = eligible[0]
+        return eligible[0]
+
+    @classmethod
+    def credentials(cls, settings, *, mode="chat", provider=None) -> dict:
+        """在已选择的服务商内优先沿用健康密钥。"""
+        from zhenxun.services.ai.llm.manager import get_profile
+
+        from .dsh_install import sdk_installer
+        from .dsh_sdk_host import SDK_API_BASE, VISION_ALIAS
+
+        provider = provider or cls._select_provider(settings)
         models = [m.name for m in provider.models if m.enabled]
         model = settings.sdk_model or (models[0] if models else "")
         if not model or model not in models:
@@ -311,9 +380,22 @@ class SdkClient:
                 "（不会自动退回桌面端）。"
             )
         api_base = sdk_api_base(provider.base_url)
+        route_id = sdk_route_id(provider.name, provider.base_url)
+        target = _sdk_provider(provider)
+        available = health_manager.available_keys(target, set())
+        if not available:
+            if health_manager.key_recovery_time(target) is not None:
+                raise DshUnavailable("SDK 服务商密钥均在冷却中，请稍后再试。")
+            raise DshUnavailable("SDK 服务商没有可用密钥，请检查密钥或重新测试。")
+        preferred = cls._preferred.get(mode)
+        api_key = next(
+            (k for k in available if (route_id, key_id(k)) == preferred), available[0]
+        )
         return {
+            "route_id": route_id,
+            "enabled_models": models,
             "bin": str(Path(executable).expanduser().resolve()),
-            "api_key": provider.api_keys[0],
+            "api_key": api_key,
             "api_base": api_base,
             "vision_alias": api_base == SDK_API_BASE
             and any(
@@ -359,15 +441,28 @@ class SdkClient:
                     continue
                 home = Path(home_raw).expanduser().resolve()
                 proc = psutil.Process(spawn[0])
-                if (
+                if not (
                     proc.is_running()
                     and same_birth(proc, spawn[1])
                     and registered_sdk_host(proc, boot=boot, home=home)
                 ):
-                    cls._owned[home] = (boot, proc.pid, proc.create_time())
-                    recovered += 1
-                else:
                     path.unlink(missing_ok=True)
+                    continue
+                # Windows venv 的 spawn 可能是启动器，交接必须等实际宿主退出。
+                endpoint = home / "zhenxun-control" / "host.json"
+                with contextlib.suppress(OSError, ValueError, psutil.Error):
+                    info = json.loads(endpoint.read_text("utf8"))
+                    if not isinstance(info, dict) or info.get("boot") != boot:
+                        continue
+                    pid = info.get("pid")
+                    if type(pid) is not int or pid <= 0:
+                        continue
+                    if pid != proc.pid:
+                        proc = psutil.Process(pid)
+                        if not registered_sdk_host(proc, boot=boot, home=home):
+                            continue
+                    cls._owned[home] = (boot, pid, proc.create_time())
+                    recovered += 1
             except (psutil.NoSuchProcess, ValueError, KeyError):
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
@@ -581,7 +676,9 @@ class SdkClient:
         async with cls._starting:
             if closed():
                 raise DshUnavailable("Bot 正在关闭，未接纳新运行。")
-            parameters = cls.credentials(settings)
+            provider = cls._select_provider(settings)
+            parameters = cls.credentials(settings, mode=mode, provider=provider)
+            target = _sdk_provider(provider)
             if mode != "chat":
                 parameters.pop("vision_alias", None)
             try:
@@ -645,6 +742,11 @@ class SdkClient:
                     raise DshUnavailable("新宿主能力仍不兼容，已停止交接。")
             if client.project_owned:
                 cls._owned[client.home] = client.identity
+            client.route_id = parameters.pop("route_id")
+            client._provider = target
+            client._key_id = key_id(parameters["api_key"])
+            client._default_model = parameters["model"]
+            client.enabled_models = parameters.pop("enabled_models")
             if closed():
                 raise DshUnavailable("Bot 正在关闭，未启动执行端。")
             if not client.project_owned:
@@ -665,6 +767,7 @@ class SdkClient:
             if closed():
                 raise DshUnavailable("SDK 请求所属的运行周期已结束。")
             client.generation = started["workers"][mode]["generation"]
+            cls._preferred[mode] = (client.route_id, client._key_id)
             return client
 
     @classmethod
@@ -686,6 +789,8 @@ class SdkClient:
             if result.get("stopping") is not True:
                 return "因忙保留"
             await asyncio.to_thread(process.wait, timeout=remaining_timeout(4))
+            if cls._owned.get(home) == identity:
+                cls._owned.pop(home)
             return "已退出"
 
         async def settle(home, identity):
@@ -732,6 +837,114 @@ class SdkClient:
         return status.get("connection_revision") != SDK_CONNECTION_REVISION
 
     @classmethod
+    def model_routes(cls, settings, data) -> dict:
+        """用宿主本次启动的凭据证明核对实际线路，旧探测结果不跨路由复用。"""
+        if cls.needs_restart(data):
+            return {}
+        try:
+            provider = cls._select_provider(settings)
+        except DshUnavailable:
+            provider = None
+        routes = {}
+        for mode, worker in data["workers"].items():
+            if not worker.get("ready") or mode not in {"chat", "agent"}:
+                continue
+            base = worker.get("api_base") or ""
+            model = worker.get("default_model")
+            generation = worker["generation"]
+            matches = bool(_worker_key(provider, data, worker))
+            row = routes[mode] = _route_label(
+                provider.name if matches else "", base, generation
+            )
+            row["model"] = model
+            if not matches or not provider or data.get("draining"):
+                continue
+            models = [m.name for m in provider.models if m.enabled]
+            if (
+                model not in models
+                or model != (settings.sdk_model or models[0])
+                or worker.get("thinking") != settings.sdk_thinking
+            ):
+                continue
+            identity = (
+                mode,
+                generation,
+                provider.name,
+                base,
+                model,
+                settings.sdk_thinking,
+            )
+            row["revision"] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            recent = cls._probes.get(mode)
+            if recent and recent["revision"] == row["revision"]:
+                row["probe"] = recent
+        return routes
+
+    @classmethod
+    async def probe_model(cls, settings, mode, revision) -> dict:
+        """只测试确认过的运行端，不拉起、重配或切换宿主，不重试付费请求。"""
+        from .dsh_sdk_host import PROBE_CONTROL_TIMEOUT
+
+        client = await cls.open(settings, mode)
+        data = await client.call("status", {"inspect_routes": True})
+        route = cls.model_routes(settings, data).get(mode)
+        if not route or route.get("revision") != revision:
+            raise DshUnavailable("SDK 执行端或配置已变化，请刷新后确认。")
+        worker = data["workers"][mode]
+        target = _sdk_provider(cls._select_provider(settings))
+        key = _worker_key(target, data, worker)
+        if not key:
+            raise DshUnavailable("SDK 密钥已变化，请刷新后确认。")
+        client.generation = worker["generation"]
+        cls._probes.pop(mode, None)
+        started = time.monotonic()
+        raw = await client.call(
+            "probe_model",
+            {"model": route["model"], "thinking": settings.sdk_thinking},
+            timeout=PROBE_CONTROL_TIMEOUT + 5,
+        )
+        counts = {"model": 0, "stream": 1, "tool": 1, "return": 2, "done": 2}
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get("requests")) is not int
+            or raw["requests"] != counts.get(raw.get("stage"))
+            or (raw["stage"] == "done") != (raw.get("code") == "OK")
+        ):
+            raise DshUnavailable("探测收据不完整。")
+        result = {
+            "revision": revision,
+            "checked_at": int(time.time()),
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+            "requests": raw["requests"],
+            "stage": raw["stage"],
+            "code": raw.get("code")
+            if raw.get("code")
+            in {
+                "AUTH",
+                "SERVER",
+                "RATE_LIMIT",
+                "TRANSPORT",
+                "TIMEOUT",
+                "STREAM_CLOSED",
+                "MODEL_MISMATCH",
+                "NO_ADAPTER",
+                "NO_TOOL_CALL",
+                "UNVERIFIED",
+                "EMPTY_RESPONSE",
+                "OK",
+            }
+            else "UNKNOWN",
+        }
+        status = raw.get("status")
+        if type(status) is int and 100 <= status <= 599:
+            result["status"] = status
+        if result["code"] == "OK":
+            health_manager.record_key_success(target, key)
+            health_manager.record_route_success(scope_id(target, route["model"]))
+        cls._probes[mode] = result
+        return result
+
+    @classmethod
     async def status(cls, settings):
         from zhenxun.services.ai.llm.api import text_media_capabilities
 
@@ -767,8 +980,9 @@ class SdkClient:
         }
         try:
             client = await cls.open(settings)
-            data = await client.call("status")
+            data = await client.call("status", {"inspect_routes": True})
             workers = data["workers"]
+            result["model_routes"] = cls.model_routes(settings, data)
             target = (
                 Path(sdk_installer.executable(settings.sdk_bin)).expanduser().resolve()
             )
@@ -908,9 +1122,10 @@ class SdkClient:
 
     @classmethod
     async def start_turn(cls, context, binding, settings, approve, ask):
-        from .dsh import ROTATE_QUARANTINES, DshRuntime, _Turn
+        from .dsh import DshRuntime, _Turn
         from .dsh_control import DshControl, Foreground
 
+        DshControl.check_continuity(binding)
         home = str(cls.home_for(settings))
         if binding.get("sdk_home") not in {None, home}:
             raise DshUnavailable("SDK 数据目录已变化，未操作原会话。")
@@ -926,9 +1141,20 @@ class SdkClient:
         if activity is Foreground.BUSY:
             raise DshUnavailable("此 SDK 会话仍在运行，请等待或显式停止。")
         reason = None
-        quarantine = binding.get("quarantined")
-        if not agent and quarantine in ROTATE_QUARANTINES:
-            reason = quarantine
+        route_changed = binding.get("sdk_route") != client.route_id
+        info = context.run.operations.setdefault("dsh", {})
+        if client._provider and client.generation:
+            info["route"] = _route_label(
+                client._provider.name,
+                sdk_api_base(client._provider.base_url),
+                client.generation,
+            )
+            if binding["created"] and route_changed:
+                info["route_change"] = (
+                    "provider_changed" if binding.get("sdk_route") else "source_unknown"
+                )
+        if settings.sdk_new_on_switch and binding["created"] and route_changed:
+            reason = "provider_changed"
 
         def check_history(history, expected):
             if history == "unsupported":
@@ -939,7 +1165,11 @@ class SdkClient:
                 raise DshUnavailable(
                     "SDK 会话需要迁移，已保留原绑定。请使用兼容版本完成迁移后重试。"
                 )
-            if history not in (expected, "missing", "unreadable"):
+            if history == "unreadable":
+                raise DshUnavailable(
+                    "SDK 历史暂不可读，已保留原会话。请检查存档及 SDK 版本后重试。"
+                )
+            if history not in (expected, "missing"):
                 raise DshUnavailable("SDK 未确认历史状态，已保留原绑定。")
 
         if not reason and binding["created"]:
@@ -949,6 +1179,7 @@ class SdkClient:
                     "session_id": binding["remote_id"],
                     "search": context.state.get("_dsh_search_source") == "native",
                     "unloaded": activity is Foreground.UNLOADED,
+                    "enabled_models": client.enabled_models,
                 },
             )
             if (
@@ -958,9 +1189,25 @@ class SdkClient:
                 raise DshUnavailable("SDK 返回的会话恢复信息不匹配，未继续执行。")
             history = receipt.get("history")
             check_history(history, "ready")
-            if history != "ready":
-                reason = history
-        elif activity is Foreground.UNLOADED:
+            if history == "missing":
+                if activity is not Foreground.UNLOADED:
+                    raise DshUnavailable("SDK 已加载会话与历史状态不一致，未更换会话。")
+                DshControl.check_missing(binding, client)
+                reason = "missing"
+            else:
+                model = receipt.get("model")
+                if (
+                    not isinstance(model, dict)
+                    or model.get("model") not in client.enabled_models
+                ):
+                    raise DshUnavailable("SDK 未确认可用的会话模型，未提交问题。")
+                if route_changed or model != binding.get("model"):
+                    turn.stage(context_limits=None)
+                previous = (binding.get("model") or {}).get("model")
+                if previous and previous != model["model"]:
+                    info["model_changed"] = True
+                DshRuntime.record_selection(turn, model)
+        elif activity is Foreground.UNLOADED and reason != "provider_changed":
             history_state = await client.call(
                 "control",
                 {
@@ -975,10 +1222,10 @@ class SdkClient:
                 raise DshUnavailable("SDK 历史状态回执不匹配，已保留原绑定。")
             history = history_state.get("history")
             check_history(history, "readable")
-            if not reason and history != "missing":
-                reason = "partial_create"
+            if history != "missing":
+                raise DshUnavailable("预留标识已有会话，未覆盖或另建会话。")
         elif not reason:
-            reason = "partial_create"
+            raise DshUnavailable("原会话创建结果待核验，未覆盖或另建会话。")
         if reason:
             if binding["created"] and not binding.get("sdk_home"):
                 raise DshUnavailable("无法确认原 SDK 数据目录，未自动更换。")
@@ -986,13 +1233,23 @@ class SdkClient:
             context.run.operations.setdefault("dsh", {})["recovered"] = reason
         elif activity is Foreground.IDLE:
             turn.note_pressure(state.get("pressure"))
-        if not reason and (
-            binding.get("inflight") or binding.get("unresolved_run") or quarantine
-        ):
-            await turn.update_binding(
-                inflight=None, unresolved_run=None, quarantined=None
-            )
         changes = {}
+        if settings.sdk_new_on_switch and (
+            route_changed or not binding.get("sdk_scope")
+        ):
+            # 预留不等于已确认来源。取消后仍须隔离，直到首条输入确认。
+            changes.update(sdk_isolated=True, sdk_scope=None)
+            if route_changed:
+                changes.update(
+                    delivery_note=None,
+                    delivery_issue=None,
+                    delivery_receipt=None,
+                    context_limits=None,
+                )
+        if not binding["created"]:
+            model = binding.get("model")
+            if model and model.get("model") not in client.enabled_models:
+                changes.update(model=None, context_limits=None)
         if agent and binding["created"]:
             preset = await cls.align_permission(client, binding, settings)
             changes["remote_permission"] = preset
@@ -1033,16 +1290,80 @@ class SdkClient:
             raise DshUnavailable("SDK 未确认 Agent 权限切换，未提交问题。")
         return preset
 
+    def _record_key_result(self, turn, outcome, event):
+        """只按当前轮的模型结果更新密钥；工具、宿主和本地取消不计入。"""
+        from zhenxun.services.ai.config.manager import get_llm_config
+
+        provider = self._provider
+        if provider is None:
+            return
+        key = next((k for k in provider.api_keys if key_id(k) == self._key_id), None)
+        if not key:
+            return
+        if outcome == "completed" and turn.responses:
+            health_manager.record_key_success(provider, key)
+            return
+        if outcome != "error":
+            return
+        info = turn.context.run.operations.get("dsh", {}).get("model_error") or {}
+        status, hint = info.get("status"), info.get("hint")
+        if status == 402 or hint == "insufficient_quota":
+            error = QuotaExceededException
+        elif status == 429 or info.get("code") == "RATE_LIMIT":
+            error = RateLimitException
+        elif status == 401 or (
+            info.get("code") == "AUTH" and hint in {"invalid_key", "expired_key"}
+        ):
+            error = AuthenticationException
+        else:
+            return
+        settings = get_llm_config().client_settings
+        details = {"hint": hint, "status_code": status}
+        upstream = event["data"]["reason"].get("error")
+        if isinstance(upstream, dict):
+            delay = upstream.get("providerRetryAfterMs")
+            if type(delay) in (int, float) and 0 < delay < float("inf"):
+                details["retry_after"] = delay / 1000
+        health_manager.record_key_failure(
+            provider,
+            key,
+            error("SDK", details=details),
+            {"rate": settings.rate_limit_cooldown, "quota": settings.quota_cooldown},
+        )
+        # 未开启熔断的密钥仍可用，但下一轮有其他可用密钥时先尝试它们。
+        if self._preferred.get(self.mode) == (self.route_id, self._key_id):
+            available = health_manager.available_keys(provider, set())
+            if available:
+                index = available.index(key) + 1 if key in available else 0
+                other = available[index % len(available)]
+                self._preferred[self.mode] = (self.route_id, key_id(other))
+
+    def check_target(self, settings, binding):
+        """宿主代次不随 AI 配置热更新变化，提交和重试时复核实际授权。"""
+        provider = self._select_provider(settings)
+        model = (binding.get("model") or {}).get("model") or self._default_model
+        if (
+            sdk_route_id(provider.name, provider.base_url) != self.route_id
+            or not any(m.enabled and m.name == model for m in provider.models)
+            or not any(key_id(key) == self._key_id for key in provider.api_keys)
+        ):
+            raise DshUnavailable("SDK 线路、模型或密钥已变更，已停止本轮，请重新提问。")
+
     async def prompt(self, turn, content):
         from .dsh import DshRuntime
         from .dsh_tools import bridge_lease
 
+        diagnostics = turn.context.run.operations.setdefault("dsh", {})
+        diagnostics.pop("result", None)
         if any(block.get("type") not in {"text", "image"} for block in content):
             raise DshUnavailable("SDK 不支持本次输入的附件类型。")
         ids = {"run_id": self.run_id, "session_id": turn.binding["remote_id"]}
         reservation = await self.call("reserve", ids)
         if not isinstance(reservation, dict) or reservation.get("reserved") is not True:
             raise DshUnavailable("SDK 未接纳本轮输入。")
+        check = turn.context.state.get("_dsh_authorization_check")
+        if check and await check() != turn.binding["mode"]:
+            raise DshUnavailable("SDK 提交前授权已变化，未发送输入。")
         await turn.mark_submission("unknown")
         receipt = await self.call(
             "prompt",
@@ -1051,7 +1372,7 @@ class SdkClient:
                 "session_id": turn.binding["remote_id"],
                 "inherited": turn.binding["created"],
                 "content": content,
-                "bridge": bridge_lease(turn),
+                "bridge": bridge_lease(turn, retry_only=turn.text_only),
                 "model": turn.binding.get("model")
                 if not turn.binding.get("created") and not turn.binding.get("inherited")
                 else None,
@@ -1072,9 +1393,7 @@ class SdkClient:
         ):
             raise RunInterrupted("未能确认 SDK 是否已收到输入，为避免重复执行未重发")
         self.message_id = receipt["message_id"]
-        await turn.mark_submission("accepted")
-        if not turn.binding["created"]:
-            await turn.update_binding(created=True)
+        await turn.mark_submission("accepted", sdk_route=self.route_id)
         cursor = receipt["cursor"]
         answered = set()
         while True:
@@ -1103,6 +1422,12 @@ class SdkClient:
                 event = params.get("event") or {}
                 outcome = DshRuntime.consume(turn, event, message_id=self.message_id)
                 if outcome is not None:
+                    diagnostics["result"] = (
+                        outcome
+                        if outcome in ("completed", "error", "cancelled")
+                        else "unknown"
+                    )
+                    self._record_key_result(turn, outcome, event)
                     return turn.finish(outcome)
 
     async def answer(self, turn, question):

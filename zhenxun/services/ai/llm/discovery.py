@@ -8,12 +8,19 @@
 import time
 from typing import Any
 
+import httpx
+
 from zhenxun.configs.path_config import DATA_PATH
 from zhenxun.services.ai.config import ProviderConfig
-from zhenxun.services.ai.core.exceptions import ResponseParseException
+from zhenxun.services.ai.core.exceptions import (
+    ConfigurationException,
+    ResponseParseException,
+    UpstreamServerException,
+)
 from zhenxun.services.ai.core.models import REASONING_LEVELS
 
 from .client import auth_headers, get_http_client, join_url, map_http_error
+from .health import scope_id
 from .profile import load_json_file, parse_modalities, save_json_file
 
 SNAPSHOT_FILE = DATA_PATH / "ai" / "model_snapshots.json"
@@ -188,7 +195,8 @@ async def _get_pages(
     provider: ProviderConfig, protocol: str, api_key: str
 ) -> list[dict[str, Any]]:
     client = get_http_client(provider)
-    headers = {**auth_headers(protocol, api_key), **provider.headers}
+    headers = httpx.Headers(provider.headers)
+    headers.update(auth_headers(protocol, api_key))
     path = "/v1/models" if protocol == "anthropic" else "/models"
     url = join_url(provider.base_url, path)
     params: dict[str, Any] = (
@@ -203,15 +211,19 @@ async def _get_pages(
         response = await client.request(
             "GET", url, headers=headers, params=params, timeout=provider.timeout
         )
-        if response.status_code >= 400:
-            raise map_http_error(response, provider.name)
+        if response.status_code >= 300:
+            raise map_http_error(response, scope_id(provider))
         try:
             body = response.json()
-        except ValueError as e:
-            raise ResponseParseException("模型列表响应不是有效的 JSON") from e
+        except ValueError:
+            raise ResponseParseException("模型列表响应不是有效的 JSON") from None
         if not isinstance(body, dict):
             raise ResponseParseException("模型列表响应格式无效")
-        page = body.get("models" if protocol == "gemini" else "data") or []
+        if body.get("error"):
+            raise UpstreamServerException("模型列表接口返回业务错误")
+        page = body.get("models" if protocol == "gemini" else "data")
+        if not isinstance(page, list):
+            raise ResponseParseException("模型列表响应格式无效")
         items.extend(item for item in page if isinstance(item, dict))
         if protocol == "gemini" and body.get("nextPageToken"):
             params["pageToken"] = body["nextPageToken"]
@@ -230,12 +242,14 @@ async def discover_models(
     参数:
         provider: 提供商配置
         api_key: 使用的密钥
-        protocol: 查询使用的协议，为空时使用提供商协议
+        protocol: 指定时必须与已确认的目标协议一致
 
     返回:
         dict[str, dict[str, Any]]: 模型名称 -> 能力字段 (只含接口给出的字段)
     """
-    protocol = protocol or provider.protocol
+    if protocol and protocol != provider.protocol:
+        raise ConfigurationException("模型发现协议与已确认的目标不一致。")
+    protocol = provider.protocol
     result: dict[str, dict[str, Any]] = {}
     for item in await _get_pages(provider, protocol, api_key):
         if protocol == "gemini":

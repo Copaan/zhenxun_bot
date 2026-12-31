@@ -176,6 +176,7 @@ async def wait_worker_ready(
     scheme: str = "http",
     require_warmup: bool = False,
     require_healthy: bool = False,
+    expected_restore: str | None = None,
 ) -> bool:
     """等待 worker 进入业务可用状态
 
@@ -185,9 +186,10 @@ async def wait_worker_ready(
         scheme: worker 协议
         require_warmup: 是否等待 warmup 阶段结束
         require_healthy: 是否要求各启动阶段均已完成，单个插件加载失败不影响
+        expected_restore: 仅本体更新核验时允许的原有迁移维护模式
 
     返回:
-        bool: 是否就绪；进入管理模式、退出或超时时为 False
+        bool: 业务就绪或已核实的预期维护模式，退出或超时时为 False
     """
     # 事务验证还需等待插件初始化和 warmup，普通入口就绪探测不变。
     deadline = time.monotonic() + WORKER_READY_TIMEOUT + (60 if require_warmup else 0)
@@ -202,7 +204,27 @@ async def wait_worker_ready(
             "management_only",
             "setup_only",
         }:
-            return False
+            mode = status["operating_mode"]
+            if not bound or expected_restore != mode:
+                return False
+            if status.get("state") == "starting":
+                # HTTP 已监听但 server_bound 通知可能尚未到达。
+                await asyncio.sleep(WORKER_READY_POLL_INTERVAL)
+                continue
+            stages = status.get("stages") or {}
+            if stages.get("management", {}).get("state") != "completed":
+                return False
+            runtime = stages.get("runtime", {})
+            if mode == "setup_only":
+                return (
+                    status.get("state") == "management_ready"
+                    and runtime.get("state") == "skipped"
+                )
+            return (
+                status.get("state") == "failed"
+                and runtime.get("state") == "failed"
+                and runtime.get("error_code") == "migration_recovery_required"
+            )
         if bound and status_is_ready(status, require_warmup=require_warmup):
             if require_healthy:
                 stages = status.get("stages") or {}

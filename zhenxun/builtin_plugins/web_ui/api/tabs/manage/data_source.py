@@ -308,6 +308,8 @@ class ApiDataSource:
         return GroupDetail(
             group_id=group_id,
             bot_id=storage_bot_id,
+            platform_scope=policy["platform_scope"],
+            channel_id=policy["channel_id"],
             ava_url=GROUP_AVA_URL.format(group_id, group_id),
             name=group.group_name,
             member_count=group.member_count,

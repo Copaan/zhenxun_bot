@@ -1,6 +1,29 @@
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from zhenxun.utils.enum import BlockType
+
+
+class GlobalSelection(BaseModel):
+    modules: list[str] = Field(min_length=1, max_length=256)
+    expected_revision: str = Field(min_length=64, max_length=64)
+
+
+class PluginRangeUpdate(GlobalSelection):
+    block_type: BlockType | None
+    set_range: bool = False
+
+
+class GlobalToggle(GlobalSelection):
+    target: Literal["tasks", "task_defaults", "plugin_defaults"]
+    enabled: bool
+
+
+class TaskDefaultUpdate(BaseModel):
+    module: str = Field(min_length=1, max_length=255)
+    default_status: bool
+    expected_revision: str = Field(min_length=64, max_length=64)
 
 
 class AccountPolicyUpdate(BaseModel):
@@ -13,6 +36,24 @@ class GroupPolicyUpdate(AccountPolicyUpdate):
     forced_plugins: list[str] | None = None
     forced_tasks: list[str] | None = None
     touched_tasks: list[str] | None = None
+
+
+class FeatureGroupTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    platform_scope: str = Field(min_length=1, max_length=32)
+    group_id: str = Field(min_length=1, max_length=191)
+    channel_id: str = Field(max_length=191)
+    expected_revision: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class FeatureGroupsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["plugins", "tasks"]
+    module: str = Field(min_length=1, max_length=255)
+    enabled: StrictBool
+    targets: list[FeatureGroupTarget] = Field(min_length=1, max_length=32)
 
 
 class PolicyCreate(BaseModel):
@@ -36,6 +77,9 @@ class PolicyUpdate(BaseModel):
 
 class PolicyBindingUpdate(BaseModel):
     policy_id: int = Field(gt=0)
+    expected_policy_revision: str | None = Field(
+        default=None, min_length=64, max_length=64
+    )
     bot_ids: list[str] = Field(min_length=1)
     expected_revisions: dict[str, str]
 
@@ -63,6 +107,7 @@ class AccountPolicyImport(AccountPolicyUpdate):
 
 class TemplatePolicyImport(PolicyUpdate):
     id: int
+    bound_bot_ids: list[str] | None = None
 
 
 class GlobalFeatureImport(BaseModel):
@@ -83,8 +128,8 @@ class GlobalTaskPolicyImport(BaseModel):
 
 class PolicyDocument(BaseModel):
     version: int = Field(default=1, ge=1, le=1)
-    scopes: list[ScopedPolicyImport] = Field(default_factory=list, max_length=256)
-    accounts: list[AccountPolicyImport] = Field(default_factory=list, max_length=256)
-    policies: list[TemplatePolicyImport] = Field(default_factory=list, max_length=256)
+    scopes: list[ScopedPolicyImport] = Field(default_factory=list)
+    accounts: list[AccountPolicyImport] = Field(default_factory=list)
+    policies: list[TemplatePolicyImport] = Field(default_factory=list)
     global_policy: GlobalPolicyImport | None = None
     global_tasks: GlobalTaskPolicyImport | None = None

@@ -222,12 +222,14 @@ async def build_speech(route, request: SpeechRequest) -> HttpCall:
     return HttpCall("/audio/speech", json=deep_merge(body, config.params), raw=True)
 
 
-def _minimax_error(payload: dict[str, Any], route) -> Exception | None:
+def _minimax_error(payload: dict[str, Any]) -> Exception | None:
     base = payload.get("base_resp") or {}
     code = base.get("status_code", 0)
     if not code:
         return None
-    message = f"[{route.name}] MiniMax 语音合成失败 ({code}): {base.get('status_msg')}"
+    message = "MiniMax 语音合成失败"
+    if type(code) is int:
+        message += f" ({code})"
     if code in (1004, 2049):
         return AuthenticationException(message)
     if code == 1008:
@@ -249,7 +251,7 @@ def parse_speech(route, request: SpeechRequest, payload: Any) -> AudioResponse:
     api = route.preset.get("tts_api")
     try:
         if api == "minimax_t2a":
-            if error := _minimax_error(payload, route):
+            if error := _minimax_error(payload):
                 raise error
             extra = payload.get("extra_info") or {}
             return AudioResponse(
@@ -266,11 +268,8 @@ def parse_speech(route, request: SpeechRequest, payload: Any) -> AudioResponse:
             usage=_usage(payload),
             model_name=route.name,
         )
-    except (KeyError, IndexError, TypeError, ValueError) as e:
-        raise ResponseParseException(
-            f"[{route.name}] 无法解析语音数据: {e}",
-            details={"response": str(payload)[:500]},
-        ) from e
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise ResponseParseException("无法解析语音数据") from None
 
 
 def _image_size(config: GenerationConfig) -> str | None:
@@ -356,10 +355,8 @@ def parse_image(route, request: ImageRequest, payload: dict[str, Any]):
             if item.get("b64_json") or item.get("url")
         ]
     if not any(isinstance(p, ImagePart) for p in parts):
-        text = "".join(p.text for p in parts if isinstance(p, TextPart))
         raise NoImageException(
-            f"[{route.name}] 响应中没有图片: {text[:200]}",
-            details={"response": str(payload)[:500]},
+            f"[{route.name}] 响应中没有图片",
         )
     return ImageResponse(content_parts=parts, raw_response=payload)
 
@@ -390,7 +387,6 @@ def parse_transcription(
     if not isinstance(text, str):
         raise ResponseParseException(
             f"[{route.name}] 无法解析语音识别结果",
-            details={"response": str(payload)[:500]},
         )
     return TranscriptionResponse(
         text=text.strip(),

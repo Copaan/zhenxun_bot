@@ -27,6 +27,7 @@ from ._store import (
     find_provider,
     load_config,
     persist,
+    prepare_change,
     provider_index,
     read_config,
     reference_issues,
@@ -73,12 +74,14 @@ class SectionUpdate(BaseModel):
 
 
 class RoutingValidationRequest(BaseModel):
+    group_renames: dict[str, str] = Field(default_factory=dict)
     value: Any
     default_models: dict[str, Any] | None = None
     expected_revision: str | None = None
 
 
 class RoutingUpdate(BaseModel):
+    group_renames: dict[str, str] = Field(default_factory=dict)
     expected_revision: str = Field(min_length=64, max_length=64)
     model_groups: Any
     default_models: dict[str, Any]
@@ -88,41 +91,8 @@ class ReferenceRepairRequest(BaseModel):
     expected_revision: str = Field(min_length=64, max_length=64)
 
 
-def _rename_references(
-    ai: dict[str, Any],
-    provider: str,
-    new_provider: str,
-    model_renames: dict[str, str] | None = None,
-) -> None:
-    """把默认模型与路由组中指向该服务商的引用改为新的服务商名和模型名
-
-    参数:
-        ai: AI 配置
-        provider: 原服务商名称
-        new_provider: 新服务商名称
-        model_renames: 原模型名到新模型名的映射
-    """
-    renames = model_renames or {}
-    if provider == new_provider and not renames:
-        return
-    prefix = f"{provider}/"
-
-    def rename(target: Any) -> Any:
-        if not isinstance(target, str) or not target.startswith(prefix):
-            return target
-        model = target[len(prefix) :]
-        return f"{new_provider}/{renames.get(model, model)}"
-
-    defaults = ai_get(ai, "default_models", {})
-    if isinstance(defaults, dict):
-        for task, target in defaults.items():
-            defaults[task] = rename(target)
-
-    groups = ai_get(ai, "MODEL_GROUPS", {})
-    if isinstance(groups, dict):
-        for group, targets in groups.items():
-            if isinstance(targets, list):
-                groups[group] = [rename(target) for target in targets]
+class ProviderPreview(ReferenceRepairRequest):
+    update: ProviderSettingsUpdate | None = None
 
 
 def _model_renames(
@@ -141,16 +111,20 @@ def _model_renames(
         dict[str, str]: 有效的改名映射
     """
     saved = {
-        str(item.get("name"))
+        item if isinstance(item, str) else str(item.get("name"))
         for item in provider.get("models") or []
-        if isinstance(item, dict) and item.get("name")
     }
     submitted = {str(model.get("name", "")) for model in models}
-    return {
+    result = {
         old: new
         for old, new in (renames or {}).items()
         if old != new and old in saved and old not in submitted and new in submitted
     }
+    if len(set(result.values())) != len(result) or saved.intersection(result.values()):
+        raise configuration_error(
+            "ambiguous_model_rename", "模型改名目标不唯一，请分开保存。"
+        )
+    return result
 
 
 def _merge_models(
@@ -338,8 +312,43 @@ async def create_provider(payload: ProviderSettingsUpdate) -> Result:
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
         await apply_response(config, revision, operation),
-        info="AI 服务商已保存并热加载。",
+        info="AI 服务商已保存。",
     )
+
+
+def _provider_change(provider_name, payload):
+    def mutate(ai):
+        index, provider = find_provider(ai, provider_name)
+        if payload is None:
+            ai_get(ai, "PROVIDERS").pop(index)
+            return
+        _check_provider_name(ai, payload.name, index)
+        fields = _provider_fields(payload)
+        renames = (
+            {}
+            if payload.models is None
+            else _model_renames(provider, payload.models, payload.model_renames)
+        )
+        original = provider["name"]
+        _set_fields(provider, fields)
+        if payload.models is not None:
+            provider["models"] = _merge_models(provider, payload.models, renames)
+        return {"old_name": original, "new_name": fields["name"], "models": renames}
+
+    return mutate
+
+
+@router.post(
+    "/providers/{provider_name}/references",
+    dependencies=[authentication()],
+    response_model=Result,
+)
+async def preview_provider(provider_name: str, payload: ProviderPreview) -> Result:
+    """只预览当前草稿的改名、删除或停用影响，不返回凭据或配置正文。"""
+    _, _, plan = await prepare_change(
+        payload.expected_revision, _provider_change(provider_name, payload.update)
+    )
+    return Result.ok({"changes": plan.changes, "issues": plan.issues})
 
 
 @router.put(
@@ -351,24 +360,12 @@ async def create_provider(payload: ProviderSettingsUpdate) -> Result:
 async def update_provider(
     provider_name: str, payload: ProviderSettingsUpdate
 ) -> Result:
-    def mutate(ai: dict[str, Any]) -> None:
-        index, provider = find_provider(ai, provider_name)
-        _check_provider_name(ai, payload.name, index)
-        fields = _provider_fields(payload)
-        renames = (
-            {}
-            if payload.models is None
-            else _model_renames(provider, payload.models, payload.model_renames)
-        )
-        _rename_references(ai, str(provider.get("name", "")), fields["name"], renames)
-        _set_fields(provider, fields)
-        if payload.models is not None:
-            provider["models"] = _merge_models(provider, payload.models, renames)
-
-    revision, config, operation = await persist(payload.expected_revision, mutate)
+    revision, config, operation = await persist(
+        payload.expected_revision, _provider_change(provider_name, payload)
+    )
     return Result.ok(
         await apply_response(config, revision, operation),
-        info="AI 服务商已保存并热加载。",
+        info="AI 服务商已保存。",
     )
 
 
@@ -379,14 +376,12 @@ async def update_provider(
     response_class=JSONResponse,
 )
 async def delete_provider(provider_name: str, expected_revision: str) -> Result:
-    def mutate(ai: dict[str, Any]) -> None:
-        index, _ = find_provider(ai, provider_name)
-        ai_get(ai, "PROVIDERS", []).pop(index)
-
-    revision, config, operation = await persist(expected_revision, mutate)
+    revision, config, operation = await persist(
+        expected_revision, _provider_change(provider_name, None)
+    )
     return Result.ok(
         await apply_response(config, revision, operation),
-        info="AI 服务商已删除并热加载。",
+        info="AI 服务商已删除。",
     )
 
 
@@ -397,17 +392,17 @@ async def delete_provider(provider_name: str, expected_revision: str) -> Result:
     response_class=JSONResponse,
 )
 async def update_models(provider_name: str, payload: ProviderModelsUpdate) -> Result:
-    def mutate(ai: dict[str, Any]) -> None:
+    def mutate(ai):
         _, provider = find_provider(ai, provider_name)
         renames = _model_renames(provider, payload.models, payload.model_renames)
         name = str(provider.get("name", ""))
-        _rename_references(ai, name, name, renames)
         provider["models"] = _merge_models(provider, payload.models, renames)
+        return {"old_name": name, "new_name": name, "models": renames}
 
     revision, config, operation = await persist(payload.expected_revision, mutate)
     return Result.ok(
         await apply_response(config, revision, operation),
-        info="模型列表已保存并热加载。",
+        info="模型列表已保存。",
     )
 
 
@@ -470,35 +465,31 @@ async def update_section(section: str, payload: SectionUpdate) -> Result:
     response_class=JSONResponse,
 )
 async def validate_routing(payload: RoutingValidationRequest) -> Result:
-    content = read_config()
-    if payload.expected_revision and payload.expected_revision != config_revision(
-        content
-    ):
-        raise HTTPException(409, detail={"code": "configuration_revision_conflict"})
-    data = load_config(content)
-    candidate = deepcopy(data)
-    ai_set(candidate["AI"], "MODEL_GROUPS", _normalize_model_groups(payload.value))
-    if payload.default_models is not None:
-        ai_set(
-            candidate["AI"],
-            "default_models",
-            _normalize_defaults(payload.default_models),
-        )
-    config = validate_ai(candidate["AI"], strict_references=False)
-    baseline = reference_issues(validate_ai(data["AI"], strict_references=False))
-    blockers = [issue for issue in reference_issues(config) if issue not in baseline]
-    return Result.ok({"valid": not blockers, "issues": blockers})
+    _, _, plan = await prepare_change(
+        payload.expected_revision, _routing_change(payload.value, payload)
+    )
+    return Result.ok(
+        {"valid": not plan.issues, "issues": plan.issues, "changes": plan.changes}
+    )
+
+
+def _routing_change(value, payload):
+    def mutate(ai):
+        ai_set(ai, "MODEL_GROUPS", _normalize_model_groups(value))
+        if payload.default_models is not None:
+            ai_set(ai, "default_models", _normalize_defaults(payload.default_models))
+        return {"groups": payload.group_renames}
+
+    return mutate
 
 
 @router.put(
     "/configuration/routing", dependencies=[authentication()], response_model=Result
 )
 async def update_routing(payload: RoutingUpdate) -> Result:
-    def mutate(ai):
-        ai_set(ai, "MODEL_GROUPS", _normalize_model_groups(payload.model_groups))
-        ai_set(ai, "default_models", _normalize_defaults(payload.default_models))
-
-    revision, config, operation = await persist(payload.expected_revision, mutate)
+    revision, config, operation = await persist(
+        payload.expected_revision, _routing_change(payload.model_groups, payload)
+    )
     return Result.ok(
         await apply_response(config, revision, operation),
         info="模型路由与默认模型已保存。",

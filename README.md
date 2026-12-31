@@ -162,11 +162,29 @@ cd zhenxun_bot
 
 # 安装依赖
 pip install uv          # 安装 uv
-uv sync                 # 安装依赖
+uv sync --locked --inexact --no-dev
 
 # 开始运行
-uv run zx
+uv run --locked --no-dev zx
 ```
+
+生产部署按仓库的 `uv.lock` 安装。`--locked` 会拒绝过期锁，`--frozen` 只使用现有锁、不检查声明是否变化；`--inexact` 保留环境中的额外包。启用 Telegram 时给同步和运行命令都加上 `--extra telegram`。插件依赖通过插件管理安装，不写入本体项目。
+
+<details>
+<summary>开发与发布：维护本体依赖</summary>
+
+只在 `pyproject.toml` 修改本体依赖。直接声明有变化时运行 `uv lock` 和 `uv run --locked python scripts/sync_requirements.py`。根目录 `requirements.txt` 只供传统安装使用，保留直接依赖范围、平台标记及可选项注释，不是完整锁文件。仅提升本体版本不刷新锁。
+
+发布前检查（开发仓库）：
+
+```bash
+uv lock --check
+uv run --locked python scripts/sync_requirements.py --check
+```
+
+本体更新在依赖有变化且未跳过同步时才校验并同步基础环境；手动修复仍可显式触发。插件共享层优先于基础环境，排查时请区分声明范围、官方锁版本、基础安装版本与实际生效版本。兼容的版本差异不等于依赖冲突。
+
+</details>
 
 ## 📝 简单配置
 
@@ -176,6 +194,21 @@ uv run zx
 1.在 .env.dev 文件中填写你的机器人配置项
 
 2.在 data/config.yaml 文件中修改你需要修改的插件配置项
+
+<details>
+<summary>手动放入插件后缺少依赖怎么办？</summary>
+
+只将可信插件放入 `zhenxun/plugins/`（子目录直接包含 `__init__.py`）。启动导入明确缺少第三方顶层模块时，真寻会在预热结束、运行就绪后尝试自动联网补齐，无需确认。**升级后未配置此项也默认开启**；已有的显式关闭设置继续有效。如需仅诊断，在 `.env.dev` 设置 `AUTO_INSTALL_PLUGIN_DEPENDENCIES=False` 后重启。
+
+优先读取插件目录的 `requirements.txt`、`requirement.txt` 和 `pyproject.toml` 中的静态运行依赖。没有声明时才查询 NoneBot 注册表和 PyPI，下载候选 wheel 在本地核对源码，不上传插件代码或配置。不会按缺失模块名猜包，也不会绕过无效声明。
+
+- 每个插件的 Python 源码和适用声明未变时最多尝试一次。重新解压、重启、网络恢复、换一个缺包或升级本体不会重试。开始前因忙碌跳过不计次数；开始后即使断网、中断或回滚，也请通过依赖管理手动处理。
+- 已知直接冲突先排除，剩余插件合并求解和构建一次。整批无法完成时不拆批重试，不代表每个插件都存在冲突。
+- 只往独立依赖层新增兼容 wheel，不替换已有包，不安装目标插件本身。能热加载时尝试一次；提示「待重启」时请手动重启。关闭开关不撤销已经暂存的合法事务。
+- 已安装不等于插件已恢复。仍缺配置或模块时，按最新诊断检查插件；来源无法确认时请提供作者的依赖声明。若版本冲突，请在依赖管理中处理，不会自动选择保留哪个插件。
+- 手动删除插件目录后，后续依赖管理操作会清理失效声明。启动补齐不会自动卸包。
+
+</details>
 
 <details>
 <summary>数据库地址（DB_URL）配置说明</summary>

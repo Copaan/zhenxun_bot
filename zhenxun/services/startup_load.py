@@ -3,22 +3,25 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import importlib.util
-import os
 from pathlib import Path
 import re
 import sys
+from threading import get_ident
 import time
 from typing import Any
+from weakref import ReferenceType, WeakSet, ref
 
 from nonebot.log import logger as nonebot_logger
 from nonebot.utils import is_coroutine_callable, run_sync
 
 from zhenxun.utils.atomic_json import read_json_locked, write_json_locked
 
-from .startup import startup_coordinator
+from .startup import StartupCheckError, startup_coordinator
+from .startup_sources import source_stamps, source_unchanged
 
 _INDEX_PATH = Path("data/runtime/startup-load-index-v1.json")
 _INDEX_VERSION = 5
@@ -50,57 +53,69 @@ _LIBRARY_PATTERN = re.compile(
 )
 
 
-def _iter_py_files_with_stat(root: Path) -> list[tuple[Path, os.stat_result]]:
-    """通过 os.scandir 递归列出 .py 文件并复用目录项 stat 结果"""
-    if not root.is_dir():
-        try:
-            return [(root, root.stat())]
-        except OSError:
-            return []
-    found: list[tuple[Path, os.stat_result]] = []
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                for item in entries:
-                    name = item.name
-                    if name == "__pycache__":
-                        continue
-                    try:
-                        if item.is_dir(follow_symlinks=False):
-                            stack.append(Path(item.path))
-                        elif name.endswith(".py") and item.is_file():
-                            found.append((Path(item.path), item.stat()))
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    found.sort(key=lambda pair: pair[0])
-    return found
+class _ImportScope:
+    """随导入期间创建的任务和回调传递；宿主只持有弱引用。"""
+
+    previous: WeakSet[asyncio.Task]
+
+    def has_new_work(self) -> bool:
+        current = asyncio.current_task()
+        return any(
+            task is not current and task not in self.previous
+            for task in asyncio.all_tasks()
+        )
+
+
+_import_scope: ContextVar[_ImportScope] = ContextVar("plugin_import_scope")
 
 
 def _load_plugin_with_error(
     manager: Any, plugin_id: str
 ) -> tuple[Any, BaseException | None]:
-    """Capture the import error NoneBot logs and intentionally swallows."""
-    captured: list[BaseException] = []
+    """仅提取本次同步导入的异常，并保留 require 吞掉的目标缺包证据。"""
+    from nonebot.plugin.manager import PluginManager
+
+    owner = get_ident()
+    failure: BaseException | None = None
+    nested: ModuleNotFoundError | None = None
 
     def capture(message: Any) -> None:
-        record = message.record
-        exception = record.get("exception")
-        if "Failed to import" not in str(record.get("message") or ""):
+        nonlocal failure, nested
+        if get_ident() != owner:
             return
-        value = getattr(exception, "value", None)
-        if isinstance(value, BaseException):
-            captured.append(value)
+        error = getattr(message.record.get("exception"), "value", None)
+        if not isinstance(error, BaseException) or not error.__traceback__:
+            return
+        frame = error.__traceback__.tb_frame
+        if frame.f_code is not getattr(PluginManager.load_plugin, "__code__", None):
+            return
+        args = frame.f_locals
+        if args.get("self") is manager and args.get("name") == plugin_id:
+            failure = error
+        elif isinstance(error, ModuleNotFoundError) and error.name == args.get("name"):
+            nested = error
+        else:
+            nested = None
 
     sink_id = nonebot_logger.add(capture, level="ERROR", catch=True)
     try:
         result = manager.load_plugin(plugin_id)
     finally:
         nonebot_logger.remove(sink_id)
-    return result, captured[-1] if captured else None
+    if result is not None:
+        return result, None
+    if isinstance(failure, RuntimeError):
+        from .plugin_host.host import _required_plugin, _required_plugin_absent
+
+        module = manager.controlled_modules.get(plugin_id, plugin_id)
+        if target := _required_plugin(failure, module):
+            if nested and nested.name == target and _required_plugin_absent(target):
+                return None, nested
+            return None, StartupCheckError(
+                "plugin_import_failed",
+                f"NoneBot 依赖插件 {target} 加载失败，未确认缺包，请检查其导入日志",
+            )
+    return result, failure
 
 
 @dataclass(slots=True)
@@ -114,12 +129,24 @@ class PlannedPlugin:
     reasons: set[str] = field(default_factory=set)
     status: str = "pending"
     startup_error: str = ""
+    missing_dependency: str | None = field(default=None, init=False)
+    """仅记录此次启动导入失败时缺失的外部顶层模块名"""
+    import_tasks: WeakSet[asyncio.Task] | None = field(
+        default=None, init=False, repr=False
+    )
+    import_scope: ReferenceType[_ImportScope] | None = field(
+        default=None, init=False, repr=False
+    )
     duration_ms: float | None = None
     source_digest: str = ""
     """源码文件路径与状态的摘要"""
     imports: set[str] | None = None
     """源码导入或 require 的模块，未解析时为 None"""
     _dependencies: set[str] | None = field(default=None, repr=False)
+
+    def source_unchanged(self) -> bool:
+        """只复核目标插件，沿用启动扫描的路径、大小和修改时间摘要。"""
+        return source_unchanged(self.root, self.source_digest)
 
     @property
     def dependencies(self) -> set[str]:
@@ -271,11 +298,10 @@ class StartupLoadPlanner:
         """
         source_digest = hashlib.sha256()
         readable_files: list[Path] = []
-        for path, stat in _iter_py_files_with_stat(entry.root):
-            stamp = (stat.st_size, stat.st_mtime_ns)
+        for path, stamp, signature in source_stamps(entry.root):
             self._stamps[str(path)] = stamp
-            digest.update(f"{path}:{stamp}".encode())
-            source_digest.update(f"{path}:{stamp}".encode())
+            digest.update(signature)
+            source_digest.update(signature)
             readable_files.append(path)
         entry.source_digest = source_digest.hexdigest()
 
@@ -446,10 +472,14 @@ class StartupLoadPlanner:
         before_ready = set(driver._lifespan._ready_funcs)
         before_models: list[str] = []
         before_adapters = dict(getattr(driver, "_adapters", {}))
+        before_tasks = None
         if entry.phase == "runtime_load":
+            from zhenxun.configs.config import BotConfig
             from zhenxun.services.db_context.config import db_model
 
             before_models = list(db_model.models)
+            if entry.source == "source" and BotConfig.auto_install_plugin_dependencies:
+                before_tasks = asyncio.all_tasks()
         startup_coordinator.begin_operation(
             f"plugin_import:{entry.plugin_id}",
             "worker" if entry.phase == "critical_preload" else "runtime",
@@ -457,7 +487,23 @@ class StartupLoadPlanner:
             phase=entry.phase,
         )
         started = time.monotonic()
-        result, import_error = _load_plugin_with_error(entry.manager, entry.plugin_id)
+        # 子任务即使只运行第三方库代码，仍会继承导入上下文。不能依赖父任务存活。
+        token = _import_scope.set(_ImportScope()) if before_tasks is not None else None
+        try:
+            result, import_error = _load_plugin_with_error(
+                entry.manager, entry.plugin_id
+            )
+            if result is None and token is not None and before_tasks is not None:
+                # 仅对确实派生任务的失败导入保留证据，日志等也可能复制上下文。
+                spawned = asyncio.all_tasks() - before_tasks
+                if spawned:
+                    entry.import_tasks = WeakSet(spawned)
+                    _import_scope.get().previous = WeakSet(before_tasks)
+                    entry.import_scope = ref(_import_scope.get())
+        finally:
+            if token is not None:
+                _import_scope.reset(token)
+        entry.missing_dependency = None
         entry.duration_ms = round((time.monotonic() - started) * 1000, 2)
         entry.status = "loaded" if result is not None else "failed"
         if result is None:
@@ -662,6 +708,22 @@ class StartupLoadPlanner:
         if entry is not None:
             entry.status = "failed"
             entry.startup_error = error_code
+            entry.missing_dependency = None
+            if (
+                entry.source == "source"
+                and error_code == "plugin_import_failed"
+                and isinstance(error, ModuleNotFoundError)
+            ):
+                from zhenxun.services.plugin_host.host import _missing_dependency
+
+                name = _missing_dependency(error, entry.module_name)
+                if (
+                    name
+                    and name.isidentifier()
+                    and name != entry.plugin_id
+                    and name not in sys.stdlib_module_names
+                ):
+                    entry.missing_dependency = name
         startup_coordinator.record_error(
             "runtime",
             error_code,
@@ -691,6 +753,7 @@ class StartupLoadPlanner:
             if entry := self.entries.get(owner):
                 entry.status = "loaded"
                 entry.startup_error = ""
+                entry.missing_dependency = None
         self.failed_plugins.difference_update(module_names)
         startup_coordinator.clear_plugin_failures(owners)
 

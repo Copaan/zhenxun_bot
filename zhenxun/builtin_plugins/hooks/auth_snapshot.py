@@ -12,7 +12,11 @@ from zhenxun.services.cache.runtime_cache import (
     PluginInfoMemoryCache,
     PluginLimitMemoryCache,
 )
-from zhenxun.services.cache.runtime_snapshot import BotSnapshot, GroupSnapshot
+from zhenxun.services.cache.runtime_snapshot import (
+    QQ_API_GROUP_LEVEL,
+    BotSnapshot,
+    GroupSnapshot,
+)
 from zhenxun.services.cache.runtime_sync import (
     RuntimeCacheMutation,
     RuntimeMemoryCache,
@@ -158,7 +162,7 @@ def _build_runtime_group_snapshot(context: EventContext) -> GroupSnapshot | None
         max_member_count=0,
         member_count=0,
         status=True,
-        level=5,
+        level=QQ_API_GROUP_LEVEL,
         is_super=False,
         group_flag=0,
         platform=context.platform,

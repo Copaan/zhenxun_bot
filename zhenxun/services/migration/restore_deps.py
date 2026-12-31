@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
+from functools import cache, partial
 from pathlib import Path
 import platform
 import re
@@ -16,6 +18,7 @@ from packaging.version import InvalidVersion, Version
 from .deps import KINDS, _safe_url, plugin_requirement_files
 
 _NEARBY_LIMIT = 5
+_Planner = Callable[[dict, dict], Awaitable[dict]]
 _IMPLIED_KINDS = {"venv", "layer"}
 """自动记录的依赖来源：被其他依赖间接需要时只作为子依赖，无法安装时总是跳过"""
 _UNAVAILABLE = re.compile(
@@ -235,6 +238,8 @@ def _root_requirements(root: dict, pin: str | None) -> list[str]:
     """
     plugin = root["plugin"]
     if plugin is not None:
+        if pin is None:
+            raise ValueError("migration_plugin_version_missing")
         values = []
         found = False
         name = canonicalize_name(plugin["project_link"])
@@ -281,24 +286,49 @@ def _root_requirements(root: dict, pin: str | None) -> list[str]:
     return result
 
 
-async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
+def _restore_snapshot():
+    """一次恢复规划只检查一次本机环境，不跨任务或提交复用。"""
+    from zhenxun.services.nonebot_store.dependencies import (
+        DependencyAnalysisError,
+        environment_report,
+    )
+    from zhenxun.services.nonebot_store.environment import capture_environment
+
+    snapshot = capture_environment()
+    report = environment_report(snapshot=snapshot)
+    if report["layer_mismatch"] or report["immutable_drift"]:
+        raise DependencyAnalysisError("dependency_environment_repair_required")
+    return snapshot
+
+
+async def _plan(
+    roots: dict,
+    pins: dict,
+    preferences: dict,
+    *,
+    replaced_receipts: frozenset[str] = frozenset(),
+    snapshot_provider: Callable = _restore_snapshot,
+) -> dict:
     """按选定版本解析顶层依赖，子依赖由解析器补齐，核心依赖保持当前版本
 
     参数:
         roots: 参与解析的顶层依赖
         pins: 键 -> 选定版本
         preferences: 子依赖优先选用的备份时版本
+        replaced_receipts: 随备份插件文件一起覆盖的商店回执键
+        snapshot_provider: 本轮联合求解、单项回退与合并共用的环境快照
 
     返回:
         dict: 依赖计划，requirements 为参与解析的依赖声明
     """
     from copy import deepcopy
 
-    from zhenxun.services.nonebot_store.manual import (
-        normalize_requirements,
-        preview_manual_dependencies,
+    from zhenxun.services.nonebot_store.dependencies import (
+        DependencyAnalysisError,
+        normalize_requests,
+        resolve_layer,
     )
-    from zhenxun.services.nonebot_store.storage import load_manifest
+    from zhenxun.services.nonebot_store.policy import ORM_PACKAGES, retained_conflicts
 
     plugins, values, manual = {}, [], {}
     for key, root in roots.items():
@@ -307,7 +337,7 @@ async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
         if plugin is None:
             if root["kind"] != "store":
                 manual.update(
-                    normalize_requirements(
+                    normalize_requests(
                         root["requirements"] or [root["name"]], "install"
                     )
                 )
@@ -318,9 +348,9 @@ async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
                 **{k: v for k, v in plugin.items() if k != "resolution_inputs"},
                 "version": pins[key],
             }
-    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
-
-    base = deepcopy(load_manifest())
+    snapshot = await asyncio.to_thread(snapshot_provider)
+    base = deepcopy(snapshot.manifest)
+    replaced: set[str] = set()
     supplement = any(root.get("supplement") for root in roots.values())
     if supplement:
         for key, plugin in plugins.items():
@@ -336,16 +366,26 @@ async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
             base["plugins"].setdefault(key, plugin)
         manual = {**manual, **base.get("manual_requirements", {})}
     else:
+        # 完整恢复重建整个依赖层；基础环境和未覆盖的商店回执仍然生效。
+        replaced.update(snapshot.layer)
+        replaced.update(base.get("plugin_requirements", {}))
+        replaced.update(f"source:{key}" for key in replaced_receipts)
+        base.pop("release_digests", None)
         base.update(
             plugins=plugins, packages={}, manual_requirements={}, plugin_requirements={}
         )
-    plan = await preview_manual_dependencies(
-        values, "install", manifest=base, restore=True, preferences=preferences
+    base["manual_requirements"] = manual
+    requested = normalize_requests(values, "install")
+    plan = await resolve_layer(
+        [raw for lines in requested.values() for raw in lines],
+        manifest=base,
+        snapshot=snapshot,
+        mode="restore",
+        replaced=frozenset(replaced),
+        preferences=preferences,
     )
-    from zhenxun.services.nonebot_store.environment import capture_environment
-    from zhenxun.services.nonebot_store.policy import ORM_PACKAGES
 
-    current = capture_environment().versions
+    current = snapshot.versions
     if supplement:
         changes = [
             item["name"] for item in plan["changes"] if item.get("from") is not None
@@ -361,7 +401,9 @@ async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
                     "补充恢复不能替换现有依赖：" + "、".join(sorted(set(changes)))
                 ],
             )
-        plan["added_packages"] = [item["name"] for item in plan["changes"]]
+        plan["added_packages"] = sorted(
+            plan["target_manifest"]["packages"].keys() - snapshot.layer.keys()
+        )
     changes = [
         f"{name} 已安装 {current[name]}，备份需要 {item['version']}，只能在控制台变更"
         for name, item in plan["target_manifest"]["packages"].items()
@@ -373,17 +415,18 @@ async def _plan(roots: dict, pins: dict, preferences: dict) -> dict:
         raise DependencyAnalysisError(
             "orm_dependency_console_required", details=changes
         )
-    plan["target_manifest"]["manual_requirements"] = manual
-    for plugin in plugins.values():
-        name = canonicalize_name(plugin["project_link"])
-        plan["target_manifest"]["packages"][name] = {
-            **plan["target_manifest"]["packages"].get(name, {}),
-            "version": str(plugin["version"]),
-        }
-    if plugins:
-        plan["no_change"] = False
-    plan["requirements"] = values
-    return plan
+    target = plan["target_manifest"]
+    warnings = retained_conflicts(snapshot, {item["name"] for item in plan["changes"]})
+    if warnings or "dependency_warnings" in target:
+        target["dependency_warnings"] = warnings
+    return {
+        **plan,
+        "base_manifest": snapshot.manifest,
+        "requirements": values,
+        "remaining_conflicts": warnings,
+        "database_migration_possible": "nonebot-plugin-orm" in plan["resolved"],
+        "no_change": target == snapshot.manifest,
+    }
 
 
 async def _nearby(root: dict) -> list[str]:
@@ -490,7 +533,7 @@ def _fallback_or_raise(error) -> None:
 
 
 async def _choose(
-    root: dict, key: str, preferences: dict
+    root: dict, key: str, solve: _Planner
 ) -> tuple[str | None, str, dict]:
     """单独解析一个顶层依赖：先试备份时的版本，再依次试相近版本，商店插件以外的
     依赖最后放开版本由解析器选择
@@ -498,7 +541,7 @@ async def _choose(
     参数:
         root: 顶层依赖
         key: 顶层依赖的键
-        preferences: 子依赖优先选用的备份时版本
+        solve: 绑定本次恢复范围和版本偏好的求解函数
 
     返回:
         tuple[str | None, str, dict]: 选定版本（None 为不固定版本）、失败原因与
@@ -514,7 +557,7 @@ async def _choose(
             continue
         tried.append(pin)
         try:
-            plan = await _plan({key: root}, {key: pin}, preferences)
+            plan = await solve({key: root}, {key: pin})
             return pin, "", plan["target_manifest"]["packages"]
         except DependencyAnalysisError as error:
             _fallback_or_raise(error)
@@ -528,7 +571,7 @@ async def _choose(
 async def _combine(
     roots: dict,
     pins: dict,
-    preferences: dict,
+    solve: _Planner,
     skip: Callable[[str, str], None],
     singles: dict[str, dict] | None = None,
 ) -> dict | None:
@@ -540,7 +583,7 @@ async def _combine(
     参数:
         roots: 顶层依赖，被跳过的项会从中移除
         pins: 键 -> 选定版本，放开或改用相近版本时随之更新
-        preferences: 子依赖优先选用的备份时版本
+        solve: 绑定本次恢复范围和版本偏好的求解函数
         skip: 记录跳过的顶层依赖
         singles: 键 -> 单独解析时的包版本
 
@@ -550,7 +593,7 @@ async def _combine(
     from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
 
     try:
-        return await _plan(roots, pins, preferences)
+        return await solve(roots, pins)
     except DependencyAnalysisError as error:
         _fallback_or_raise(error)
     singles = singles or {}
@@ -580,9 +623,7 @@ async def _combine(
                 continue
             tried.append(pin)
             try:
-                plan = await _plan(
-                    {**accepted, key: root}, {**pins, key: pin}, preferences
-                )
+                plan = await solve({**accepted, key: root}, {**pins, key: pin})
             except DependencyAnalysisError as error:
                 _fallback_or_raise(error)
                 reason = reason or _reason(error)
@@ -599,14 +640,17 @@ async def _combine(
     return plan
 
 
-def _declared_files(files: Path | None, packages: dict) -> dict[str, list[str]]:
-    """恢复的插件代码中可以登记为插件依赖的 requirements 文件
+def _declared_files(
+    files: Path | None, packages: dict, releases: dict | None = None
+) -> dict[str, list[str]]:
+    """核验恢复后的本地声明和无声明插件的发行归属
 
     文件中的依赖声明都有效，且适用于当前环境的依赖都能由恢复后的环境满足时登记。
 
     参数:
         files: 备份包解压后的 files 目录，未恢复插件代码时为 None
         packages: 恢复后依赖层中的包
+        releases: 备份中带源码摘要的发行依赖
 
     返回:
         dict[str, list[str]]: 文件路径 -> 依赖声明
@@ -622,7 +666,7 @@ def _declared_files(files: Path | None, packages: dict) -> dict[str, list[str]]:
     versions = {name: dist.version for name, dist in base_distributions()[0].items()}
     versions.update({name: str(item["version"]) for name, item in packages.items()})
     result: dict[str, list[str]] = {}
-    for path, lines in plugin_requirement_files(files).items():
+    for path, lines in plugin_requirement_files(files, releases).items():
         try:
             requirements = [parse_requirement(line) for line in lines]
         except DependencyAnalysisError:
@@ -718,6 +762,70 @@ def _implied(roots: dict, graph: dict[str, set[str]]) -> dict[str, str]:
     }
 
 
+def _source_identity(root: Path, directory: Path) -> str | None:
+    """与启动补齐使用同一份本地证据，发行元数据不属于源码自身。"""
+    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
+    from zhenxun.services.plugin_declarations import (
+        declaration_files,
+        read_declarations,
+    )
+    from zhenxun.services.startup_sources import SourceDeclaration
+
+    try:
+        folder = root / directory
+        if folder.resolve() != folder.absolute():
+            return None
+        local = read_declarations(declaration_files(folder))
+        return SourceDeclaration(
+            directory.name, "", local.owners, local.project, local.version
+        ).attempt_fingerprint(root)
+    except (OSError, ValueError, RuntimeError, DependencyAnalysisError):
+        return None
+
+
+def bind_skipped_sources(
+    links: dict, files: Path | None, saved: dict, supplement: dict | None
+) -> None:
+    """仅凭实际恢复的声明、已校验的发行来源或明确模块关联跳过项。"""
+    from zhenxun.services.nonebot_store.environment import SOURCE_PLUGIN_ROOT
+
+    if supplement:
+        for item in supplement["items"]:
+            if item["name"] in links and "sources" in item:
+                links[item["name"]]["sources"] = item["sources"]
+        return
+    for link in links.values():
+        link["sources"] = {}
+    if not files:
+        return
+    owners: dict[Path, set[str]] = {}
+    for path, lines in plugin_requirement_files(
+        files, saved.get("release_requirements")
+    ).items():
+        directory = Path(path)
+        if directory.parent != SOURCE_PLUGIN_ROOT:
+            directory = directory.parent
+        for raw in lines:
+            try:
+                req = Requirement(raw)
+            except InvalidRequirement:
+                continue
+            if req.marker is None or req.marker.evaluate({"extra": ""}):
+                owners.setdefault(directory, set()).add(canonicalize_name(req.name))
+    for folder in (files / SOURCE_PLUGIN_ROOT).glob("*"):
+        directory = folder.relative_to(files)
+        names = owners.get(directory, set())
+        modules = {folder.name, ".".join(directory.parts)}
+        matches = [
+            link
+            for link in links.values()
+            if link.get("module") in modules or link.get("package") in names
+        ]
+        if matches and (identity := _source_identity(files, directory)):
+            for link in matches:
+                link["sources"][folder.name] = identity
+
+
 def plugin_associations(saved: dict, tables: dict, selected: set[str]) -> dict:
     """以模型全限定名识别所属插件，静态包依赖只用于提示，不推断表归属。"""
     plugins = saved["plugins"]
@@ -765,6 +873,56 @@ def plugin_associations(saved: dict, tables: dict, selected: set[str]) -> dict:
     return result
 
 
+def _stage_plan(plan: dict, *, parent_operation_id: str | None = None) -> bool:
+    """把恢复候选交给启动器；沿用历史记录格式，父任务确认前不可激活。"""
+    from copy import deepcopy
+
+    from zhenxun.services.nonebot_store import storage
+    from zhenxun.services.nonebot_store.dependencies import (
+        DependencyAnalysisError,
+        orm_database_type,
+    )
+
+    with storage.transaction_lock():
+        if not storage.same_manifest(plan["base_manifest"], storage.load_manifest()):
+            raise DependencyAnalysisError("dependency_transaction_changed")
+        if plan["no_change"]:
+            return False
+        if storage.active_transaction():
+            raise DependencyAnalysisError("dependency_transaction_pending")
+        target = plan["target_manifest"]
+        migration = plan.get("database_migration_possible", False) or any(
+            canonicalize_name(name) == "nonebot-plugin-orm"
+            for name in target.get("packages", {})
+        )
+        transaction = storage.draft_transaction(
+            None,
+            target,
+            action="manual_dependencies",
+            remaining_conflicts=plan.get("remaining_conflicts", []),
+            source_build_confirmed=True,
+            restore=True,
+            parent_operation_id=parent_operation_id,
+            preparation_only=bool(parent_operation_id),
+            database_migration_possible=migration,
+            database_migration_confirmed=migration,
+            database_type=orm_database_type() if migration else "none",
+        )
+        transaction["operations"].append(
+            {
+                "kind": "manual_dependencies",
+                "action": "install",
+                "name": ", ".join(plan["requirements"]),
+                "created_at": storage.utc_now(),
+                "target_manifest": deepcopy(target),
+                "database_migration_possible": migration,
+                "source_build_confirmed": True,
+            }
+        )
+        storage.defer_transaction(transaction)
+    return True
+
+
 async def stage_restore(
     saved: dict,
     skip_failed: bool = False,
@@ -802,20 +960,17 @@ async def stage_restore(
         prebuild_packages,
         safe_process_error,
     )
-    from zhenxun.services.nonebot_store.manual import stage_plan
     from zhenxun.services.nonebot_store.storage import pending_transaction
 
     supplement = choices and choices.supplement
-    roots = {} if supplement and not choices.dependencies else _roots(saved)
+    selected = choices.dependencies if choices and supplement else set()
+    roots = {} if supplement and not selected else _roots(saved)
     implicit = {} if supplement else _implicit_roots(saved, files, roots)
     roots.update(implicit)
     if supplement:
-        if choices.dependencies - roots.keys():
+        if selected - roots.keys():
             raise RuntimeError("原备份中无法定位补充依赖，请在插件商店手动处理")
-        roots = {
-            key: {**roots[key], "supplement": True}
-            for key in sorted(choices.dependencies)
-        }
+        roots = {key: {**roots[key], "supplement": True} for key in sorted(selected)}
     tools = {
         key
         for key, root in roots.items()
@@ -884,6 +1039,14 @@ async def stage_restore(
         **{name: value["version"] for name, value in saved["packages"].items()},
         **(saved.get("installed") or {}),
     }
+    solve = partial(
+        _plan,
+        snapshot_provider=cache(_restore_snapshot),
+        preferences=preferences,
+        replaced_receipts=frozenset(saved.get("store_receipts") or {})
+        if files
+        else frozenset(),
+    )
     graph, report["metadata_state"] = _saved_dependents(saved, roots)
     if len(roots) > 1:
         for key, owner in _implied(roots, graph).items():
@@ -898,22 +1061,18 @@ async def stage_restore(
         if progress:
             progress("联合解析", 0, len(roots))
         try:
-            plan = await _plan(roots, pins, preferences)
+            plan = await solve(roots, pins)
         except DependencyAnalysisError as error:
             _fallback_or_raise(error)
             total = len(roots)
             for index, (key, root) in enumerate(list(roots.items()), 1):
                 if progress:
                     progress(key, index, total)
-                pins[key], reason, singles[key] = await _choose(root, key, preferences)
+                pins[key], reason, singles[key] = await _choose(root, key, solve)
                 if reason:
                     skip(key, reason)
                     roots.pop(key)
-            plan = (
-                await _combine(roots, pins, preferences, skip, singles)
-                if roots
-                else None
-            )
+            plan = await _combine(roots, pins, solve, skip, singles) if roots else None
     while plan and plan["source_build_required"]:
         if progress:
             progress("预构建源码包", 0, None)
@@ -928,18 +1087,19 @@ async def stage_restore(
             break
         owners = {}
         for key, root in list(roots.items()):
-            single = await _plan({key: root}, pins, preferences)
+            single = await solve({key: root}, pins)
             names = sorted(set(failed) & set(single["target_manifest"]["packages"]))
             if names:
                 owners[key] = names
         if not owners:
-            break
+            raise DependencyAnalysisError(
+                "dependency_restore_failed",
+                details=["构建失败且归属未知：" + "、".join(sorted(failed))],
+            )
         for key, names in owners.items():
             skip(key, f"源码构建失败：{'、'.join(names)}（{failed[names[0]][-300:]}）")
             roots.pop(key)
-        plan = (
-            await _combine(roots, pins, preferences, skip, singles) if roots else None
-        )
+        plan = await _combine(roots, pins, solve, skip, singles) if roots else None
     report["restored"] = sorted(roots)
     report["skipped_plugins"].sort()
     report["skipped_requirements"].sort()
@@ -958,23 +1118,70 @@ async def stage_restore(
         if root["version"] and pins[key] != root["version"]
     }
     if plan and not (choices and choices.pending):
+        from zhenxun.services.nonebot_store.environment import SOURCE_PLUGIN_ROOT
+        from zhenxun.services.plugin_store.plugin_store_receipts import receipt_owners
+
         target = plan["target_manifest"]
-        if not supplement:
-            target["plugin_requirements"] = _declared_files(files, packages)
-        declared = {
-            canonicalize_name(Requirement(raw).name)
-            for values in target["plugin_requirements"].values()
-            for raw in values
-        }
-        for root in roots.values():
-            if not supplement and root["kind"] == "plugin" and root["name"] in declared:
-                target["manual_requirements"].pop(root["name"], None)
-        report["staged"] = stage_plan(
-            plan,
-            plan["requirements"],
-            restore=True,
-            parent_operation_id=parent_operation_id,
+        # 补充恢复只解压所选数据，不重新解压插件；按当前源码核验原发行摘要。
+        releases = saved.get("release_requirements")
+        declared_files = _declared_files(
+            Path.cwd() if supplement else files, packages, releases
         )
+        skipped = set(report["skipped_requirements"])
+        restored = {root["name"] for root in roots.values()}
+        existing_manual = set()
+        if supplement:
+            from zhenxun.services.nonebot_store.storage import load_manifest
+
+            existing_manual = set(load_manifest()["manual_requirements"])
+            # 旧备份仅认可带源码摘要的发行归属；文件声明须匹配上次跳过的源码。
+            evidence = {
+                name: digest
+                for item in supplement["items"]
+                for name, digest in item.get("sources", {}).items()
+            }
+            declared_files = {
+                key: values
+                for key, values in declared_files.items()
+                if (
+                    Path(key).parent == SOURCE_PLUGIN_ROOT
+                    and isinstance(releases, dict)
+                    and key in releases
+                )
+                or (
+                    (directory := Path(key).parent).name in evidence
+                    and _source_identity(Path.cwd(), directory)
+                    == evidence[directory.name]
+                )
+            }
+        receipts = receipt_owners(saved.get("store_receipts") or {})
+        declared = set()
+        for key, values in declared_files.items():
+            path = Path(key)
+            if path.name in receipts:
+                # 整个目录键代表旧发行来源，商店接管后不再恢复。
+                continue
+            if owned := receipts.get(path.parent.name):
+                values = [value for value in values if value not in owned]
+                if not values:
+                    continue
+            names = {canonicalize_name(Requirement(raw).name) for raw in values}
+            if names & skipped or (supplement and not names & restored):
+                continue
+            if key not in target["plugin_requirements"]:
+                target["plugin_requirements"][key] = values
+                if path.parent == SOURCE_PLUGIN_ROOT and isinstance(releases, dict):
+                    target.setdefault("release_digests", {})[key] = releases[key][
+                        "source_digest"
+                    ]
+                plan["no_change"] = False
+            if target["plugin_requirements"][key] == values:
+                declared.update(names)
+        declared -= existing_manual
+        for root in roots.values():
+            if root["kind"] == "plugin" and root["name"] in declared:
+                target["manual_requirements"].pop(root["name"], None)
+        report["staged"] = _stage_plan(plan, parent_operation_id=parent_operation_id)
     if report["staged"]:
         report["revision"] = (pending_transaction() or {}).get("revision")
     return report

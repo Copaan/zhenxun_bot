@@ -21,10 +21,12 @@ from zhenxun.services.ai.core.exceptions import (
     InvalidRequestException,
     LLMException,
     LocationNotSupportedException,
+    NetworkTimeoutException,
     NoImageException,
     QuotaExceededException,
     RateLimitException,
     ResponseParseException,
+    error_summary,
 )
 from zhenxun.services.ai.llm.capability import (
     CHECK_ITEMS,
@@ -34,10 +36,13 @@ from zhenxun.services.ai.llm.capability import (
     probe_once,
     run_check,
 )
+from zhenxun.services.ai.llm.capability import (
+    check_model as check_draft,
+)
 from zhenxun.services.ai.llm.client import Route
 from zhenxun.services.ai.llm.discovery import discover_models as fetch_models
 from zhenxun.services.ai.llm.discovery import save_snapshots
-from zhenxun.services.ai.llm.health import health_manager
+from zhenxun.services.ai.llm.health import effective_provider, health_manager, scope_id
 from zhenxun.services.ai.llm.manager import clear_all_cache
 from zhenxun.services.ai.llm.profile import refresh_catalog
 from zhenxun.services.log import logger
@@ -61,20 +66,7 @@ _DISCOVERY_TIMEOUT = 12
 _TEST_TIMEOUT = 60
 
 
-class ProviderDiscoveryRequest(BaseModel):
-    expected_revision: str | None = Field(default=None, min_length=64, max_length=64)
-    provider_name: str | None = None
-    saved_provider_name: str | None = Field(default=None, max_length=80)
-    preset: str | None = None
-    protocol: str | None = None
-    base_url: str | None = None
-    api_key: str | None = None
-
-
-class ModelTestRequest(BaseModel):
-    model: str
-    task: Literal["chat", "embedding", "rerank", "image", "tts", "stt"] = "chat"
-    confirmed_paid_request: bool = False
+class ProbeCredentials(BaseModel):
     expected_revision: str | None = Field(default=None, min_length=64, max_length=64)
     provider_name: str | None = Field(default=None, max_length=80)
     saved_provider_name: str | None = Field(default=None, max_length=80)
@@ -82,6 +74,20 @@ class ModelTestRequest(BaseModel):
     protocol: str | None = Field(default=None, max_length=64)
     base_url: str | None = Field(default=None, max_length=500)
     api_key: str | None = None
+    saved_key_slots: list[int] | None = None
+    headers: dict[str, str] | None = None
+    params: dict[str, Any] | None = None
+    draft_only: bool = False
+
+
+class ProviderDiscoveryRequest(ProbeCredentials):
+    pass
+
+
+class ModelTestRequest(ProbeCredentials):
+    model: str
+    task: Literal["chat", "embedding", "rerank", "image", "tts", "stt"] = "chat"
+    confirmed_paid_request: bool = False
     timeout: int | None = Field(default=None, ge=1, le=1800)
     model_settings: dict[str, Any] | None = Field(default=None, alias="model_config")
 
@@ -116,7 +122,7 @@ _PROBE_ERRORS: tuple[tuple[Any, int, str, str], ...] = (
         "服务商当前限流或额度不可用。",
     ),
     (
-        asyncio.TimeoutError | httpx.TimeoutException,
+        asyncio.TimeoutError | httpx.TimeoutException | NetworkTimeoutException,
         504,
         "provider_timeout",
         "连接服务商超时。",
@@ -154,14 +160,18 @@ def _map_probe_error(error: Exception) -> HTTPException:
         return _probe_error(
             502, error.code, "代理配置、连接或认证失败，请检查网络代理设置。"
         )
-    if isinstance(error, LLMException) and error.details.get("status_code") == 404:
-        return _probe_error(404, "model_not_found", "服务商未找到指定模型或接口。")
+    if isinstance(error, LLMException):
+        status = error.details.get("status_code")
+        if status == 404:
+            return _probe_error(404, "model_not_found", "服务商未找到指定模型或接口。")
+        if isinstance(status, int) and 300 <= status < 400:
+            return _probe_error(
+                422,
+                "provider_redirect",
+                "服务商返回重定向，未转发凭据，请填写最终接口地址。",
+            )
     if isinstance(error, InvalidRequestException):
-        fields = [
-            name
-            for name in ("maxOutputTokens", "thinkingConfig", "safetySettings", "tools")
-            if name in str(error) or name in str(getattr(error, "details", {}))
-        ]
+        fields = error.details.get("fields", [])
         return _probe_error(
             422,
             "provider_request_invalid",
@@ -210,14 +220,10 @@ def _saved_provider(
 
 
 async def _probe_target(
+    payload: ProbeCredentials,
+    saved: ProviderConfig | None,
     *,
-    provider_name: str | None,
-    saved_provider_name: str | None,
-    preset: str | None,
-    protocol: str | None,
-    base_url: str | None,
-    api_key: str | None,
-    expected_revision: str | None,
+    model: ModelConfig | None = None,
     timeout: int | None = None,
 ) -> tuple[ProviderConfig, list[str], ProviderConfig | None]:
     """确定探测使用的服务商与候选密钥
@@ -226,66 +232,79 @@ async def _probe_target(
     可用密钥优先，否则只使用临时密钥。
 
     参数:
-        provider_name: 草稿中的服务商名称
-        saved_provider_name: 已保存的服务商名称
-        preset: 草稿中的厂商预设
-        protocol: 草稿中的接口协议
-        base_url: 草稿中的接口地址
-        api_key: 临时密钥
-        expected_revision: 前端持有的配置修订号
+        payload: 草稿连接设置及当前保留的已存密钥槽位
+        saved: 已核对配置修订的服务商
+        model: 已合并的模型草稿，发现接口不使用模型覆盖
         timeout: 请求超时
 
     返回:
         tuple[ProviderConfig, list[str], ProviderConfig | None]: 服务商、候选密钥，
             以及使用已保存密钥时用于记录健康状态的已保存服务商
     """
-    saved = _saved_provider(saved_provider_name or provider_name, expected_revision)
+    preset, base_url = payload.preset, payload.base_url
     if preset is None and saved is not None:
         preset = saved.preset
     if base_url is None:
         base_url = saved.base_url if saved else ""
     try:
         provider = ProviderConfig(
-            name=str(provider_name or (saved.name if saved else "draft-provider")),
+            name=str(
+                payload.provider_name or (saved.name if saved else "draft-provider")
+            ),
             preset=preset,
-            protocol=protocol or (saved.protocol if saved else ""),
+            protocol=payload.protocol or (saved.protocol if saved else ""),
             base_url=base_url,
-            headers=saved.headers if saved else {},
+            models=[model] if model else [],
             timeout=int(timeout or (saved.timeout if saved else _DISCOVERY_TIMEOUT)),
         )
-    except ValueError as error:
+    except ValueError:
         raise _probe_error(
             422, "provider_protocol_mismatch", "所选预设、协议或地址无效。"
-        ) from error
-    temporary_key = str(api_key or "").strip()
-    scope_matches = bool(
-        saved is not None
-        and provider.protocol == saved.protocol
-        and provider.base_url == saved.base_url
-    )
-    if saved is not None and not temporary_key and not scope_matches:
+        ) from None
+    provider = effective_provider(provider, model)
+    temporary_key = str(payload.api_key or "").strip()
+    if saved:
+        original = saved.get_model(model.name) if model else None
+        saved = effective_provider(saved, original)
+    if (
+        saved
+        and (provider.protocol, provider.base_url) != (saved.protocol, saved.base_url)
+        and (not temporary_key or temporary_key in saved.api_keys)
+    ):
         raise _probe_error(
             422,
             "provider_credentials_scope_mismatch",
             "修改协议或接口地址后，请填写临时 API Key 再测试。",
         )
-    saved_keys = (
-        clean_keys(saved.api_keys) if saved is not None and scope_matches else []
-    )
-    selected_key = temporary_key or next(iter(saved_keys), "")
-    if not provider.base_url or not selected_key:
+    saved_keys = clean_keys(saved.api_keys) if saved else []
+    if not temporary_key and payload.saved_key_slots is not None:
+        slots = payload.saved_key_slots
+        if not payload.expected_revision or any(
+            i < 0 or i >= len(saved_keys) for i in slots
+        ):
+            raise _probe_error(409, "stale_key_slots", "密钥列表已变化，请重新加载。")
+        saved_keys = list(dict.fromkeys(saved_keys[i] for i in slots))
+    if not provider.base_url or not (temporary_key or saved_keys):
         raise _probe_error(
             422,
             "provider_credentials_incomplete",
             "请填写接口地址和有效 API Key。",
         )
-    if saved is None or selected_key not in saved_keys:
-        return provider, [selected_key], None
-    available = health_manager.available_keys(saved, set())
-    keys = [*available, *(key for key in saved_keys if key not in available)]
     if temporary_key:
-        keys = [temporary_key, *(key for key in keys if key != temporary_key)]
-    return provider, keys, saved
+        return provider, [temporary_key], None
+    assert saved is not None
+    provider.headers = dict(
+        saved.headers if payload.headers is None else payload.headers
+    )
+    provider.params = dict(saved.params if payload.params is None else payload.params)
+    available = set(health_manager.available_keys(saved, set()))
+    keys = sorted(saved_keys, key=lambda key: key not in available)
+    draft = (
+        payload.draft_only
+        or provider.headers != saved.headers
+        or provider.params != saved.params
+    )
+    return provider, keys, None if draft else saved
 
 
 async def _try_keys(
@@ -304,50 +323,19 @@ async def _try_keys(
     settings = get_llm_config().client_settings
     cooldowns = {"rate": settings.rate_limit_cooldown, "quota": settings.quota_cooldown}
     rejected: AuthenticationException | None = None
-    for key in keys:
+    for attempt, key in enumerate(keys, 1):
         try:
             return key, await call(key)
         except LLMException as error:
+            error.details["attempts"] = attempt
             if health:
+                error.details["route"] = scope_id(health)[:10]
                 health_manager.record_key_failure(health, key, error, cooldowns)
             if not isinstance(error, AuthenticationException):
                 raise
             rejected = error
     assert rejected is not None
     raise rejected
-
-
-def _draft_route(
-    provider: ProviderConfig,
-    model_name: str,
-    model_settings: dict[str, Any] | None,
-    task: str,
-) -> Route:
-    """按草稿中的模型配置生成线路
-
-    参数:
-        provider: 服务商配置
-        model_name: 模型名称
-        model_settings: 草稿中的模型配置
-        task: 测试的任务类型
-
-    返回:
-        Route: 线路
-    """
-    settings = {
-        key: value
-        for key, value in (model_settings or {}).items()
-        if key in ModelConfig.model_fields
-    }
-    model = parse_as(ModelConfig, {**settings, "name": model_name})
-    route = Route(provider, model, draft_profile(provider, model))
-    if not route.profile.supports_task(task):
-        raise _probe_error(
-            422,
-            "model_task_unsupported",
-            f"该模型的能力档案未包含 {task} 任务，可在模型能力中调整。",
-        )
-    return route
 
 
 async def _model_target(
@@ -379,17 +367,33 @@ async def _model_target(
             },
         )
     model_provider_name, model_name = payload.model.split("/", 1)
+    name = payload.provider_name or model_provider_name
+    saved = _saved_provider(
+        payload.saved_provider_name or name, payload.expected_revision
+    )
+    model = None
+    if saved and payload.model_settings is None:
+        model = saved.get_model(model_name)
+    if not model:
+        try:
+            model = parse_as(
+                ModelConfig, {**(payload.model_settings or {}), "name": model_name}
+            )
+        except ValueError:
+            raise _probe_error(422, "model_name_invalid", "模型设置无效。") from None
     provider, keys, health = await _probe_target(
-        provider_name=payload.provider_name or model_provider_name,
-        saved_provider_name=payload.saved_provider_name,
-        preset=payload.preset,
-        protocol=payload.protocol,
-        base_url=payload.base_url,
-        api_key=payload.api_key,
-        expected_revision=payload.expected_revision,
+        payload,
+        saved,
+        model=model,
         timeout=min(payload.timeout or _TEST_TIMEOUT, _TEST_TIMEOUT),
     )
-    route = _draft_route(provider, model_name, payload.model_settings, payload.task)
+    route = Route(provider, model, draft_profile(provider, model))
+    if not route.profile.supports_task(payload.task):
+        raise _probe_error(
+            422,
+            "model_task_unsupported",
+            f"该模型的能力档案未包含 {payload.task} 任务，可在模型能力中调整。",
+        )
     return route, keys, health
 
 
@@ -407,26 +411,31 @@ async def _run_model_probe(
         tuple[Route, Any, float]: 线路、请求结果与耗时 (毫秒)
     """
     route, keys, health = await _model_target(payload)
-    route_name = f"{health.name if health else None}/{route.model.name}"
+    route_name = scope_id(health or route.provider, route.model.name)
     started = time.monotonic()
     try:
         key, result = await _try_keys(keys, health, lambda key: call(route, key))
     except HTTPException:
         raise
     except Exception as error:
+        if isinstance(error, LLMException):
+            error.details["route"] = route_name[:10]
         logger.warning(
             f"AI 模型{label}失败 | task={payload.task} | "
-            f"error={error.__class__.__name__}",
+            f"{error_summary(error, label)}",
             "WebUi",
         )
-        if health and isinstance(error, LLMException | httpx.HTTPError):
+        if health and (
+            isinstance(error, httpx.HTTPError)
+            or (isinstance(error, LLMException) and error.should_failover)
+        ):
             health_manager.record_route_failure(
                 route_name, error, get_llm_config().client_settings.route_cooldown
             )
-        raise _map_probe_error(error) from error
+        raise _map_probe_error(error) from None
     latency_ms = (time.monotonic() - started) * 1000
     if health:
-        health_manager.record_key_success(health.name, key)
+        health_manager.record_key_success(health, key)
         health_manager.record_route_success(route_name)
     return route, result, latency_ms
 
@@ -439,13 +448,11 @@ async def _run_model_probe(
 )
 async def discover_models(payload: ProviderDiscoveryRequest) -> Result:
     provider, keys, health = await _probe_target(
-        provider_name=payload.provider_name,
-        saved_provider_name=payload.saved_provider_name,
-        preset=payload.preset,
-        protocol=payload.protocol,
-        base_url=payload.base_url,
-        api_key=payload.api_key,
-        expected_revision=payload.expected_revision,
+        payload,
+        _saved_provider(
+            payload.saved_provider_name or payload.provider_name,
+            payload.expected_revision,
+        ),
     )
     started = time.monotonic()
     try:
@@ -454,20 +461,25 @@ async def discover_models(payload: ProviderDiscoveryRequest) -> Result:
         )
     except HTTPException:
         raise
-    except (LLMException, httpx.HTTPError) as error:
+    except Exception as error:
         logger.warning(
-            "AI Provider 探测失败 | "
-            f"protocol={provider.protocol} | error={error.__class__.__name__}",
+            error_summary(error, "模型发现"),
             "WebUi",
         )
-        raise _map_probe_error(error) from error
+        raise _map_probe_error(error) from None
     latency = round((time.monotonic() - started) * 1000)
     if health:
-        health_manager.record_key_success(health.name, key)
+        health_manager.record_key_success(health, key)
     saved = _saved_provider(payload.saved_provider_name or payload.provider_name, None)
-    if saved is None or (saved.protocol, saved.base_url) == (
-        provider.protocol,
-        provider.base_url,
+    if (
+        health
+        and saved
+        and saved.name == provider.name
+        and (saved.protocol, saved.base_url)
+        == (
+            provider.protocol,
+            provider.base_url,
+        )
     ):
         save_snapshots(provider, models)
         clear_all_cache()
@@ -498,14 +510,14 @@ async def update_catalog() -> Result:
     try:
         status = await refresh_catalog()
     except Exception as error:
-        logger.warning(f"模型能力库更新失败: {error}", "WebUi")
+        logger.warning(error_summary(error, "模型能力库更新"), "WebUi")
         raise HTTPException(
             status_code=502,
             detail={
                 "code": "catalog_refresh_failed",
-                "message": f"能力库下载失败，请检查网络代理或能力库地址: {error}",
+                "message": "能力库下载失败，请检查网络代理或能力库地址。",
             },
-        ) from error
+        ) from None
     clear_all_cache()
     return Result.ok(status)
 
@@ -536,14 +548,27 @@ async def test_model(payload: ModelTestRequest) -> Result:
 )
 async def check_model(payload: ModelCheckRequest) -> Result:
     items = [item for item in payload.items if item in CHECK_ITEMS]
+    temporary = bool(
+        (payload.api_key or "").strip()
+        or payload.draft_only
+        or payload.headers is not None
+        or payload.params is not None
+    )
+    check = check_draft if temporary else run_check
     route, results, latency_ms = await _run_model_probe(
-        payload, "核验", lambda route, key: run_check(route, key, items)
+        payload, "核验", lambda route, key: check(route, key, items)
     )
     return Result.ok(
         {
             "latency_ms": round(latency_ms),
             "results": results,
-            "check": check_status(route.provider, route.model),
+            "check": {
+                "status": "checked",
+                "checked_at": time.time(),
+                "results": results,
+            }
+            if temporary
+            else check_status(route.provider, route.model),
             "resolved_profile": jsonable_encoder(
                 model_dump(draft_profile(route.provider, route.model))
             ),

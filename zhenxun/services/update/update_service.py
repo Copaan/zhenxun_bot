@@ -637,6 +637,11 @@ def _update_job(job_id: str, **changes: Any) -> dict[str, Any]:
     return job
 
 
+def update_in_progress() -> bool:
+    """更新任务是否正在准备或应用，包含尚未生成待重启记录的阶段。"""
+    return _ACTIVE_TASK is not None and not _ACTIVE_TASK.done()
+
+
 def pending_job() -> dict[str, Any] | None:
     if not _PENDING_FILE.is_file():
         return None
@@ -653,7 +658,7 @@ def pending_job() -> dict[str, Any] | None:
     }
 
 
-def applied_update_pending() -> bool:
+def applied_update_pending(*, core_synced: bool = False) -> bool:
     """已进入恢复处理的历史任务不再触发新一轮健康检查。"""
     if not _APPLIED_FILE.is_file():
         return False
@@ -662,8 +667,44 @@ def applied_update_pending() -> bool:
         job_id = str(applied["job_id"])
         job = read_job(job_id)
     except (KeyError, TypeError, OSError, ValueError, UpdateServiceError):
-        return True
+        return not core_synced
+    if core_synced:
+        return (
+            job.get("job_id") == job_id
+            and job.get("state") == "verifying"
+            and applied.get("skip_dependency_sync") is False
+        )
     return job.get("job_id") != job_id or job.get("state") != "failed"
+
+
+def expected_restore_mode(record: dict | None) -> str | None:
+    """只接受更新应用之前已存在的迁移维护状态，不豁免新启动故障。"""
+    if not record or record.get("state") not in {"recovery_required", "rolled_back"}:
+        return None
+    try:
+        applied = json.loads(_APPLIED_FILE.read_text("utf-8"))
+        job = read_job(applied["job_id"])
+        if (
+            applied["component"] != "bot"
+            or job["component"] != "bot"
+            or job["job_id"] != applied["job_id"]
+            or job["state"] != "verifying"
+        ):
+            return None
+        since = datetime.fromisoformat(record["recovery_since"])
+        when = datetime.fromisoformat(applied["applied_at"])
+        if since <= when:
+            if record["state"] == "recovery_required":
+                return "management_only"
+            if (
+                record.get("setup_account")
+                and record.get("rollback_confirmed")
+                and when <= datetime.fromisoformat(record["updated_at"])
+            ):
+                return "setup_only"
+    except (OSError, TypeError, ValueError, KeyError, UpdateServiceError):
+        return None
+    return None
 
 
 def is_legacy_dependency_failure(job: dict[str, Any]) -> bool:
@@ -2302,7 +2343,7 @@ async def create_update_job(
 ) -> dict[str, Any]:
     global _ACTIVE_TASK, _ACTIVE_JOB_ID
     async with _JOB_LOCK:
-        if _ACTIVE_TASK is not None and not _ACTIVE_TASK.done():
+        if update_in_progress():
             raise UpdateServiceError("update_in_progress")
         if _PENDING_FILE.exists() or (component == "bot" and applied_update_pending()):
             raise UpdateServiceError("pending_update_exists")
@@ -2472,12 +2513,16 @@ def _replace_package(source: Path, destination: Path) -> None:
         source: 新的 zhenxun 包目录
         destination: 要替换的 zhenxun 包目录
     """
+    # 先确认备份可读，不能在回滚源缺失时清空当前本体。
+    items = list(source.iterdir())
+    if (destination / "cli.py").is_file() and not (source / "cli.py").is_file():
+        raise UpdateServiceError("bot_package_incomplete")
     destination.mkdir(parents=True, exist_ok=True)
     keep_plugins = (destination / "plugins").exists()
     for item in destination.iterdir():
         if item.name != "plugins":
             _remove_entry(item)
-    for item in source.iterdir():
+    for item in items:
         if item.name == "plugins" and keep_plugins:
             continue
         target = destination / item.name
@@ -2620,7 +2665,7 @@ def _sync_dependencies(*, backup: Path | None = None, rollback: bool = False) ->
         rollback: 是否正在恢复备份
     """
     if not (_ROOT / "uv.lock").is_file():
-        return
+        raise UpdateServiceError("project_lock_missing")
     from zhenxun.services.nonebot_store.dependencies import (
         DependencyAnalysisError,
         project_closure,

@@ -383,11 +383,25 @@ class DshBindings:
         extra = binding.extra or {}
         keep = {
             key: extra[key]
-            for key in ("workspace", "identity", "persona")
+            for key in ("workspace", "identity", "persona", "home_identity")
             if extra.get(key) is not None
         }
         # 创建远端会话不代表已收到首条输入，轮换说明随新绑定保留到提交确认。
         keep["pending_recovery"] = reason
+        # 同源重建保留最近一次确认的来源和历史范围；主动隔离不继承正文或收据。
+        if reason == "provider_changed":
+            keep["sdk_isolated"] = True
+        else:
+            for key in (
+                "sdk_route",
+                "sdk_scope",
+                "sdk_isolated",
+                "delivery_issue",
+                "delivery_note",
+                "delivery_receipt",
+            ):
+                if extra.get(key):
+                    keep[key] = extra[key]
         async with in_transaction() as connection:
             await cls.close(binding, reason, using_db=connection)
             return await cls.reserve(
@@ -522,11 +536,7 @@ class DshBindings:
             raise BindingConflict("这条消息已处理或正在处理中，未重复提交。")
         item = await cls.route(session_id, transport, mode, extra or {})
         flight = item.get("inflight")
-        if (
-            flight
-            and flight.get("boot") != BOOT_ID
-            and item.get("quarantined") != "previous_boot_interrupted"
-        ):
+        if flight and flight.get("boot") != BOOT_ID and not item.get("quarantined"):
             try:
                 await cls.save(item, quarantined="previous_boot_interrupted")
             except BindingConflict:
@@ -715,6 +725,7 @@ class DshBindings:
             unresolved = extra.get("unresolved_run") or {}
             if input_id in (
                 extra.get("source_input") if row.run_id else None,
+                extra.get("accepted_input"),
                 extra.get("overflow_input"),
                 unresolved.get("input_id") if isinstance(unresolved, dict) else None,
             ):

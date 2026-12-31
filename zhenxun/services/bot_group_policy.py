@@ -8,6 +8,7 @@ from zhenxun.models.group_plugin_setting import GroupPluginSetting, build_scope_
 from zhenxun.services.db_context.write import CacheUnavailable, on_publication_failed
 from zhenxun.services.log import logger
 from zhenxun.services.plugin_policy import (
+    PluginPolicyConflict,
     PluginPolicyError,
     PluginPolicyNotFound,
     _decode_modules,
@@ -43,6 +44,25 @@ def group_key(bot_id, platform_scope, group_id, channel_id=None):
 
 def key_fields(key):
     return dict(zip(("bot_id", "platform_scope", "group_id", "channel_id"), key))
+
+
+async def _console_rows(identities, connection, *fields):
+    """分段读取精确群资料；同群同频道记录不唯一时不猜测。"""
+    from zhenxun.models.group_console import GroupConsole
+
+    wanted = set(identities)
+    ids = list({pair[0] for pair in wanted})
+    unique = {}
+    for start in range(0, len(ids), 400):
+        for row in (
+            await GroupConsole.filter(group_id__in=ids[start : start + 400])
+            .using_db(connection)
+            .values("group_id", "channel_id", *fields)
+        ):
+            pair = row["group_id"], row["channel_id"]
+            if pair in wanted:
+                unique[pair] = None if pair in unique else row
+    return [row for row in unique.values() if row is not None]
 
 
 class BotGroupPolicyService:
@@ -173,6 +193,17 @@ class BotGroupPolicyService:
         self._stale.update(keys)
         for key in keys:
             self._stale_marks[key] = self._stale_marks.get(key, 0) + 1
+
+    @staticmethod
+    async def clear_pause_receipts(bot_id, connection):
+        """仅随账号删除本体的暂停收据，保留各插件自己的群设置。"""
+        await (
+            GroupPluginSetting.filter(
+                bot_id=bot_id, plugin_name=_INACTIVE_TASKS_SETTING
+            )
+            .using_db(connection)
+            .delete()
+        )
 
     def forget_bot(self, bot_id):
         """移除账号已加载的群聊与私聊策略和已知群
@@ -322,13 +353,12 @@ class BotGroupPolicyService:
                         self._accept_row(key, row)
             self._memberships.update(keys)
 
-    async def list_groups(self, bot_id):
-        from zhenxun.models.group_console import GroupConsole
-
-        bot_id = await plugin_policy_service._resolve_bot_id(bot_id)
-        account = await plugin_policy_service.get_account(bot_id)
+    async def list_groups(self, bot_id, *, account=None):
+        if account is None:
+            account = await plugin_policy_service.get_account(bot_id)
+        bot_id = account["bot_id"]
         rows = await BotGroupMembership.filter(bot_id=bot_id).order_by(
-            "group_name", "group_id"
+            "group_name", "group_id", "platform_scope", "channel_id"
         )
         missing = {
             row.group_id
@@ -339,9 +369,9 @@ class BotGroupPolicyService:
         }
         names = {}
         if missing:
-            for group in await GroupConsole.filter(
-                group_id__in=missing, channel_id__isnull=True
-            ).values("group_id", "group_name", "platform"):
+            for group in await _console_rows(
+                [(gid, None) for gid in missing], None, "group_name", "platform"
+            ):
                 if (
                     group["platform"] in _LEGACY_PLATFORMS
                     and group["group_name"]
@@ -375,118 +405,174 @@ class BotGroupPolicyService:
         row = await BotGroupPluginPolicy.get_or_none(**key_fields(key)).using_db(
             connection
         )
-        blocks = (
-            {field: sorted(getattr(row, field) or []) for field in _BLOCK_FIELDS}
-            if row
-            else await self._initial_blocks(key, connection)
-        )
+        initial = None if row else await self._initial_blocks(key, connection)
+        return row, self._state_payload(key, row, initial)
+
+    @staticmethod
+    def _state_payload(key, row, initial):
+        """正向与反向读取使用同一份完整修订，包含其他功能和锁定。"""
         state = {
             **key_fields(key),
-            **blocks,
+            **(
+                {field: sorted(getattr(row, field) or []) for field in _BLOCK_FIELDS}
+                if row
+                else initial
+            ),
             "revision_number": row.revision if row else 0,
             "migration_version": row.migration_version if row else 0,
         }
         state["revision"] = _revision(state)
-        return row, state
+        return state
 
     async def _initial_blocks(self, key, connection=None):
-        """尚无策略记录的作用域的初始禁用列表
-
-        私聊为空；群聊优先导入旧群资料中的禁用列表，否则使用进群默认禁用的插件与被动技能。
-
-        参数:
-            key: 作用域
-            connection: 数据库连接
-
-        返回:
-            dict[str, list[str]]: 四个禁用列表
-        """
-        from zhenxun.models.group_console import GroupConsole
-
         if key[1] == "private":
             return {field: [] for field in _BLOCK_FIELDS}
-        if key[1] == "qq_client" and (
-            legacy := await self._legacy_blocks(key, connection)
-        ):
-            return legacy
-        return {
-            "block_plugins": sorted(
-                await GroupConsole._get_plugin_modules(default_status=False)
-            ),
-            "block_tasks": sorted(
-                await GroupConsole._get_task_modules(default_status=False)
-            ),
-            "forced_plugins": [],
-            "forced_tasks": [],
-        }
+        return (await self._initial_groups([key], connection))[key]
 
-    async def _legacy_blocks(self, key, connection=None):
-        """从旧群资料导入禁用列表
-
-        仅导入唯一、平台为 QQ 客户端且禁用列表不全为空的旧记录，并补上旧记录建立后
-        新增的默认禁用被动技能；不在当前插件目录中的模块会被丢弃。
-
-        参数:
-            key: 作用域
-            connection: 数据库连接
-
-        返回:
-            dict[str, list[str]] | None: 四个禁用列表，没有可导入的旧记录时为 None
-        """
+    @staticmethod
+    async def _initial_groups(keys, connection=None):
+        """只读预览未初始化的群，优先采用唯一的旧群资料，其余使用新群默认。"""
         from zhenxun.models.group_console import GroupConsole
         from zhenxun.models.plugin_policy import PluginPolicyMigration
 
-        groups = await GroupConsole.filter(
-            group_id=key[2], channel_id=key[3] or None
-        ).using_db(connection)
-        if len(groups) != 1 or groups[0].platform not in _LEGACY_PLATFORMS:
-            return None
-        blocks = {
-            target: set(_decode_modules(getattr(groups[0], source)))
-            for target, source in (
-                ("block_plugins", "block_plugin"),
-                ("block_tasks", "block_task"),
-                ("forced_plugins", "superuser_block_plugin"),
-                ("forced_tasks", "superuser_block_task"),
+        if not keys:
+            return {}
+        old = {}
+        for group in await _console_rows(
+            [(k[2], k[3] or None) for k in keys if k[1] == "qq_client"],
+            connection,
+            "platform",
+            "block_plugin",
+            "block_task",
+            "superuser_block_plugin",
+            "superuser_block_task",
+        ):
+            if group["platform"] not in _LEGACY_PLATFORMS:
+                continue
+            blocks = {
+                target: set(_decode_modules(group[source]))
+                for target, source in (
+                    ("block_plugins", "block_plugin"),
+                    ("block_tasks", "block_task"),
+                    ("forced_plugins", "superuser_block_plugin"),
+                    ("forced_tasks", "superuser_block_task"),
+                )
+            }
+            if any(blocks.values()):
+                old[group["group_id"], group["channel_id"] or ""] = blocks
+        if old:
+            for receipt in await PluginPolicyMigration.filter(
+                key__startswith="task-create:"
+            ).using_db(connection):
+                for pair in receipt.previous.get("groups", []):
+                    if tuple(pair) in old:
+                        old[tuple(pair)]["block_tasks"].update(
+                            receipt.previous.get("block_tasks", [])
+                        )
+            plugins, tasks = plugin_policy_service._catalog_modules(
+                await plugin_policy_service.catalog()
             )
-        }
-        if not any(blocks.values()):
-            return None
-        for receipt in await PluginPolicyMigration.filter(
-            key__startswith="task-create:"
-        ).using_db(connection):
-            if [key[2], key[3]] in receipt.previous.get("groups", []):
-                blocks["block_tasks"] |= set(receipt.previous.get("block_tasks", []))
-        plugins, tasks = plugin_policy_service._catalog_modules(
-            await plugin_policy_service.catalog()
+            for blocks in old.values():
+                for field, modules in blocks.items():
+                    modules.intersection_update(
+                        tasks if field.endswith("tasks") else plugins
+                    )
+        result = {}
+        defaults = None
+        for key in keys:
+            if key[1] == "qq_client" and key[2:] in old:
+                result[key] = {f: sorted(v) for f, v in old[key[2:]].items()}
+            else:
+                if defaults is None:
+                    defaults = {
+                        "block_plugins": sorted(
+                            await GroupConsole._get_plugin_modules(default_status=False)
+                        ),
+                        "block_tasks": sorted(
+                            await GroupConsole._get_task_modules(default_status=False)
+                        ),
+                        "forced_plugins": [],
+                        "forced_tasks": [],
+                    }
+                result[key] = defaults
+        return result
+
+    @staticmethod
+    async def _group_contexts(keys):
+        """与消息鉴权按相同的平台、群和频道查找群资料，不补建群。"""
+        from zhenxun.services.cache.runtime_snapshot import QQ_API_GROUP_LEVEL
+        from zhenxun.services.platform_identity import (
+            is_namespaced_scope,
+            scoped_group_id,
         )
-        return {
-            field: sorted(modules & (tasks if field.endswith("tasks") else plugins))
-            for field, modules in blocks.items()
+
+        identities = {
+            key: (
+                scoped_group_id(key[2], key[1]),
+                None if is_namespaced_scope(key[1]) else key[3] or None,
+            )
+            for key in keys
+            if key[1] != "qq_api"
         }
+        rows = await _console_rows(
+            identities.values(), None, "level", "status", "is_super"
+        )
+        profiles = {
+            (row["group_id"], row["channel_id"]): {
+                field: row[field] for field in ("level", "status", "is_super")
+            }
+            for row in rows
+        }
+        return {
+            key: {"is_super": False, "status": True, "level": QQ_API_GROUP_LEVEL}
+            if key[1] == "qq_api"
+            else profiles.get(identities[key])
+            for key in keys
+        }
+
+    def _publication_pending(self, key, account):
+        from zhenxun.services.cache.runtime_cache import GroupMemoryCache
+
+        return (
+            key in self._stale
+            or account["publication_pending"]
+            or (
+                key[1] not in {"private", "qq_api"}
+                and GroupMemoryCache._publication_failed
+            )
+        )
+
+    @staticmethod
+    def _scene_decisions(items, kind, state, account, group):
+        """单群与单功能视图共用同一套账号、平台和场景限制。"""
+        scope = state["platform_scope"]
+        return plugin_policy_service.decisions(
+            items,
+            private=scope == "private",
+            account=account[f"block_{kind}"],
+            local=state[f"block_{kind}"],
+            forced=state[f"forced_{kind}"],
+            super_group=bool(group and group["is_super"]),
+            group=group,
+            qq_api=account["qq_api"] if scope == "private" else scope == "qq_api",
+            bot_enabled=account["bot_enabled"],
+        )
 
     async def _view(self, key):
         row, state = await self._state(key)
         catalog = await plugin_policy_service.catalog()
         account = await plugin_policy_service.get_account(key[0], catalog=catalog)
         private = key[1] == "private"
-        super_group = False
+        group = None
+        paused = set()
+        pause_unknown = False
         if not private:
-            from zhenxun.models.group_console import GroupConsole
-
-            super_group = await GroupConsole.filter(
-                group_id=key[2], channel_id=key[3] or None, is_super=True
-            ).exists()
-        decisions = {
-            kind: plugin_policy_service.decisions(
-                catalog[kind],
-                private=private,
-                account=account[f"block_{kind}"],
-                local=state[f"block_{kind}"],
-                forced=state[f"forced_{kind}"],
-                super_group=super_group,
-                bot_enabled=account["bot_enabled"],
+            group = (await self._group_contexts([key]))[key]
+            paused, pause_unknown = self._pause_state(
+                await self._inactive_snapshot(key), state
             )
+        decisions = {
+            kind: self._scene_decisions(catalog[kind], kind, state, account, group)
             for kind in ("plugins", "tasks")
         }
         return {
@@ -506,10 +592,159 @@ class BotGroupPolicyService:
                 set(state["block_tasks"]) - {p["module"] for p in catalog["tasks"]}
             ),
             "effective": decisions,
+            "group_context": group,
+            "auto_paused_tasks": sorted(paused),
+            "pause_unknown": pause_unknown,
             "source": "database",
             "editable_scope": key_fields(key),
-            "publication_pending": key in self._stale,
+            "publication_pending": self._publication_pending(key, account),
         }
+
+    def _pause_state(self, snapshot, state):
+        if snapshot is None:
+            return set(), False
+        try:
+            data = self._inactive_snapshot_data(snapshot)
+            return set(data["auto_added"]).intersection(state["block_tasks"]), False
+        except PluginPolicyError:
+            return set(), True
+
+    async def feature_groups(self, bot_id, kind, module):
+        """返回单账号、单功能的已知群投影，供前端在同一快照上筛选分页。"""
+        catalog = await plugin_policy_service.catalog(display=True)
+        matches = [item for item in catalog[kind] if item["module"] == module]
+        if not matches:
+            raise PluginPolicyNotFound("功能不存在或不支持群设置")
+        if len(matches) != 1 or matches[0]["ambiguous"]:
+            raise PluginPolicyError("模块标识不唯一")
+        feature = matches[0]
+        account = await plugin_policy_service.get_account(bot_id, catalog=catalog)
+        if bot_id != account["bot_id"]:
+            raise PluginPolicyError("请使用准确的机器人账号标识")
+        members = await self.list_groups(bot_id, account=account)
+        keys = {
+            group_key(bot_id, m["platform_scope"], m["group_id"], m["channel_id"]): m
+            for m in members
+            if m["platform_scope"] not in {"private", ""}
+        }
+        rows = {
+            group_key(bot_id, r.platform_scope, r.group_id, r.channel_id): r
+            for r in await BotGroupPluginPolicy.filter(bot_id=bot_id).only(
+                "platform_scope",
+                "group_id",
+                "channel_id",
+                "revision",
+                "migration_version",
+                *_BLOCK_FIELDS,
+            )
+        }
+        initial = await self._initial_groups(keys.keys() - rows.keys())
+        groups = await self._group_contexts(keys)
+        receipts = {}
+        if kind == "tasks":
+            for snapshot in await GroupPluginSetting.filter(
+                bot_id=bot_id, plugin_name=_INACTIVE_TASKS_SETTING
+            ):
+                receipts[
+                    (
+                        bot_id,
+                        snapshot.platform_scope,
+                        snapshot.group_id,
+                        snapshot.channel_id,
+                    )
+                ] = snapshot
+        result = []
+        account[f"block_{kind}"] = set(account[f"block_{kind}"])
+        for key, member in keys.items():
+            state = self._state_payload(key, rows.get(key), initial.get(key))
+            decision = self._scene_decisions(
+                [feature], kind, state, account, groups[key]
+            )[0]
+            paused, unknown = self._pause_state(receipts.get(key), state)
+            result.append(
+                {
+                    **key_fields(key),
+                    "group_name": member["group_name"],
+                    "initialized": bool(state["migration_version"]),
+                    "revision": state["revision"],
+                    **decision,
+                    "paused": module in paused,
+                    "pause_unknown": unknown,
+                    "publication_pending": self._publication_pending(key, account),
+                }
+            )
+        return {
+            "feature": {**feature, "kind": kind},
+            "bot_id": bot_id,
+            "connected": account["connected"],
+            "bot_enabled": account["bot_enabled"],
+            "account_enabled": module not in account[f"block_{kind}"],
+            "groups": result,
+        }
+
+    async def update_feature_groups(self, bot_id, kind, module, enabled, targets):
+        """一次只允许一个功能；独立提交每个群，不修改其他层或整组回放。"""
+        from zhenxun.models.plugin_info import PluginInfo
+        from zhenxun.models.task_info import TaskInfo
+
+        if not targets or len(targets) > 32 or kind not in ("plugins", "tasks"):
+            raise PluginPolicyError("请选择一个功能和 1 至 32 个群")
+        revisions = {}
+        for target in targets:
+            key = group_key(
+                bot_id,
+                target["platform_scope"],
+                target["group_id"],
+                target["channel_id"],
+            )
+            if key[1] in {"private", ""} or not _valid_group_id(key[1], key[2]):
+                raise PluginPolicyError("群身份无效")
+            if key in revisions:
+                raise PluginPolicyError("目标群重复")
+            revisions[key] = target["expected_revision"]
+
+        def change(state):
+            field = f"block_{kind}"
+            blocked = set(state[field])
+            if enabled:
+                blocked.discard(module)
+            else:
+                blocked.add(module)
+            return {**state, field: sorted(blocked)}
+
+        results = []
+        async with runtime_mutation_coordinator.operation(
+            "plugin_policy_feature", fail_if_busy=True
+        ):
+            if bot_id != await plugin_policy_service._resolve_bot_id(bot_id):
+                raise PluginPolicyError("请使用准确的机器人账号标识")
+            task = kind == "tasks"
+            model = TaskInfo if task else PluginInfo
+            plugin_policy_service._selected_rows(
+                await model.filter(module=module), {module}, task=task, default=True
+            )
+            for key, revision in revisions.items():
+                message = ""
+                try:
+                    status = await self._write(
+                        key,
+                        change,
+                        revision,
+                        feature=(kind, module),
+                    )
+                except PluginPolicyConflict:
+                    status, message = "conflict", "群设置已变化，请重新核对"
+                except PluginPolicyNotFound as error:
+                    status, message = "skipped", str(error)
+                except PluginPolicyError as error:
+                    status, message = "failed", str(error)
+                except Exception as error:
+                    logger.error("修改单群启用范围异常", "plugin_policy", e=error)
+                    status, message = "unknown", "保存结果未知，请核对落库状态"
+                results.append(
+                    {**key_fields(key), "status": status, "message": message}
+                )
+        return results
 
     async def get_group(self, bot_id, scope, group_id, channel_id=""):
         if not _valid_group_id(scope, group_id):
@@ -632,6 +867,8 @@ class BotGroupPolicyService:
         inactive_action=None,
         inactive_modules=(),
         guard=None,
+        feature=None,
+        import_modules=None,
     ):
         from zhenxun.models.bot_console import BotConsole
         from zhenxun.services.db_context.write import defer, require_publication
@@ -649,11 +886,29 @@ class BotGroupPolicyService:
                     )
                     if parent is None:
                         raise PluginPolicyNotFound("机器人账号不存在")
+                    if feature is not None or (
+                        import_modules is not None and key[1] != "private"
+                    ):
+                        member = (
+                            await BotGroupMembership.filter(**key_fields(key))
+                            .using_db(connection)
+                            .select_for_update()
+                            .first()
+                        )
+                        if member is None:
+                            raise PluginPolicyNotFound("群关联已失效")
                     row, current = await self._state(key, connection)
                     if expected_revision is not None:
                         plugin_policy_service._check_revision(
                             expected_revision, current["revision"]
                         )
+                    changed = transform(current)
+                    if feature is not None:
+                        kind, module = feature
+                        if module in current[f"forced_{kind}"]:
+                            return "locked"
+                        if changed == current:
+                            return "unchanged"
                     snapshot = await self._inactive_snapshot(key, connection, lock=True)
                     snapshot_present = snapshot is not None
                     snapshot_data = None
@@ -665,7 +920,6 @@ class BotGroupPolicyService:
                         return False
                     if snapshot_present:
                         snapshot_data = self._inactive_snapshot_data(snapshot)
-                    changed = transform(current)
                     if inactive_action == "resume":
                         changed = {
                             **changed,
@@ -674,11 +928,22 @@ class BotGroupPolicyService:
                                 - set(snapshot_data["auto_added"])
                             ),
                         }
-                    catalog_plugins, catalog_tasks = (
-                        plugin_policy_service._catalog_modules(
-                            await plugin_policy_service.catalog()
+                    if import_modules is not None:
+                        catalog_plugins, catalog_tasks = import_modules
+                    elif feature is None:
+                        catalog_plugins, catalog_tasks = (
+                            plugin_policy_service._catalog_modules(
+                                await plugin_policy_service.catalog()
+                            )
                         )
-                    )
+                    else:
+                        # 互斥区内已核对该功能，其他模块仅允许原样保留。
+                        kind, module = feature
+                        catalog_plugins, catalog_tasks = (
+                            ({module}, set())
+                            if kind == "plugins"
+                            else (set(), {module})
+                        )
                     modules = (catalog_plugins, catalog_tasks | set(extra_tasks))
                     plugins, tasks = plugin_policy_service._validate_modules(
                         modules,
@@ -697,6 +962,13 @@ class BotGroupPolicyService:
                         preserve_plugins=current["forced_plugins"],
                         preserve_tasks=current["forced_tasks"],
                     )
+                    if expected_revision is not None and feature is None:
+                        await plugin_policy_service.check_module_changes(
+                            current,
+                            plugins,
+                            tasks,
+                            locks={"plugins": forced_plugins, "tasks": forced_tasks},
+                        )
                     if guard is not None and not guard():
                         raise _InactivePauseCancelled
                     if inactive_action == "pause":
@@ -737,6 +1009,14 @@ class BotGroupPolicyService:
                         )
                     if guard is not None and not guard():
                         raise _InactivePauseCancelled
+                    if (
+                        import_modules is not None
+                        and row is not None
+                        and row.migration_version
+                        and changed == current
+                        and (snapshot is None or snapshot_data == snapshot.settings)
+                    ):
+                        return
                     fields = {
                         "block_plugins": plugins,
                         "block_tasks": tasks,
@@ -773,7 +1053,7 @@ class BotGroupPolicyService:
                     elif inactive_action == "resume":
                         await snapshot.delete(using_db=connection)
                         snapshot_present = False
-                    elif snapshot is not None and touched_tasks != ():
+                    elif snapshot is not None and snapshot_data != snapshot.settings:
                         snapshot.settings = snapshot_data
                         await snapshot.save(
                             using_db=connection, update_fields=["settings"]
@@ -798,6 +1078,10 @@ class BotGroupPolicyService:
                 raise
         if inactive_action is not None:
             return True
+        if feature is not None:
+            return "pending" if key in self._stale else "saved"
+        if import_modules is not None:
+            return
         return await self._view(key)
 
     async def update_group(
@@ -822,7 +1106,8 @@ class BotGroupPolicyService:
                 block_plugins, block_tasks, forced_plugins, forced_tasks
             ),
             expected_revision,
-            touched_tasks=touched_tasks,
+            # 常规保存只接管显式指定或确实改动的任务，整份导入才接管全部。
+            touched_tasks=touched_tasks or (),
         )
 
     async def update_private(
@@ -1098,10 +1383,10 @@ class BotGroupPolicyService:
         for row in await BotGroupPluginPolicy.all().order_by(
             "bot_id", "platform_scope", "group_id", "channel_id"
         ):
-            _, state = await self._state(
-                group_key(row.bot_id, row.platform_scope, row.group_id, row.channel_id)
+            key = group_key(
+                row.bot_id, row.platform_scope, row.group_id, row.channel_id
             )
-            scopes.append(expected(state))
+            scopes.append(expected(self._state_payload(key, row, None)))
         accounts = [
             expected(await plugin_policy_service.get_account(account["bot_id"]))
             for account in await plugin_policy_service.list_accounts()
@@ -1114,12 +1399,38 @@ class BotGroupPolicyService:
                 expected(policy)
                 for policy in await plugin_policy_service.list_policies()
             ],
-            "global_policy": expected(await plugin_policy_service.global_state()),
+            "global_policy": expected(
+                await plugin_policy_service.global_state(for_export=True)
+            ),
             "global_tasks": expected(
-                await plugin_policy_service.global_state(task=True)
+                await plugin_policy_service.global_state(task=True, for_export=True)
             ),
             "authority": "database",
         }
+
+    def import_pending(self, document) -> bool:
+        """提交后核对本次导入涉及的缓存，不把发布异常当作数据库回滚。"""
+        from zhenxun.services.cache.runtime_cache import BotMemoryCache
+
+        return bool(
+            (
+                document.global_policy
+                and plugin_policy_service.global_publication_pending()
+            )
+            or (
+                document.global_tasks
+                and plugin_policy_service.global_publication_pending(task=True)
+            )
+            or (
+                (document.accounts or document.policies)
+                and BotMemoryCache._publication_failed
+            )
+            or any(
+                group_key(r.bot_id, r.platform_scope, r.group_id, r.channel_id)
+                in self._stale
+                for r in document.scopes
+            )
+        )
 
     async def import_document(self, document) -> int:
         """在同一事务内导入插件策略，任一修订号不匹配则整体回滚
@@ -1138,6 +1449,17 @@ class BotGroupPolicyService:
         from zhenxun.models.task_info import TaskInfo
 
         service = plugin_policy_service
+        # 保留小文档原有额度；大文档不能超过本实例可以导出的记录数。
+        for items, model in (
+            (document.scopes, BotGroupPluginPolicy),
+            (document.policies, PluginPolicy),
+        ):
+            if len(items) > 256 and len(items) > await model.all().count():
+                raise PluginPolicyError("策略文档超出本实例记录数，请重新导出")
+        if len(document.accounts) > 256 and len(document.accounts) > len(
+            await service._known_accounts()
+        ):
+            raise PluginPolicyError("策略文档超出本实例账号数，请重新导出")
         scopes = sorted(
             document.scopes,
             key=lambda row: (
@@ -1159,49 +1481,49 @@ class BotGroupPolicyService:
             raise PluginPolicyError("重复的账号或模板")
         async with runtime_mutation_coordinator.operation("plugin_policy_import"):
             async with in_transaction() as connection:
-                locked = [PluginPolicy, BotConsole]
-                if document.global_policy:
-                    locked.append(PluginInfo)
-                if document.global_tasks:
-                    locked.append(TaskInfo)
-                for model in locked:
-                    await (
-                        model.all()
-                        .using_db(connection)
-                        .select_for_update()
-                        .order_by("id")
-                    )
+                policies = {
+                    p.id: p
+                    for p in await PluginPolicy.all()
+                    .using_db(connection)
+                    .select_for_update()
+                    .order_by("id")
+                }
+                await (
+                    BotConsole.all()
+                    .using_db(connection)
+                    .select_for_update()
+                    .order_by("id")
+                )
                 for row in document.accounts:
                     current = await service.get_account(row.bot_id)
                     service._check_revision(row.expected_revision, current["revision"])
-                if document.global_policy:
-                    state = await service.global_state()
-                    service._check_revision(
-                        document.global_policy.expected_revision, state["revision"]
-                    )
-                    for module, values in sorted(
-                        document.global_policy.plugins.items()
-                    ):
-                        await service.set_global_settings(
-                            module,
-                            default_status=values.default_status,
-                            block_type=values.block_type
-                            or (None if values.status else "ALL"),
+                for section, model in (
+                    (document.global_policy, PluginInfo),
+                    (document.global_tasks, TaskInfo),
+                ):
+                    if section is not None:
+                        rows = await (
+                            model.all()
+                            .using_db(connection)
+                            .select_for_update()
+                            .order_by("id")
                         )
-                if document.global_tasks:
-                    state = await service.global_state(task=True)
-                    service._check_revision(
-                        document.global_tasks.expected_revision, state["revision"]
-                    )
-                    for module, values in sorted(document.global_tasks.tasks.items()):
-                        await service.set_global(module, values.status, task=True)
-                        await service.set_global(
-                            module, values.default_status, task=True, default=True
+                        await service.import_global(
+                            section, rows, connection, task=model is TaskInfo
                         )
                 for row in sorted(document.policies, key=lambda item: item.id):
+                    expected = row.expected_revision
+                    # 旧 V1 修订只包含模板正文，必须同时匹配原文档的绑定名单。
+                    policy = policies.get(row.id)
+                    if policy and row.bound_bot_ids is not None:
+                        payload = service._policy_payload(policy)
+                        if expected == _revision(payload):
+                            expected = service._policy_view(policy, row.bound_bot_ids)[
+                                "revision"
+                            ]
                     await service.update_policy(
                         row.id,
-                        expected_revision=row.expected_revision,
+                        expected_revision=expected,
                         name=row.name,
                         description=row.description,
                         block_plugins=row.block_plugins,
@@ -1209,6 +1531,14 @@ class BotGroupPolicyService:
                     )
                 for row in sorted(document.accounts, key=lambda item: item.bot_id):
                     current = await service.get_account(row.bot_id)
+                    if current["policy_id"] == row.policy_id and (
+                        row.policy_id is not None
+                        or (
+                            current["block_plugins"] == row.block_plugins
+                            and current["block_tasks"] == row.block_tasks
+                        )
+                    ):
+                        continue
                     if row.policy_id is not None:
                         await service.bind_accounts(
                             policy_id=row.policy_id,
@@ -1222,17 +1552,19 @@ class BotGroupPolicyService:
                             block_plugins=row.block_plugins,
                             block_tasks=row.block_tasks,
                         )
+                if not scopes:
+                    return 0
+                known = await service._known_accounts()
+                modules = service._catalog_modules(await service.catalog())
                 for row in scopes:
                     if row.platform_scope == "private":
                         if row.group_id != self.PRIVATE_KEY or row.channel_id:
                             raise PluginPolicyError("私聊策略范围无效")
-                    else:
-                        await self.get_group(
-                            row.bot_id, row.platform_scope, row.group_id, row.channel_id
-                        )
+                    elif not _valid_group_id(row.platform_scope, row.group_id):
+                        raise PluginPolicyNotFound("群标识无效，无法读取群设置")
                     await self._write(
                         group_key(
-                            await service._resolve_bot_id(row.bot_id),
+                            await service._resolve_bot_id(row.bot_id, known=known),
                             row.platform_scope,
                             row.group_id,
                             row.channel_id,
@@ -1246,6 +1578,7 @@ class BotGroupPolicyService:
                         },
                         row.expected_revision,
                         touched_tasks=None,
+                        import_modules=modules,
                     )
         return len(scopes)
 

@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import quote
 
 from zhenxun.services.ai.config import get_llm_config
-from zhenxun.services.ai.config.presets import detect_preset
+from zhenxun.services.ai.config.presets import detect_preset, tool_api_host
 from zhenxun.services.ai.core.exceptions import LLMException, ResponseParseException
 from zhenxun.services.ai.core.stream_events import UserCustomEvent
 from zhenxun.services.ai.core.templates import wrap_untrusted
@@ -22,7 +22,13 @@ from zhenxun.services.network_proxy import ManagedAsyncClient
 
 from .native import Native
 
-_REUSE_KEY = ("deepseek", "kimi", "glm", "jina")
+_REUSE_KEY = {
+    "api.deepseek.com": "deepseek",
+    "api.moonshot.cn": "kimi",
+    "api.moonshot.ai": "kimi",
+    "open.bigmodel.cn": "glm",
+    "api.jina.ai": "jina",
+}
 """可以复用同厂商服务商密钥的搜索服务"""
 _FETCH = ("deepseek", "kimi", "jina")
 """提供网页读取的搜索服务，其余服务读取网页时使用 Jina Reader"""
@@ -77,11 +83,14 @@ def _search_service(
     vendor = vendor or settings.provider
     if vendor and settings.api_keys and vendor == settings.provider:
         return vendor, settings.api_keys, None
+    from zhenxun.services.ai.llm.health import health_manager
+
     for provider in get_llm_config().providers:
-        preset = detect_preset(provider.base_url)
-        if preset in _REUSE_KEY and provider.api_keys and preset == (vendor or preset):
-            host = provider.base_url.split("://", 1)[-1].split("/", 1)[0]
-            return preset, provider.api_keys, host
+        host = tool_api_host(provider.base_url)
+        preset = _REUSE_KEY.get(host or "")
+        if preset and (not vendor or preset == vendor):
+            if keys := health_manager.available_keys(provider, set()):
+                return preset, keys, host
     if vendor == "jina":
         return vendor, [], None
     return None
@@ -128,7 +137,7 @@ async def _request(
     keys = list(dict.fromkeys(k for k in keys if k))
     start = next(_ROTATION) % len(keys) if keys else 0
     error: Exception | None = None
-    async with ManagedAsyncClient(timeout=30) as client:
+    async with ManagedAsyncClient(timeout=30, follow_redirects=False) as client:
         for key in [*keys[start:], *keys[:start]] or [None]:
             headers = {"Accept": "application/json"}
             if key:
@@ -137,8 +146,8 @@ async def _request(
             if 200 <= response.status_code < 300:
                 try:
                     return response.json()
-                except ValueError as exc:
-                    raise ResponseParseException("联网服务未返回有效 JSON。") from exc
+                except ValueError:
+                    raise ResponseParseException("联网服务未返回有效 JSON。") from None
             reason = (
                 "联网服务暂不可用"
                 if response.status_code >= 500
@@ -192,7 +201,7 @@ async def search_web(query: str, count: int | None = None) -> str:
         raise LLMException("尚未配置联网搜索服务 (AI.web_search)")
     vendor, keys, host = service
     count = count or get_llm_config().web_search.max_results
-    logger.info(f"联网搜索 [{vendor}]: {query}")
+    logger.info(f"联网搜索 [{vendor}]")
     if vendor == "deepseek":
         from zhenxun.services.ai.llm.deepseek_tools import search
 
@@ -285,7 +294,7 @@ async def _read_page(url: str) -> tuple[str, str]:
     if service is None or service[0] not in _FETCH:
         service = _search_service("jina")
     vendor, keys, host = service or ("jina", [], None)
-    logger.info(f"读取网页 [{vendor}]: {url}")
+    logger.info(f"读取网页 [{vendor}]")
     if vendor == "deepseek":
         from zhenxun.services.ai.llm.deepseek_tools import fetch
 

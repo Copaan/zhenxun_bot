@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+import errno
 from hashlib import sha256
 import json
 import os
@@ -204,6 +205,13 @@ def save(record: dict, **changes: Any) -> dict:
             "updated_at": now(),
             "revision": current["revision"] + 1,
         }
+        if current["state"] == "recovery_required":
+            # 历史记录没有进入维护模式的时间，接管前先保存旧时间戳。
+            updated["recovery_since"] = current.get("recovery_since") or current.get(
+                "updated_at"
+            )
+        elif updated["state"] == "recovery_required":
+            updated["recovery_since"] = updated["updated_at"]
         write_json_locked(task_path(identity) / "request.json", updated)
         write_json_locked(REQUEST, updated)
         record.clear()
@@ -213,7 +221,7 @@ def save(record: dict, **changes: Any) -> dict:
 
 @contextmanager
 def owned(record: dict):
-    """校验执行进程归属后进入内部阶段，重启接管须证明旧 launcher 已退出"""
+    """核对迁移归属，允许已交出实例锁的旧启动器等待新进程退出。"""
     identity = str(record.get("operation_id") or "")
     if record.get("record_version") != 2:
         raise RuntimeError("migration_legacy_task_requires_review")
@@ -227,13 +235,18 @@ def owned(record: dict):
             alive = False
         except (psutil.Error, KeyError, TypeError, ValueError) as error:
             raise RuntimeError("migration_executor_unconfirmed") from error
-        if alive:
-            raise RuntimeError("migration_executor_still_active")
         if not lease:
             raise RuntimeError("migration_launcher_identity_required")
         launcher_pid = int(os.environ.get("ZHENXUN_LAUNCHER_PID") or os.getpid())
-        from zhenxun.services.launcher.lease import validate_delegation
+        from zhenxun.services.launcher.lease import require_locked, validate_delegation
 
+        if alive:
+            # Windows 重启时父进程仍在等待；POSIX exec 后 PID 不变。
+            launcher = psutil.Process(launcher_pid)
+            if not executor.get("lease_id") or (
+                process != launcher and process not in launcher.parents()
+            ):
+                raise RuntimeError("migration_executor_still_active")
         if launcher_pid != os.getpid():
             validate_delegation(mutation.INSTANCE_ROOT, launcher_pid, lease)
         else:
@@ -246,8 +259,11 @@ def owned(record: dict):
                 not owner
                 or owner.get("identity") != lease
                 or owner.get("pid") != launcher_pid
+                or owner.get("role") != "launcher"
+                or owner.get("created_at") != psutil.Process().create_time()
             ):
                 raise RuntimeError("migration_launcher_identity_required")
+            require_locked(mutation.INSTANCE_ROOT)
         executor = {
             "pid": launcher_pid,
             "created_at": psutil.Process(launcher_pid).create_time(),
@@ -439,7 +455,22 @@ class Files:
                     raise RuntimeError("migration_file_target_changed:" + relative)
         entry["planned"] = self.digest(source)
         record["files"][relative] = entry
-        write_json_locked(self.record, record)
+        missing = []
+        parent = target.parent
+        while parent != self.root and not parent.exists():
+            missing.append(parent)
+            parent = parent.parent
+        try:
+            for parent in reversed(missing):
+                try:
+                    parent.mkdir()
+                except FileExistsError:
+                    continue
+                record.setdefault("created_dirs", []).append(
+                    parent.relative_to(self.root).as_posix()
+                )
+        finally:
+            write_json_locked(self.record, record)
         self._replace(source, target, before, create_only=create_only)
         entry["after"] = entry.pop("planned")
         write_json_locked(self.record, record)
@@ -452,7 +483,6 @@ class Files:
         *,
         create_only: bool = False,
     ) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
         if self.digest(target) != expected:
             raise RuntimeError("migration_file_target_changed:" + target.name)
         if source is None:
@@ -486,18 +516,20 @@ class Files:
             or not isinstance(record.get("files"), dict)
         ):
             raise AtomicJsonRecordError("migration_file_journal_invalid")
-        return any(
+        return bool(record.get("created_dirs")) or any(
             self.digest(self.target(relative)) != entry["before"]
             for relative, entry in record["files"].items()
         )
 
-    def rollback(self) -> None:
+    def review_rollback(self) -> tuple[dict, dict[str, str | None]]:
+        """复核原文件备份，返回写入日志与已发生外部变更的文件摘要。"""
         record = read_json_locked(self.record, None, strict=True)
         if not isinstance(record, dict) or record.get("version") != 2:
             raise AtomicJsonRecordError("migration_file_journal_missing")
         entries = record.get("files")
         if not isinstance(entries, dict):
             raise AtomicJsonRecordError("migration_file_journal_invalid")
+        conflicts = {}
         for relative, entry in entries.items():
             current = self.digest(self.target(relative))
             if current not in {
@@ -505,24 +537,50 @@ class Files:
                 entry["after"],
                 entry.get("planned", entry["after"]),
             }:
-                raise RuntimeError("migration_file_rollback_target_changed:" + relative)
+                conflicts[relative] = current
             if entry["before"] is not None:
                 backup = self.directory / "files" / relative
                 if self.digest(backup) != entry["before"]:
                     raise RuntimeError(
                         "migration_file_rollback_backup_changed:" + relative
                     )
-        for relative, entry in reversed(list(entries.items())):
+        return record, conflicts
+
+    def rollback(self, *, archived: dict[str, str] | None = None) -> None:
+        record, conflicts = self.review_rollback()
+        for relative, digest in conflicts.items():
+            if not digest or (archived or {}).get(relative) != digest:
+                raise RuntimeError("migration_file_rollback_target_changed:" + relative)
+        for relative, entry in reversed(list(record["files"].items())):
             target = self.target(relative)
             current = self.digest(target)
             if current == entry["before"]:
                 continue
+            if current not in {
+                entry["after"],
+                entry.get("planned", entry["after"]),
+                conflicts.get(relative, entry["after"]),
+            }:
+                raise RuntimeError("migration_file_rollback_target_changed:" + relative)
             backup = (
                 self.directory / "files" / relative
                 if entry["before"] is not None
                 else None
             )
             self._replace(backup, target, current)
+        # 仅逆序撤销本次创建的空目录，不递归删除后来放入的用户文件。
+        for relative in reversed(record.get("created_dirs", [])):
+            directory = self.target(relative)
+            if directory != self.root / relative:
+                continue
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
+        record.pop("created_dirs", None)
         record["rollback_confirmed"] = True
         write_json_locked(self.record, record)
 
@@ -538,7 +596,11 @@ def sqlite_fingerprint(connection, *, legacy: bool = False) -> str:
 
 
 def restore_sqlite(
-    snapshot: dict, expected: str, *, backup_root: Path | None = None
+    snapshot: dict,
+    expected: str,
+    *,
+    backup_root: Path | None = None,
+    check_only: bool = False,
 ) -> str:
     """在同一写事务内复核并恢复父任务快照，拒绝未知外部写入"""
     from contextlib import closing
@@ -551,18 +613,21 @@ def restore_sqlite(
         or not backup.is_file()
     ):
         raise RuntimeError("migration_sqlite_snapshot_missing")
-    with closing(sqlite3.connect(backup)) as source:
+    with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as source:
         restored_fingerprint = sqlite_fingerprint(source)
         if snapshot["fingerprint"] not in {
             restored_fingerprint,
             sqlite_fingerprint(source, legacy=True),
         }:
             raise RuntimeError("migration_sqlite_snapshot_changed")
-        statements = list(source.iterdump())
-    with closing(sqlite3.connect(path, timeout=3, isolation_level=None)) as target:
+        statements = [] if check_only else list(source.iterdump())
+    database = path.as_uri() + "?mode=ro" if check_only else path
+    with closing(
+        sqlite3.connect(database, uri=check_only, timeout=3, isolation_level=None)
+    ) as target:
         original = target.execute("PRAGMA foreign_keys").fetchone()[0]
         target.execute("PRAGMA foreign_keys=OFF")
-        target.execute("BEGIN IMMEDIATE")
+        target.execute("BEGIN" if check_only else "BEGIN IMMEDIATE")
         try:
             actual = sqlite_fingerprint(target)
             if actual == restored_fingerprint:
@@ -578,6 +643,8 @@ def restore_sqlite(
                 "CREATE VIRTUAL TABLE" in (sql or "").upper() for _, _, sql in objects
             ):
                 raise RuntimeError("migration_sqlite_virtual_rollback_requires_review")
+            if check_only:
+                return restored_fingerprint
             for kind, name, _ in objects:
                 quoted = '"' + name.replace('"', '""') + '"'
                 target.execute(f"DROP {kind.upper()} IF EXISTS {quoted}")

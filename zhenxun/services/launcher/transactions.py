@@ -65,6 +65,7 @@ class PluginTransactions:
         依赖层事务随后归档，不再阻挡新的依赖操作。
         """
         from zhenxun.services.runtime_mutation import mutation_owner
+        from zhenxun.services.update.update_service import applied_update_pending
 
         try:
             self.restart_markers = read_restart_state().get("pending_restarts", {})
@@ -72,7 +73,9 @@ class PluginTransactions:
             self.restart_markers = {}
 
         parent = mutation_owner()
-        if not parent and nonebot_runtime.environment_resync_required():
+        if not parent and nonebot_runtime.environment_resync_required(
+            core_synced=applied_update_pending(core_synced=True)
+        ):
             try:
                 if await run_maintenance("nonebot-resync"):
                     launcher_log("解释器或核心依赖已变化，依赖层将按当前环境重新同步")
@@ -81,10 +84,16 @@ class PluginTransactions:
         source_before = source_store.pending_transaction()
         dependencies_ready = source_store.prepare_dependency_transaction()
         nonebot_before = nonebot_storage.pending_transaction()
-        nonebot_applied = False
+        paired = bool(
+            source_before
+            and nonebot_before
+            and source_before.get("revision")
+            and source_before["revision"]
+            == nonebot_before.get("source_transaction_revision")
+        )
         if dependencies_ready and nonebot_before:
             try:
-                nonebot_applied = await run_maintenance("nonebot-apply")
+                await run_maintenance("nonebot-apply")
             except MaintenanceTimeout:
                 nonebot_runtime.fail_timed_out_build(nonebot_before)
         nonebot_after = nonebot_storage.pending_transaction()
@@ -96,11 +105,12 @@ class PluginTransactions:
             and nonebot_after.get("state")
             in {"failed", "migration_blocked", "recovery_required"}
         )
-        if nonebot_failed and source_before:
+        if nonebot_failed and source_before and paired:
             source_store.fail_pending_transaction(
                 (nonebot_after or {}).get("error_code")
                 or "dependency_layer_build_failed",
                 (nonebot_after or {}).get("error_details"),
+                expected_revision=source_before["revision"],
             )
         if (
             dependencies_ready
@@ -117,11 +127,16 @@ class PluginTransactions:
         source_after = source_store.pending_transaction()
         source_failed = bool(
             source_before
-            and source_before.get("state") == "pending_restart"
-            and source_after
-            and source_after.get("state") == "failed"
+            and (
+                source_before.get("rollback_confirmed")
+                or (source_after and source_after.get("state") == "failed")
+            )
         )
-        if source_failed and nonebot_applied:
+        if (
+            source_failed
+            and paired
+            and (nonebot_after or {}).get("state") == "verification_pending"
+        ):
             rolled_back = nonebot_runtime.rollback_for_launcher()
             launcher_log(
                 "真寻插件源码事务应用失败；依赖回滚"
@@ -137,9 +152,7 @@ class PluginTransactions:
         self.verify_nonebot = bool(
             nonebot_storage.load_manifest().get("pending_verification") and not recovery
         )
-        archived = nonebot_storage.archive_settled()
-        if archived:
-            self.settle_restart_markers(["webui.nonebot-store"])
+        self._archive_dependencies()
         if source_after and source_after.get("rollback_confirmed"):
             self.settle_restart_markers(
                 [
@@ -147,6 +160,20 @@ class PluginTransactions:
                     for item in source_after.get("operations", [])
                 ]
             )
+
+    def _archive_dependencies(self) -> None:
+        """应用前复核拒绝、启动验证回退共用归档结果和重启提示。"""
+        archived = nonebot_storage.archive_settled()
+        if not archived:
+            return
+        if nonebot_storage.startup_evidence(archived) and archived.get(
+            "rollback_confirmed"
+        ):
+            reason = nonebot_runtime.startup_failure_reason(
+                archived.get("error_code", "")
+            )
+            launcher_log(f"启动补依赖：{reason}，保留原依赖层")
+        self.settle_restart_markers(["webui.nonebot-store"])
 
     def failures(self, ready: bool) -> list[dict[str, Any]] | None:
         """检查 worker 启动后的插件加载结果，依赖层只有告警时视为通过
@@ -198,8 +225,7 @@ class PluginTransactions:
         if self.verify_source and rolled_back:
             source_store.rollback_pending_transaction(failed)
             self.settle_source_restart_markers()
-        if nonebot_storage.archive_settled():
-            self.settle_restart_markers(["webui.nonebot-store"])
+        self._archive_dependencies()
 
     async def settle(
         self, action: Callable[[], None], label: str, *, attempts: int = 60

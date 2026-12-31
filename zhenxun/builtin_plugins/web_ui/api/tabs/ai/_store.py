@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
+from contextlib import asynccontextmanager
 from functools import cache
 import hashlib
 from io import StringIO
@@ -47,6 +47,28 @@ from ...configure.persistence import _write_transaction
 
 CONFIG_FILE = Path("data/config.yaml")
 _PERSIST_LOCK = asyncio.Lock()
+
+
+@asynccontextmanager
+async def reference_write(model: str | None = None):
+    """显式引用的校验和落库与改名串行，避免扫描完成后写回旧引用。"""
+    from zhenxun.services.ai.core.exceptions import LLMException
+    from zhenxun.services.ai.llm.manager import resolve_routes
+
+    if _PERSIST_LOCK.locked():
+        raise HTTPException(409, detail={"message": "AI 配置正在保存，请刷新后重试。"})
+    async with _PERSIST_LOCK:
+        if model and model.strip():
+            try:
+                resolve_routes(model.strip(), "chat")
+            except LLMException as exc:
+                raise HTTPException(
+                    422,
+                    detail={
+                        "message": "对话模型或路由组不可用，请重新选择或恢复继承。"
+                    },
+                ) from exc
+        yield
 
 
 def read_config() -> str:
@@ -191,7 +213,21 @@ def reference_issues(config: LLMConfig) -> list[dict[str, str]]:
                     f"模型路由组 {group} 引用了不存在的模型 {target}。",
                 )
 
+    for provider in config.providers:
+        for item in (provider, *provider.models):
+            if "model" in item.params:
+                add(
+                    "reserved_model_parameter",
+                    "AI.PROVIDERS",
+                    f"{item.name} 的参数不可指定 model，请从模型列表选择。",
+                )
     for group_name in group_names:
+        if "/" in group_name:
+            add(
+                "model_group_name_invalid",
+                "AI.MODEL_GROUPS",
+                f"路由组 {group_name} 名称不能包含斜杠。",
+            )
         targets = config.model_groups.get(group_name, [])
         if len(targets) != len(set(targets)):
             add(
@@ -203,7 +239,7 @@ def reference_issues(config: LLMConfig) -> list[dict[str, str]]:
 
     def model_supports(target: str, task: str) -> bool:
         found = model_details.get(target)
-        if found is None:
+        if found is None or not found[1].enabled:
             return False
         profile = draft_profile(*found)
         if task == "vision":
@@ -357,6 +393,32 @@ def clean_keys(value: Any) -> list[str]:
     return [str(item).strip() for item in candidates if not is_placeholder_key(item)]
 
 
+async def prepare_change(expected_revision, mutate):
+    """在内存副本上计算变更和关联影响，提交时在写锁内重新计算。"""
+    from ._references import plan_references
+
+    current = read_config()
+    if expected_revision is not None and config_revision(current) != expected_revision:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "configuration_revision_conflict",
+                "message": "配置文件已被外部修改，请重新加载。",
+            },
+        )
+    candidate = load_config(current)
+    before = validate_ai(candidate["AI"], strict_references=False)
+    rename = mutate(candidate["AI"])
+    plan = await plan_references(before, candidate, **(rename or {}))
+    config = validate_ai(candidate["AI"], strict_references=False)
+    baseline = reference_issues(before)
+    if not plan.issues:
+        plan.issues.extend(
+            item for item in reference_issues(config) if item not in baseline
+        )
+    return candidate, (before, config), plan
+
+
 async def persist(
     expected_revision: str,
     mutate: Any,
@@ -374,32 +436,23 @@ async def persist(
         tuple[str, LLMConfig, RuntimeOperation | None]: 新修订号、配置与重载结果
     """
     async with _PERSIST_LOCK:
+        candidate, (before, config), plan = await prepare_change(
+            expected_revision, mutate
+        )
+        if plan.issues:
+            raise HTTPException(
+                422,
+                detail={
+                    "message": "请先处理受影响的引用或配置项。",
+                    "issues": plan.issues,
+                },
+            )
+        content = dump_config(candidate)
         current = read_config()
         if config_revision(current) != expected_revision:
             raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "configuration_revision_conflict",
-                    "message": "配置文件已被外部修改，请重新加载。",
-                },
+                409, detail={"message": "检查期间配置已变化，请刷新后重试。"}
             )
-        data = load_config(current)
-        before = validate_ai(data["AI"], strict_references=False)
-        baseline = {
-            (item["code"], item["path"], item["message"])
-            for item in reference_issues(before)
-        }
-        candidate = deepcopy(data)
-        mutate(candidate["AI"])
-        config = validate_ai(candidate["AI"], strict_references=False)
-        new_issues = [
-            item
-            for item in reference_issues(config)
-            if (item["code"], item["path"], item["message"]) not in baseline
-        ]
-        if new_issues:
-            raise_reference_issue(new_issues[0])
-        content = dump_config(candidate)
         if content == current:
             return config_revision(content), config, None
         original = CONFIG_FILE.read_bytes() if CONFIG_FILE.exists() else None
@@ -408,20 +461,49 @@ async def persist(
             operation = await reload_runtime_config(
                 submit_restart=False, reload_consumers=reload_consumers
             )
-        except Exception as error:
+            if (
+                plan.updates
+                and operation
+                and operation.mode.value == APPLY_RESTART_PENDING
+            ):
+                raise HTTPException(
+                    409,
+                    detail={"message": "变更需重启，已撤销。请先处理待重启项。"},
+                )
+            if read_config() != content:
+                raise HTTPException(
+                    409, detail={"message": "配置已变化，请刷新核对引用。"}
+                )
+            await plan.apply()
+        except (Exception, asyncio.CancelledError) as error:
+            if read_config() not in (content, current):
+                raise HTTPException(
+                    409,
+                    detail={
+                        "message": "配置已被其他操作修改，请核对文件和引用后重新加载。"
+                    },
+                ) from error
             if original is None:
                 CONFIG_FILE.unlink(missing_ok=True)
             else:
                 _write_transaction([(CONFIG_FILE, original)])
             try:
                 await reload_runtime_config(submit_restart=False)
-            except Exception:
-                pass
+            except Exception as rollback:
+                raise HTTPException(
+                    500,
+                    detail={
+                        "code": "ai_rollback_unconfirmed",
+                        "message": "运行状态未确认，请核对配置和引用后重启。",
+                    },
+                ) from rollback
+            if isinstance(error, HTTPException | asyncio.CancelledError):
+                raise
             raise HTTPException(
                 status_code=500,
                 detail={
                     "code": "ai_reload_failed",
-                    "message": "AI 配置保存或热加载失败，已恢复原配置。",
+                    "message": "保存或引用更新失败，已回写原配置，请刷新核对。",
                 },
             ) from error
         mark_saved_models_skipped(before, config)
@@ -660,6 +742,7 @@ def configuration_view(config: LLMConfig, revision: str) -> dict[str, Any]:
                 "debug_log": section("debug_log", model_dump(config.debug_log)),
             },
         },
+        "reference_preview": True,
         "validation_issues": reference_issues(config),
         "catalog": catalog_status(),
     }

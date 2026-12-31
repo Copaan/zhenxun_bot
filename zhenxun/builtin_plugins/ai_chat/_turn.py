@@ -265,7 +265,7 @@ class ChatTurn:
         report["permission_reason"] = operations.get("permission_reason")
         # 工具缺少回执与远端缺少终态是两类证据，重试仍按原有合并口径判断。
         report["tool_uncertain"] = bool(operations.get("uncertain_tools")) or any(
-            item.get("status") == "unknown"
+            item.get("status") in {"running", "unknown"}
             for item in operations.get("dsh_tools", {}).values()
         )
         report["operation_uncertain"] = (
@@ -527,11 +527,26 @@ class ChatTurn:
         backend = chat_backend(self.agent.memory_config)
         if backend:
             try:
+                history = report
+                if "dsh" in self.context.run.operations:
+                    history = {
+                        **report,
+                        "dsh_scope": self.context.state.get("_dsh_history_scope"),
+                        "dsh_recoverable": bool(
+                            not error
+                            and self.context.run.operations["dsh"].get("submission")
+                            == "accepted"
+                            and report["effective_reply"]
+                            and not report["operation_uncertain"]
+                            and self.context.state.get("_chat_reply_issue")
+                            != "output_blocked"
+                        ),
+                    }
                 receipt = await backend.settle_run(
                     self.context.session_id or "",
                     self.run_id,
                     self.revision,
-                    report,
+                    history,
                     self.started_at,
                 )
             except Exception as exc:

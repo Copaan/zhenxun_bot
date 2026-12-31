@@ -77,23 +77,15 @@ def _update_guard(row: dict, wanted: dict) -> bool:
 
 
 def _is_standard_compaction(node: dict, wanted: dict) -> bool:
-    if (
-        node.get("id") != wanted["id"]
-        or node.get("name") != wanted["name"]
-        or node.get("group") is not True
-        or not isinstance(items := node.get("config"), list)
-        or not all(isinstance(p, dict) for p in items)
-    ):
-        return False
     # 只迁移真寻生成过的默认项，不因 ID 相同而覆写自定义压缩策略。
     basic, pruner = wanted["config"]
-    defaults = {"maxOverflowRetries": 0, "compactionRetries": 0}
-    allowed = [
-        pruner,
-        {**basic, "config": defaults},
-        {**basic, "config": {"maxOverflowRetries": 0}},
-    ]
-    return all(item in allowed for item in items)
+    return any(
+        node == {**wanted, "config": [{**basic, "config": config}, pruner]}
+        for config in (
+            {"maxOverflowRetries": 0, "compactionRetries": 0},
+            {"maxOverflowRetries": 0},
+        )
+    )
 
 
 def _update_chat(row: dict, wanted: dict) -> bool:

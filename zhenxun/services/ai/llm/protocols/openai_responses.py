@@ -80,11 +80,11 @@ async def _user_content(parts: list[Any]) -> list[dict[str, Any]]:
     return content
 
 
-def _assistant_items(message: AssistantMessage) -> list[dict[str, Any]]:
+def _assistant_items(message: AssistantMessage, route) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for part in message.content:
         if isinstance(part, ThoughtPart):
-            if isinstance(data := replay_data(part, PROTOCOL), dict):
+            if isinstance(data := replay_data(part, PROTOCOL, route), dict):
                 items.append(data)
         elif isinstance(part, TextPart) and part.text:
             items.append({"role": "assistant", "content": part.text})
@@ -122,7 +122,7 @@ async def _build_input(request: ChatRequest, route) -> tuple[str, list[dict]]:
                 for item in message.tool_returns
             )
         elif isinstance(message, AssistantMessage):
-            items.extend(_assistant_items(message))
+            items.extend(_assistant_items(message, route))
         elif content := await _user_content(list(message.content)):
             items.append({"role": "user", "content": content})
     return "\n\n".join(t for t in instructions if t), items
@@ -290,7 +290,6 @@ def parse_chat(route, request: ChatRequest, payload: dict[str, Any]) -> ChatResp
     if not isinstance(output, list):
         raise ResponseParseException(
             f"[{route.name}] 响应中没有 output",
-            details={"response": str(payload)[:500]},
         )
     parts: list[Any] = []
     for item in output:
@@ -313,19 +312,19 @@ def parse_chat(route, request: ChatRequest, payload: dict[str, Any]) -> ChatResp
             }
             parts.append(
                 ThoughtPart(
-                    thought_text=text, metadata=replay_metadata(PROTOCOL, replay)
+                    thought_text=text, metadata=replay_metadata(PROTOCOL, route, replay)
                 )
             )
         elif kind == "web_search_call" and deepseek_server_tool(route, "web_search"):
             parts.append(
-                ThoughtPart(thought_text="", metadata=replay_metadata(PROTOCOL, item))
+                ThoughtPart(
+                    thought_text="", metadata=replay_metadata(PROTOCOL, route, item)
+                )
             )
         elif kind == "message":
             for content in item.get("content") or []:
                 if content.get("type") == "refusal":
-                    raise ContentFilteredException(
-                        f"模型拒绝回答: {content.get('refusal')}"
-                    )
+                    raise ContentFilteredException("模型拒绝回答")
                 if content.get("type") == "output_text" and content.get("text"):
                     parts.append(TextPart(text=content["text"]))
         elif kind == "function_call":

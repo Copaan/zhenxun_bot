@@ -41,45 +41,74 @@ def _parse(raw: str) -> Requirement | None:
         return None
 
 
-def plugin_requirement_files(root: Path) -> dict[str, list[str]]:
-    """插件目录中 requirements 文件声明的依赖
-
-    参数:
-        root: 项目根目录
-
-    返回:
-        dict[str, list[str]]: 相对 root 的文件路径 -> 依赖声明行，无法读取的文件
-            不在其中
-    """
-    from zhenxun.services.nonebot_store.dependencies import requirement_lines
-    from zhenxun.services.nonebot_store.environment import (
-        REQUIREMENT_FILES,
-        SOURCE_PLUGIN_ROOT,
+def plugin_requirement_files(
+    root: Path, releases: dict | None = None, *, manifest: dict | None = None
+) -> dict[str, list[str]]:
+    """只从实际插件目录读取声明；无声明时可复用已登记且源码一致的发行归属。"""
+    from zhenxun.services.nonebot_store.dependencies import DependencyAnalysisError
+    from zhenxun.services.nonebot_store.environment import SOURCE_PLUGIN_ROOT
+    from zhenxun.services.plugin_declarations import (
+        declaration_files,
+        read_declarations,
     )
+    from zhenxun.services.startup_sources import local_python_digest
 
     directory = root / SOURCE_PLUGIN_ROOT
-    result: dict[str, list[str]] = {}
-    for path in sorted(
-        path for name in REQUIREMENT_FILES for path in directory.glob(f"*/{name}")
-    ):
+    result = {}
+    for folder in sorted(directory.glob("*")):
+        if (
+            folder.name in (manifest or {}).get("paused_plugins", [])
+            or not folder.is_dir()
+        ):
+            continue
         try:
-            result[path.relative_to(root).as_posix()] = requirement_lines(path)
-        except (OSError, UnicodeDecodeError):
+            if folder.resolve() != folder.absolute():
+                continue
+            local = read_declarations(
+                declaration_files(folder), active_only=manifest is None
+            )
+            if local.owners:
+                result.update(
+                    {
+                        Path(path).relative_to(root).as_posix(): values
+                        for path, values in local.owners.items()
+                    }
+                )
+                continue
+            key = folder.relative_to(root).as_posix()
+            if not (folder / "__init__.py").is_file():
+                continue
+            if manifest is not None:
+                release = manifest.get("plugin_requirements", {}).get(key)
+                digest = manifest.get("release_digests", {}).get(key)
+                if not digest or digest != local_python_digest(folder):
+                    continue
+            else:
+                release = releases.get(key) if isinstance(releases, dict) else None
+                if not isinstance(release, dict):
+                    continue
+                if release.get("source_digest") != local_python_digest(folder):
+                    continue
+                release = release.get("requirements")
+            if isinstance(release, list) and all(isinstance(v, str) for v in release):
+                result[key] = release
+        except (OSError, ValueError, RuntimeError, DependencyAnalysisError):
             continue
     return result
 
 
-def _plugin_requirements(root: Path) -> dict[str, dict]:
-    """插件目录中 requirements 文件声明的依赖，按包名汇总
+def _plugin_requirements(root: Path, manifest: dict) -> dict[str, dict]:
+    """插件目录和已核验的发行依赖，按包名汇总
 
     参数:
         root: 项目根目录
+        manifest: 当前依赖层清单
 
     返回:
         dict[str, dict]: 包名 -> {requirements, sources}
     """
     result: dict[str, dict] = {}
-    for source, lines in plugin_requirement_files(root).items():
+    for source, lines in plugin_requirement_files(root, manifest=manifest).items():
         for raw in lines:
             requirement = _parse(raw)
             if requirement is None:
@@ -298,7 +327,7 @@ def inventory(root: Path | None = None) -> list[dict]:
             name = canonicalize_name(requirement.name) if requirement else ""
             if requirement and name not in core:
                 add(name, "store", [str(requirement)], key)
-    for name, item in _plugin_requirements(root).items():
+    for name, item in _plugin_requirements(root, manifest).items():
         if name not in core:
             for source in item["sources"]:
                 add(name, "plugin", item["requirements"], source)
@@ -319,7 +348,31 @@ def inventory(root: Path | None = None) -> list[dict]:
     )
 
 
-def snapshot(items: list[dict] | None = None) -> dict:
+def _release_requirements(root: Path, items: list[dict], manifest: dict) -> dict:
+    """仅导出所选包的目录归属，不将不同插件对同一包的约束混在一起。"""
+    from zhenxun.services.nonebot_store.environment import SOURCE_PLUGIN_ROOT
+    from zhenxun.services.startup_sources import local_python_digest
+
+    selected = {item["name"] for item in items if not item["unsupported"]}
+    sources = {key for item in items for key in item.get("sources", [])}
+    result = {}
+    for key, values in manifest.get("plugin_requirements", {}).items():
+        if key not in sources or Path(key).parent != SOURCE_PLUGIN_ROOT:
+            continue
+        requirements = [
+            str(req) for raw in values if (req := _parse(raw)) and req.name in selected
+        ]
+        if requirements:
+            try:
+                digest = local_python_digest(root / key)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if digest == manifest.get("release_digests", {}).get(key):
+                result[key] = {"source_digest": digest, "requirements": requirements}
+    return result
+
+
+def snapshot(items: list[dict] | None = None, *, root: Path | None = None) -> dict:
     """生成备份中的 dependencies.json
 
     core 记录随本体安装的顶层包，恢复到不再包含它们的本体版本时按虚拟环境中的包
@@ -327,15 +380,17 @@ def snapshot(items: list[dict] | None = None) -> dict:
 
     参数:
         items: 要记录的依赖（inventory 的返回项），为 None 时记录全部依赖
+        root: 项目根目录
 
     返回:
         dict: 依赖清单
     """
     from zhenxun.services.nonebot_store.dependencies import LOCK_FILE, project_closure
     from zhenxun.services.nonebot_store.environment import capture_environment
-    from zhenxun.services.plugin_store.plugin_store_receipts import StoreReceiptStore
+    from zhenxun.services.plugin_store.plugin_store_receipts import active_receipts
 
-    items = inventory() if items is None else items
+    root = root or Path.cwd()
+    items = inventory(root) if items is None else items
     selected = {item["name"] for item in items}
     environment = capture_environment()
     manifest = environment.manifest
@@ -361,6 +416,7 @@ def snapshot(items: list[dict] | None = None) -> dict:
             "packages": manifest["packages"],
             "installed": environment.versions,
             "distributions": _distributions(environment, items, core),
+            "release_requirements": _release_requirements(root, items, manifest),
             "manual_requirements": {
                 name: values
                 for name, values in manifest["manual_requirements"].items()
@@ -389,6 +445,6 @@ def snapshot(items: list[dict] | None = None) -> dict:
                 for name in _venv_roots(environment.base)
                 if name in core
             },
-            "store_receipts": StoreReceiptStore.load(),
+            "store_receipts": active_receipts(),
         }
     )

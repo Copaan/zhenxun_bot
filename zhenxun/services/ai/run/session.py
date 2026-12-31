@@ -196,6 +196,9 @@ class AgentSessionManager:
             "dsh_tools": context.run.operations.get("dsh_tools"),
             "preparation": context.state.get("_preparation"),
             "configuration": context.state.get("_configuration"),
+            "configured_model": context.run.current_model,
+            "actual_model": context.run.actual_model,
+            "model_request": context.run.model_request,
             "injections": context.state.get("_injections"),
             "reported_cache_read_tokens": (
                 context.run.cache_read

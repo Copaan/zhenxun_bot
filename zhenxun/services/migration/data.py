@@ -382,12 +382,21 @@ async def database_revision(db, tables: dict | None = None) -> dict:
         fields = (tables[name].get("fields") if tables else None) or list(
             model._meta.fields_db_projection
         )
+        # using_db 只切换执行连接，模型的缓存查询仍使用源库方言。
+        meta = model._meta
+        executor = db.executor_class(model=model, db=db)
+        table = meta.basetable
+        pk = table[meta.db_pk_column]
+        base = (
+            db.query_class.from_(table)
+            .select(*meta.fields_db_projection.values())
+            .orderby(pk)
+            .limit(1000)
+        )
         digest, count, last = sha256(), 0, None
         while True:
-            query = model.all().using_db(db).order_by(model._meta.pk_attr).limit(1000)
-            if last is not None:
-                query = query.filter(**{f"{model._meta.pk_attr}__gt": last})
-            rows = await query
+            query = base if last is None else base.where(pk > last)
+            rows = await executor.execute_select(*query.get_parameterized_sql())
             for row in rows:
                 payload = json.dumps(
                     [getattr(row, key) for key in fields],
@@ -398,9 +407,17 @@ async def database_revision(db, tables: dict | None = None) -> dict:
             count += len(rows)
             if len(rows) < 1000:
                 break
-            last = rows[-1].pk
+            last = meta.pk.to_db_value(rows[-1].pk, model)
         result[name] = {"fields": fields, "rows": count, "sha256": digest.hexdigest()}
     return result
+
+
+def _relation_join(db, group) -> str:
+    """使用父表字段的排序规则比较外键，包含联合外键的所有列。"""
+    return " AND ".join(
+        f'p.{guard.quote(db, item["target"])}=c.{guard.quote(db, item["column"])}'
+        for item in group
+    )
 
 
 async def _retained_references(db, keys, models, exported, directory, schema):
@@ -417,53 +434,99 @@ async def _retained_references(db, keys, models, exported, directory, schema):
         table = _table_key(model)
         projection = model._meta.fields_db_projection
         fields = exported[table]["fields"]
-        columns = [
-            next(
-                (
-                    field
-                    for field, column in projection.items()
-                    if column == item["target"]
-                ),
-                None,
-            )
-            for item in group
-        ]
+        by_column = {column: name for name, column in projection.items()}
+        columns = [by_column.get(item["target"]) for item in group]
         if any(column not in fields for column in columns):
             raise DataError(f"保留表 {key['child']} 引用的字段不在备份中")
-        indexes = [fields.index(column) for column in columns]
-        field_types = [model._meta.fields_map[column] for column in columns]
-        desired = set()
-        with (directory / f"{table}.jsonl").open(encoding="utf-8") as file:
-            for line in file:
-                row = json.loads(line)
-                desired.add(
-                    tuple(
-                        _decoder(field)(row[index])
-                        for field, index in zip(field_types, indexes)
-                    )
-                )
+        # 即使主键仍在，原唯一标识移到另一个 ID 也会让保留表指向错误对象。
+        types = model._meta.fields_map
+        unique = [
+            name
+            for name in projection
+            if name in fields and name not in columns and types[name].unique
+        ]
         child = guard.relation_sql(db, key["child"], key.get("child_schema"))
         parent = guard.relation_sql(db, key["parent"], key.get("parent_schema"))
-        selected = ",".join("c." + guard.quote(db, item["column"]) for item in group)
-        joined = " AND ".join(
-            f'c.{guard.quote(db, item["column"])}=p.{guard.quote(db, item["target"])}'
-            for item in group
+        selected = ",".join(
+            "p." + guard.quote(db, projection[name]) for name in columns + unique
         )
+        joined = _relation_join(db, group)
+        required = set()
+        owners = {}
         for row in await db.execute_query_dict(
             f"SELECT DISTINCT {selected} FROM {child} c JOIN {parent} p ON {joined}"
         ):
-            values = [row[item["column"]] for item in group]
-            if (
-                all(value is not None for value in values)
-                and tuple(
-                    field.to_python_value(value)
-                    for field, value in zip(field_types, values)
-                )
-                not in desired
-            ):
-                raise DataError(
-                    f"保留表 {key['child']} 引用 {table} 的记录不在恢复包中，未写入目标"
-                )
+            target = tuple(
+                types[name].to_python_value(row[projection[name]]) for name in columns
+            )
+            required.add(target)
+            for name in unique:
+                value = types[name].to_python_value(row[projection[name]])
+                if value is not None:
+                    owners[name, value] = target
+        if not required:
+            continue
+        targets = [(fields.index(name), _decoder(types[name])) for name in columns]
+        identities = [
+            (name, fields.index(name), _decoder(types[name])) for name in unique
+        ]
+        with (directory / f"{table}.jsonl").open(encoding="utf-8") as file:
+            for line in file:
+                values = json.loads(line)
+                target = tuple(decode(values[index]) for index, decode in targets)
+                required.discard(target)
+                if any(
+                    owners.get((name, decode(values[index])), target) != target
+                    for name, index, decode in identities
+                ):
+                    raise DataError(
+                        f"保留表 {key['child']} 引用的 {table} 唯一标识已换位，"
+                        "请一并恢复关联表"
+                    )
+        if required:
+            raise DataError(
+                f"保留表 {key['child']} 引用 {table} 的记录不在恢复包中，未写入目标"
+            )
+
+
+async def _release_unique_keys(db, keys, models, schema):
+    """按子表到父表的顺序释放替换范围内的旧唯一键，仍有引用的行原地更新。"""
+    incoming = {}
+    for group in guard.groups(keys):
+        incoming.setdefault(guard.relation_key(group[0], "parent"), []).append(group)
+
+    # models 已按外键排序。唯一键可能跨批次互换，需先释放其选中的下游记录。
+    selected = {}
+    children = set()
+    for model in models:
+        meta = model._meta
+        key = guard.model_key(model, schema)
+        unique = meta.unique_together or any(
+            meta.fields_map[field].unique
+            for field in meta.fields_db_projection
+            if field != meta.pk_attr
+        )
+        if unique or key in children:
+            selected[key] = model
+            children.update(
+                guard.relation_key(group[0], "child") for group in incoming.get(key, ())
+            )
+
+    for key, model in reversed(selected.items()):
+        checks = []
+        for group in incoming.get(key, ()):
+            fk = group[0]
+            if guard.relation_key(fk, "child") == key:
+                # 自引用不能依靠删除顺序解开，保留原有更新路径。
+                break
+            child = guard.relation_sql(db, fk["child"], fk.get("child_schema"))
+            join = _relation_join(db, group)
+            checks.append(f"NOT EXISTS (SELECT 1 FROM {child} c WHERE {join})")
+        else:
+            where = " WHERE " + " AND ".join(checks) if checks else ""
+            await db.execute_query(
+                f"DELETE FROM {guard.table_sql(db, model)} AS p{where}"
+            )
 
 
 async def _write_table(
@@ -715,6 +778,8 @@ async def import_data(
             await db.execute_query("SET FOREIGN_KEY_CHECKS = 0")
         surplus = {}
         try:
+            if replace:
+                await _release_unique_keys(db, keys, models, schema)
             for model in models:
                 table = _table_key(model)
                 count, dropped, defaulted, excess = await _write_table(

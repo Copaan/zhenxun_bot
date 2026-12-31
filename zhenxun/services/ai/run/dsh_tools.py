@@ -464,26 +464,32 @@ class ChatToolBridge:
         return response
 
 
-def bridge_lease(turn) -> dict | None:
-    """生成本轮工具回调的凭据与工具定义，只交给执行器，不进入提示词
+def bridge_lease(turn, *, retry_only: bool = False) -> dict | None:
+    """生成本轮回调凭据，只交给执行器，不进入提示词
 
     参数:
         turn: 本轮 DSH 执行
+        retry_only: SDK 纯文本续答只允许请求重试，不注册工具或搜索
 
     返回:
-        dict | None: 回调凭据，本轮没有工具桥接时为空
+        dict | None: 回调凭据，无需回调时为空
     """
     bridge = turn.context.state.get("_dsh_chat_tools")
-    if not bridge:
+    if not bridge and not retry_only:
         return None
     from .dsh_connection import DshConnection
 
-    return {
+    lease = {
         "port": DshConnection.port(),
         "sessionId": turn.binding["remote_id"],
         "requestId": turn.request_id,
         "runId": turn.context.run.run_id,
         "token": turn.token,
+    }
+    if retry_only:
+        return {**lease, "retryOnly": True}
+    return {
+        **lease,
         "native": bool(turn.binding.get("native")),
         "definitions": bridge.definitions,
         "searchMode": bridge.context.state.get("_dsh_search_source", "off"),

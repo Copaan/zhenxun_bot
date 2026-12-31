@@ -28,8 +28,8 @@ RUN apt update && \
 # 先复制依赖声明文件，利用 Docker layer cache
 COPY pyproject.toml uv.lock ./
 
-# 安装依赖（--frozen 锁定版本，--no-install-project 不安装本项目，--no-dev 不安装开发依赖）
-RUN uv sync --frozen --no-install-project --no-dev
+# 拒绝过期锁；本层只安装运行依赖，项目在源码复制后由入口加载。
+RUN uv sync --locked --no-install-project --no-dev
 
 # 复制应用代码
 COPY . .
@@ -38,4 +38,4 @@ COPY --from=metadata-stage /tmp/VERSION /app/VERSION
 
 VOLUME ["/app/zhenxun/data", "/app/zhenxun/resources", "/app/zhenxun/log"]
 
-CMD ["uv", "run", "zx", "run"]
+CMD ["uv", "run", "--locked", "--no-dev", "zx", "run"]

@@ -17,6 +17,7 @@ from importlib.util import find_spec
 import os
 from pathlib import Path
 import sys
+import traceback
 from typing import Any
 
 import nonebot
@@ -36,6 +37,7 @@ from nonebot.utils import run_coro_with_catch
 
 from zhenxun.services.log import logger
 from zhenxun.services.memory_governor import freeze_heap
+from zhenxun.services.plugin_declarations import dependency_files
 from zhenxun.services.plugin_store.plugin_store_transaction import (
     LOADED_PLUGINS_INDEX,
 )
@@ -48,7 +50,6 @@ from zhenxun.utils.enum import PriorityLifecycleType
 
 from . import registry
 from .classifier import (
-    DEPENDENCY_FILES,
     PluginClassifier,
     _classification,
     find_plugin,
@@ -82,6 +83,37 @@ class _Stopped:
 _connect_tasks: set[asyncio.Task] = set()
 
 
+def _required_plugin(error: BaseException, module_name: str) -> str | None:
+    """只认插件自身调用原生 require 后由 require 抛出的失败，不匹配异常文案。"""
+    if not isinstance(error, RuntimeError):
+        return None
+    tb = error.__traceback__
+    caller = None
+    while tb and tb.tb_next:
+        caller = tb.tb_frame.f_globals.get("__name__")
+        tb = tb.tb_next
+    if not tb or tb.tb_frame.f_code is not getattr(nonebot.require, "__code__", None):
+        return None
+    if caller != module_name and not (caller or "").startswith(module_name + "."):
+        return None
+    name = tb.tb_frame.f_locals.get("name")
+    if isinstance(name, str) and name.isidentifier() and len(name) <= 120:
+        return name
+    return None
+
+
+def _required_plugin_absent(name: str) -> bool:
+    """已登记的本地插件 ID 和可找到但初始化失败的包都不是缺包。"""
+    if name in sys.modules or name in sys.stdlib_module_names:
+        return False
+    if any(m.controlled_modules.get(name, name) != name for m in _managers):
+        return False
+    try:
+        return find_spec(name) is None
+    except (ImportError, ValueError, OSError, RuntimeError):
+        return False
+
+
 def _missing_dependency(error: BaseException, module_name: str) -> str | None:
     """导入失败原因是缺少插件外部的模块时，返回该模块的顶层包名
 
@@ -96,10 +128,13 @@ def _missing_dependency(error: BaseException, module_name: str) -> str | None:
         top = error.name.split(".")[0]
         if top not in {"zhenxun", module_name.split(".")[0]}:
             return top
+    elif name := _required_plugin(error, module_name):
+        if name != module_name.rsplit(".", 1)[-1] and _required_plugin_absent(name):
+            return name
     return None
 
 
-def _load_failure(module_name: str, error: Exception) -> str:
+def _load_failure(module_name: str, error: Exception, *, log_trace: bool = True) -> str:
     """为新装、更新和恢复生成一致的加载错误，配置错误只记录字段路径。"""
     from zhenxun.services.nonebot_store.runtime import (
         _safe_plugin_import_failure,
@@ -110,22 +145,33 @@ def _load_failure(module_name: str, error: Exception) -> str:
     if reason := plugin_config_reason(_safe_plugin_import_failure(error)):
         logger.error(f"插件 {module_name} 加载失败: {reason}", _LOG_COMMAND)
         return reason
-    logger.error(f"插件 {module_name} 加载失败", _LOG_COMMAND, e=error)
+    summary = import_error_summary(error)
+    detail = type(error).__name__
+    if log_trace:
+        # 保留商店排障所需的调用位置，不输出源码行、局部变量和原始异常正文。
+        frames = [
+            f"{Path(frame.f_code.co_filename).name}:{line} {frame.f_code.co_name}"
+            for frame, line in traceback.walk_tb(error.__traceback__)
+        ]
+        detail = "\n  ".join([summary, *frames])
+    logger.error(f"插件 {module_name} 加载失败: {detail}", _LOG_COMMAND)
     if missing := _missing_dependency(error, module_name):
         return f"plugin_dependency_missing:{missing}"
-    return f"plugin_import_failed:{import_error_summary(error)}"
+    return f"plugin_import_failed:{summary}"
 
 
 def purge_failed_import(module_name: str) -> None:
     """清理启动期导入失败的插件已产生的登记与模块
 
     NoneBot 导入失败时只撤销插件登记，导入过程中已注册的响应器、钩子、
-    定时任务等仍会生效，这里按模块前缀一并移除；定义 Tortoise 模型的模块保留。
+    定时任务等仍会生效，这里按模块前缀一并移除；保留已加载的模型模块，
+    撤销导入失败后已不存在的模块登记，避免 ORM 初始化时再次导入失败。
 
     参数:
         module_name: 插件模块名
     """
     from zhenxun.configs.config import Config
+    from zhenxun.services.db_context.config import db_model
 
     prefix = registry.Ownership.build([module_name], [], [])
     plugins = [p for p in list(_plugins.values()) if prefix.module_owned(p.module_name)]
@@ -143,14 +189,18 @@ def purge_failed_import(module_name: str) -> None:
             if _plugins.get(plugin.id_) is plugin:
                 _revert_plugin(plugin)
         registry.drop_modules(own, registry.model_modules(own))
+
+        def retained(name: str) -> bool:
+            return not own.module_owned(name) or sys.modules.get(name) is not None
+
+        db_model.models[:] = [name for name in db_model.models if retained(name)]
+        db_model.script_method[:] = [
+            item for item in db_model.script_method if retained(item[0])
+        ]
     except Exception as error:
         logger.error(
             f"插件 {module_name} 加载失败后的清理未完成", _LOG_COMMAND, e=error
         )
-
-
-def _dependency_files(root: Path) -> set[Path]:
-    return {root / name for name in DEPENDENCY_FILES if (root / name).is_file()}
 
 
 async def _run_connect_hook(hook: Any, bot: Any) -> None:
@@ -722,10 +772,15 @@ class PluginHost:
         cache = sys.modules.get("zhenxun.services.cache.runtime_cache")
         if cache is not None:
             try:
-                await cache.PluginInfoMemoryCache.refresh()
+                # 插件元数据写入已统一刷新；失败由缓存调度器重试。
+                plugins = cache.PluginInfoMemoryCache
+                if not plugins.is_loaded() and not plugins.health()["last_error"]:
+                    await plugins.refresh()
                 await cache.TaskInfoMemoryCache.refresh()
             except Exception as error:
                 notes.append(f"cache_refresh_failed:{type(error).__name__}")
+            if not cache.PluginInfoMemoryCache.is_loaded():
+                notes.append("plugin_cache_pending")
 
     async def _commit(
         self, loaded: list[Plugin], unloaded: list[str], notes: list[str]
@@ -738,6 +793,7 @@ class PluginHost:
                 entry := startup_load_planner.entries.get(plugin_id)
             ):
                 entry.status = "unloaded"
+                entry.missing_dependency = None
         if loaded:
             startup_load_planner.commit_runtime_recovery(
                 {
@@ -966,7 +1022,7 @@ class PluginHost:
             if error := self._source_error(roots):
                 return self._finish(ApplyMode.FAILED, ids, error, modules=batch)
             if missing := self._missing(module_name):
-                files = _dependency_files(root)
+                files = dependency_files(root)
                 if not files:
                     return self._finish(
                         ApplyMode.FAILED,
@@ -1085,6 +1141,7 @@ class PluginHost:
         *,
         submit_restart: bool = True,
         dependencies_verified: bool = False,
+        log_trace: bool = True,
     ) -> RuntimeOperation:
         """加载新安装的插件，已加载时改为重载，无法热加载时请求重启
 
@@ -1093,6 +1150,7 @@ class PluginHost:
             root: 插件包目录或模块文件
             submit_restart: 需要重启时是否直接提交给 launcher
             dependencies_verified: 调用方已确认依赖无需变更
+            log_trace: 加载失败时是否记录脱敏调用栈，启动自动恢复仅记录摘要
 
         返回:
             RuntimeOperation: 操作结果
@@ -1114,7 +1172,7 @@ class PluginHost:
                 {module_name},
                 "dependencies_changed",
                 submit_launcher=submit_restart,
-                dependency_files=_dependency_files(root),
+                dependency_files=dependency_files(root),
             )
         if reasons:
             return await self.request_restart(
@@ -1125,7 +1183,7 @@ class PluginHost:
             try:
                 plugins = await self._load(module_name, root, [], notes)
             except Exception as error:
-                reason = _load_failure(module_name, error)
+                reason = _load_failure(module_name, error, log_trace=log_trace)
                 if reason.startswith("plugin_configuration_required:"):
                     self.stopped[module_name] = _Stopped(root, module_name, [])
                 return self._finish(

@@ -22,7 +22,9 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 28
+SDK_CONNECTION_REVISION = 32
+# 两次流式调用共享守卫的 90 秒预算，外层逐级留出回执时间。
+PROBE_CONTROL_TIMEOUT = 95
 VISION_ALIAS = "deepseek-v4-flash-vision-exp"
 
 
@@ -156,6 +158,7 @@ class Worker:
         self.tasks = set()
         self.pending = {}
         self.reservations = {}
+        self.probing = False
         self.questions = {}
         self.feeds = {}
         self.lock = asyncio.Lock()
@@ -253,7 +256,8 @@ class Worker:
         if self.process is not None and self.process.returncode is not None:
             return self.exited_cleanly()
         if (
-            self.reservations
+            self.probing
+            or self.reservations
             or self.questions
             or any(
                 r.get("attached") or r.get("bridge_pending") for r in self.runs.values()
@@ -300,6 +304,7 @@ class Worker:
                     f"http://127.0.0.1:{self.control_port}/control",
                     headers={"Authorization": "Bearer " + self.control_token},
                     json={"method": method, "args": args or {}},
+                    timeout=PROBE_CONTROL_TIMEOUT if method == "probeModel" else 10,
                 )
                 break
             except httpx.TransportError as exc:
@@ -556,7 +561,7 @@ class Worker:
             raise ValueError("SDK 历史状态回执无效，未更换会话。")
         return state
 
-    async def resume_session(self, args):
+    async def resume_session(self, args, enabled_models=None):
         """在本 Worker 的串行恢复窗口内，让 SDK 按原生投影恢复模型。"""
         try:
             detail = await self.control("describe", args)
@@ -579,7 +584,12 @@ class Worker:
         defaults = self.defaults
         if route[0] and model.get("provider") != "deepseek-official":
             raise ValueError("该 SDK 不能保留原服务商选择，未恢复会话。")
-        if not route[0] or detail.get("loaded") or route == defaults:
+        if (
+            not route[0]
+            or detail.get("loaded")
+            or route == defaults
+            or (enabled_models is not None and route[0] not in enabled_models)
+        ):
             await self.rpc("session/resume", args)
         else:
             if not defaults:
@@ -608,6 +618,28 @@ class Worker:
                 if restore_error is not None:
                     raise restore_error
         return {"history": "ready"}
+
+    async def align_model(self, args, enabled_models):
+        """在恢复锁内核验实际选择，仅当原模型不再启用时应用当前默认值。"""
+        state = await self.control("state", args)
+        if sdk_foreground(state) != "idle":
+            raise ValueError("SDK 会话未就绪，未切换模型或提交问题。")
+        model = state.get("model") or {}
+        if model.get("provider") != "deepseek-official" or not model.get("model"):
+            raise ValueError("无法确认 SDK 当前模型，未提交问题。")
+        if model["model"] in enabled_models:
+            return model
+        if not self.defaults or self.defaults[0] not in enabled_models:
+            raise ValueError("SDK 默认模型已变化或未启用，请重新选择。")
+        name, thinking = self.defaults
+        target = {"provider": model["provider"], "model": name}
+        if thinking:
+            target["reasoningEffort"] = thinking
+        await self.control("prepare", {**args, "model": target})
+        confirmed = await self.control("state", args)
+        if sdk_foreground(confirmed) != "idle" or confirmed.get("model") != target:
+            raise ValueError("SDK 模型切换回读不一致，未提交问题。")
+        return target
 
     async def drain_stderr(self):
         # 运行时可能输出用户提示或凭据，宿主不持久化原始诊断。
@@ -800,7 +832,8 @@ class Worker:
             self.save_receipts()
             if bridge:
                 await self.control(
-                    "bridgeArm", {"sessionId": session_id, "lease": bridge}
+                    "bridgeArm",
+                    {"sessionId": session_id, "runId": run_id, "lease": bridge},
                 )
             receipt = await self.rpc(
                 "session/prompt",
@@ -987,6 +1020,7 @@ class Host:
     async def dispatch(self, method, params):
         if method in {
             "start",
+            "probe_model",
             "reserve",
             "prompt",
             "resume",
@@ -1060,6 +1094,19 @@ class Host:
                         "api_base": w.api_base,
                         "permission": w.permission,
                         "generation": w.generation,
+                        "default_model": w.defaults[0] if w.defaults else None,
+                        "thinking": w.defaults[1] if w.defaults else None,
+                        **(
+                            {
+                                "credential_proof": hmac.digest(
+                                    bytes.fromhex(w.credential_hash),
+                                    self.boot.encode(),
+                                    "sha256",
+                                ).hex()
+                            }
+                            if params.get("inspect_routes") and w.credential_hash
+                            else {}
+                        ),
                     }
                     for mode, w in self.workers.items()
                 },
@@ -1164,11 +1211,33 @@ class Host:
             raise ValueError("SDK 工作进程已切换；旧请求未转交新进程。")
         if worker.transport_closed and method in {
             "prompt",
+            "probe_model",
             "resume",
             "reserve",
             "create_managed",
         }:
             raise ValueError("SDK 通道状态不可核验，不再接纳新输入。")
+        if method == "probe_model":
+            if (
+                worker.probing
+                or worker.lock.locked()
+                or params.get("generation") != worker.generation
+                or worker.defaults != (params.get("model"), params.get("thinking"))
+            ):
+                raise ValueError("SDK 正在切换或探测中，请刷新后确认。")
+            model, thinking = worker.defaults
+            worker.probing = True
+            try:
+                return await worker.control(
+                    "probeModel",
+                    {
+                        "provider": "deepseek-official",
+                        "model": model,
+                        **({"reasoningEffort": thinking} if thinking else {}),
+                    },
+                )
+            finally:
+                worker.probing = False
         if method == "prompt":
             return await worker.prompt(params)
         if method == "create_managed":
@@ -1212,7 +1281,9 @@ class Host:
                             {**args, "enabled": params.get("search") is True},
                         )
                     try:
-                        state = await worker.resume_session(args)
+                        state = await worker.resume_session(
+                            args, params["enabled_models"]
+                        )
                         if state["history"] != "ready":
                             return {"session_id": ident, "history": state["history"]}
                     except RpcRejected:
@@ -1221,7 +1292,8 @@ class Host:
                             raise
                         return {"session_id": ident, "history": state["history"]}
                     worker.loaded.add(ident)
-                return {"session_id": ident, "history": "ready"}
+                model = await worker.align_model(args, params["enabled_models"])
+                return {"session_id": ident, "history": "ready", "model": model}
         if method == "poll":
             return await worker.poll(params)
         if method in {"run_status", "stop_run"}:

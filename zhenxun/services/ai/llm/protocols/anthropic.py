@@ -79,11 +79,11 @@ async def _block(part: Any) -> dict[str, Any] | None:
     return None
 
 
-def _assistant_blocks(message: AssistantMessage) -> list[dict[str, Any]]:
+def _assistant_blocks(message: AssistantMessage, route) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     for part in message.content:
         if isinstance(part, ThoughtPart):
-            if isinstance(data := replay_data(part, PROTOCOL), dict):
+            if isinstance(data := replay_data(part, PROTOCOL, route), dict):
                 blocks.append(data)
         elif isinstance(part, TextPart) and part.text:
             blocks.append({"type": "text", "text": part.text})
@@ -131,7 +131,7 @@ async def _build_messages(request: ChatRequest, route) -> tuple[list[str], list]
                 ],
             )
         elif isinstance(message, AssistantMessage):
-            append("assistant", _assistant_blocks(message))
+            append("assistant", _assistant_blocks(message, route))
         else:
             blocks = [b for p in message.content if (b := await _block(p))]
             append("user", blocks)
@@ -341,13 +341,10 @@ def parse_chat(route, request: ChatRequest, payload: dict[str, Any]) -> ChatResp
     if not isinstance(content, list):
         raise ResponseParseException(
             f"[{route.name}] 响应中没有 content",
-            details={"response": str(payload)[:500]},
         )
     if payload.get("stop_reason") == "refusal":
-        details = payload.get("stop_details") or {}
         raise ContentFilteredException(
-            f"[{route.name}] 模型拒绝回答: {details.get('category') or ''}",
-            details={"stop_details": details},
+            "模型拒绝回答",
         )
     parts: list[Any] = []
     for block in content:
@@ -356,7 +353,7 @@ def parse_chat(route, request: ChatRequest, payload: dict[str, Any]) -> ChatResp
             parts.append(
                 ThoughtPart(
                     thought_text=block.get("thinking") or "",
-                    metadata=replay_metadata(PROTOCOL, block),
+                    metadata=replay_metadata(PROTOCOL, route, block),
                 )
             )
         elif kind in {
@@ -365,7 +362,9 @@ def parse_chat(route, request: ChatRequest, payload: dict[str, Any]) -> ChatResp
             "web_fetch_tool_result",
         } and deepseek_server_tool(route, "web_search"):
             parts.append(
-                ThoughtPart(thought_text="", metadata=replay_metadata(PROTOCOL, block))
+                ThoughtPart(
+                    thought_text="", metadata=replay_metadata(PROTOCOL, route, block)
+                )
             )
         elif kind == "text" and block.get("text"):
             parts.append(TextPart(text=block["text"]))

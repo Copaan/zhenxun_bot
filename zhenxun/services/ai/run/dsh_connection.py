@@ -1,6 +1,7 @@
 """DSH 的本机回调与双向预检，不创建用户会话。"""
 
 import asyncio
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -20,6 +21,43 @@ from .dsh import DshRuntime, DshUnavailable
 
 callback_router = APIRouter()
 
+# WHATWG Fetch 的禁用端口中可能落入系统非特权动态范围的部分。
+_FETCH_BLOCKED_PORTS = {
+    1719,
+    1720,
+    1723,
+    2049,
+    3659,
+    4045,
+    4190,
+    5060,
+    5061,
+    6000,
+    6566,
+    *range(6665, 6670),
+    6679,
+    6697,
+    10080,
+}
+
+
+def _bind_callback_socket() -> socket.socket:
+    """为 SDK 和桌面守卫分配 Fetch 可访问的本机回调端口。"""
+    with ExitStack() as rejected:
+        for _ in range(8):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            except BaseException:
+                sock.close()
+                raise
+            if port >= 1024 and port not in _FETCH_BLOCKED_PORTS:
+                return sock
+            # 重选期间保留已拒绝的端口，避免系统立即再次分配同一端口。
+            rejected.callback(sock.close)
+    raise DshUnavailable("未能分配 Fetch 可用的本机回调端口，请检查系统动态端口范围。")
+
 
 class DshAuthorization(BaseModel):
     sessionId: str = Field(max_length=128)
@@ -32,6 +70,7 @@ class DshAuthorization(BaseModel):
     scope: str | None = Field(default=None, max_length=32)
     requestId: str | None = Field(default=None, max_length=128)
     retry: int | None = Field(default=None, ge=1, le=16)
+    authRetry: bool = False
 
 
 @callback_router.post("/dsh/authorize")
@@ -167,9 +206,8 @@ class DshConnection:
                     timeout_graceful_shutdown=2,
                 )
             )
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock = _bind_callback_socket()
             try:
-                sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
                 task = asyncio.create_task(server.serve(sockets=[sock]))
                 try:

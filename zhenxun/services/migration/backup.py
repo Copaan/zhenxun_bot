@@ -434,7 +434,7 @@ async def export_backup(
     if extras is not None:
         selected = {canonicalize_name(name) for name in extras}
         items = [item for item in items if item["name"] in selected]
-    dependencies = deps.snapshot(items)
+    dependencies = deps.snapshot(items, root=root)
     work = Path(tempfile.mkdtemp(prefix=".zx-export-", dir=destination.parent))
     part = destination.with_name(destination.name + ".part")
     try:
@@ -546,12 +546,15 @@ def _unrestorable(names: list[str]) -> list[str]:
     return result
 
 
-def read_manifest(path: Path, password: str | None = None) -> dict:
+def read_manifest(
+    path: Path, password: str | None = None, *, preview: bool = False
+) -> dict:
     """读取备份包清单与依赖清单
 
     参数:
         path: 备份包路径
         password: 加密备份的密码
+        preview: 为恢复范围选择提供缺失插件及包内源码信息
 
     返回:
         dict: 清单，dependencies 字段为依赖清单，unrestorable_files 为当前系统上
@@ -587,6 +590,36 @@ def read_manifest(path: Path, password: str | None = None) -> dict:
         manifest["archive_summary"]["archive_bytes"] = path.stat().st_size
         manifest["dependencies"] = _read_json(archive, DEPENDENCIES)
         manifest["unrestorable_files"] = _unrestorable(archive.namelist())
+        if preview:
+            from . import preflight
+
+            database = _read_json(archive, "database/manifest.json")
+            tables = database.get("tables") if isinstance(database, dict) else None
+            if not isinstance(tables, dict) or not all(
+                isinstance(table, dict)
+                and type(table.get("rows")) is int
+                and table["rows"] >= 0
+                for table in tables.values()
+            ):
+                raise BackupError("备份包中的数据库清单无效")
+            # 展示与实际导入使用同一份表清单，而不是根目录的汇总副本。
+            manifest["database"]["tables"] = {
+                name: table["rows"] for name, table in tables.items()
+            }
+            missing = preflight.missing_plugin_tables(tables, set(tables))
+            entries = set(archive.namelist()) - set(manifest["unrestorable_files"])
+            manifest["missing_plugins"] = [
+                {
+                    "plugin": plugin,
+                    "tables": names,
+                    "in_archive": "plugins" in manifest["categories"]
+                    and any(
+                        f"files/zhenxun/plugins/{entry}" in entries
+                        for entry in preflight.plugin_entries(plugin)
+                    ),
+                }
+                for plugin, names in missing.items()
+            ]
     return manifest
 
 

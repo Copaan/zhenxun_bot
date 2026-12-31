@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -236,7 +237,7 @@ def stage_operation(
         "module": module,
         "runtime_module": runtime_module,
         "live_path": _workspace_relative(live_path),
-        "candidate": _digest(candidate_path) if candidate_path else None,
+        "candidate": _content_digest(candidate_path) if candidate_path else None,
         "dependencies": sorted(set(dependency_inputs or [])),
         "packages": dependency_packages or {},
         "adjustments": dependency_adjustments or {},
@@ -292,20 +293,8 @@ def stage_operation(
         )
         previous = operations[previous_index] if previous_index is not None else None
         if previous and previous.get("action") == "install" and action == "uninstall":
-            _remove(ROOT / str(previous["operation_id"]))
-            operations.pop(previous_index)
-            if not operations:
-                _write_pending(None, expected=transaction)
-            else:
-                transaction["operations"] = operations
-                transaction["supersedes_revision"] = transaction.get("revision")
-                transaction["revision"] = uuid.uuid4().hex
-                transaction["updated_at"] = _now()
-                _write_pending(transaction)
-            return {
-                "operation_id": previous["operation_id"],
-                "apply_mode": "rolled_back",
-            }
+            previous_id = str(previous["operation_id"])
+            return {"operation_id": previous_id, **cancel_operation(previous_id)}
         else:
             operation_id = operation_id or uuid.uuid4().hex
             bundle = ROOT / operation_id
@@ -326,6 +315,7 @@ def stage_operation(
                     "runtime_module": runtime_module,
                     "live_path": _workspace_relative(live_path),
                     "base_digest": base_digest or _digest(old_source),
+                    "candidate_digest": inputs["candidate"],
                     "base_source_digest": _digest(old_source, python_only=True),
                     "receipt": receipt,
                     "reason": reason,
@@ -343,7 +333,7 @@ def stage_operation(
             if previous_index is None:
                 operations.append(operation)
             else:
-                _remove(ROOT / str(previous["operation_id"]))
+                _remove(ROOT / str(operations[previous_index]["operation_id"]))
                 operations[previous_index] = operation
         transaction["operations"] = operations
         transaction["supersedes_revision"] = transaction.get("revision")
@@ -543,6 +533,10 @@ def apply_pending_transaction() -> bool:
             for operation in transaction.get("operations", []):
                 live = _live_path(operation["live_path"])
                 if operation.get("action") != "uninstall":
+                    candidate = ROOT / str(operation["operation_id"]) / "new"
+                    expected = operation.get("candidate_digest")
+                    if expected and _content_digest(candidate) != expected:
+                        raise RuntimeError("plugin_transaction_stale")
                     if _digest(live) != operation.get("base_digest"):
                         raise RuntimeError("plugin_transaction_stale")
                     continue
@@ -814,6 +808,7 @@ __all__ = [
     "pending_transaction",
     "prepare_dependency_transaction",
     "public_transaction",
+    "replaces_source_owners",
     "rollback_pending_transaction",
     "stage_operation",
     "startup_verification",
@@ -864,6 +859,13 @@ def _matching_plugin_requirement_owners(
     return matched
 
 
+def replaces_source_owners(path: Path) -> bool:
+    """即使包版本不变，接管手动插件也要经过原有源码事务清理旧归属。"""
+    from zhenxun.services.nonebot_store.storage import load_manifest
+
+    return bool(_matching_plugin_requirement_owners(load_manifest(), [path]))
+
+
 def source_preview(
     plan: dict, candidate: Path, live: Path, store_key: str, revision: str | None
 ) -> dict | None:
@@ -894,6 +896,8 @@ def source_preview(
 async def preflight_source_requirements(
     files: list[Path],
     *,
+    snapshot=None,
+    extra_requirements: list[str] | None = None,
     store_key: str = "",
     plugin_path: Path | None = None,
     allow_build: bool = True,
@@ -905,7 +909,8 @@ async def preflight_source_requirements(
     核心依赖与已安装的 ORM 包。
 
     参数:
-        files: 插件源码中的 requirements 文件
+        files: 已确认归属的插件声明文件
+        extra_requirements: 压缩包确认时用户补充的依赖
         store_key: 商店插件标识，该插件原有的依赖声明被本次声明替换
         plugin_path: 插件本地目录路径，用于排除该插件在 plugin_requirements 中的旧记录
         allow_build: 是否允许解析时构建源码包读取依赖信息
@@ -924,11 +929,18 @@ async def preflight_source_requirements(
     from zhenxun.services.nonebot_store.storage import (
         pending_transaction as layer_transaction,
     )
+    from zhenxun.services.plugin_declarations import (
+        normalize_requirements,
+        read_declarations,
+    )
     from zhenxun.services.plugin_store.plugin_store_receipts import (
         receipt_dependency_inputs,
     )
 
-    requirements = dependencies.read_requirement_files(files)
+    requirements = read_declarations(files).requirements
+    if extra_requirements:
+        extra = normalize_requirements(v for v in extra_requirements if v.strip())
+        requirements = list(dict.fromkeys([*requirements, *extra]))
     if not requirements:
         return {
             "resolved_packages": {},
@@ -936,7 +948,13 @@ async def preflight_source_requirements(
             "candidate_inputs": [],
             "source_build_required": False,
         }
-    if dependencies.environment_drift():
+    snapshot = snapshot or await asyncio.to_thread(capture_environment)
+    report = dependencies.environment_report(snapshot=snapshot)
+    if (
+        report["immutable_drift"]
+        or report["incompatible_shared_drift"]
+        or report["layer_mismatch"]
+    ):
         raise DependencyAnalysisError("environment_drift")
     tools = sorted(
         {dependencies.parse_requirement(raw).name for raw in requirements}
@@ -966,9 +984,8 @@ async def preflight_source_requirements(
         pending.get("target_manifest")
         if pending.get("state") == "pending_restart"
         else None
-    ) or dependencies.load_manifest()
+    ) or snapshot.manifest
     replaced_owners = _matching_plugin_requirement_owners(manifest, replaced_paths)
-    snapshot = capture_environment()
     if resolution and store_key.split(":")[-1] in resolution.get("pause", []):
         raise DependencyAnalysisError("dependency_request_invalid")
     if resolution and (pending or pending_transaction()):
@@ -977,7 +994,11 @@ async def preflight_source_requirements(
         requirements,
         snapshot=snapshot,
         manifest=manifest,
-        sources=receipt_dependency_inputs(overrides),
+        sources=receipt_dependency_inputs(
+            overrides,
+            replaced_modules={path.stem for path in replaced_paths},
+            receipts=snapshot.store_receipts,
+        ),
         replaced=frozenset(replaced_owners),
         resolution=resolution,
         allow_build=allow_build,
@@ -988,6 +1009,13 @@ async def preflight_source_requirements(
         if resolution or item["name"] in result["resolved"]
     ]
     adjustments = result["adjustments"]
+    if result["trial_warnings"]:
+        from zhenxun.services.nonebot_store.policy import retained_conflicts
+
+        adjustments["dependency_warnings"] = (
+            retained_conflicts(snapshot, {item["name"] for item in changes})
+            + result["trial_warnings"]
+        )
     drops = sorted(set(manifest.get("packages", {})) - set(result["packages"]))
     if drops:
         adjustments["drop_packages"] = drops
@@ -1020,20 +1048,11 @@ async def preflight_source_requirements(
         "removed_plugins": result["removed_plugins"],
         "impacts": result["impacts"],
         "adjustments": adjustments,
-        "fingerprint": dependencies.environment_report(snapshot=snapshot)["fingerprint"]
-        if resolution
-        else None,
-        "package_changes": {
-            "added": [
-                {"name": item["name"], "version": item["to"]}
-                for item in changes
-                if not item["from"]
-            ],
-            "changed": [item for item in changes if item["from"] and item["to"]],
-            "removed": [item for item in changes if not item["to"]],
-        },
+        "fingerprint": report["fingerprint"] if resolution else None,
+        "package_changes": dependencies.package_changes(changes),
         "candidate_inputs": list(requirements),
         "source_build_required": result["source_build_required"],
+        "source_build_detail": result["diagnostic"],
     }
 
 

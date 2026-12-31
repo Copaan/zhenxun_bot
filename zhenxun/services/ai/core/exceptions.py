@@ -168,7 +168,7 @@ class LLMException(Exception):
 
         参数：
             message: 通用的调用错误或失败总结说明。
-            details: 包含接口名、重试指示、服务端回传原始信息的字典。
+            details: 仅包含结构化分类、状态码和重试指示，不保存服务端原文。
             cause: 触发此错误的根源协议请求异常实例。
         """
         self.message = message
@@ -197,11 +197,27 @@ class LLMException(Exception):
         return "AI服务暂时不可用，请稍后再试。"
 
     def __str__(self) -> str:
-        if self.details:
-            safe_details = {k: v for k, v in self.details.items() if k != "api_key"}
-            if safe_details:
-                return f"{self.message} (详情: {safe_details})"
         return self.message
+
+
+def error_summary(error: BaseException, stage: str) -> str:
+    """输出可供日志与运行记录共用的诊断，不拼接异常原文。"""
+    details = error.details if isinstance(error, LLMException) else {}
+    parts = [stage, type(error).__name__]
+    route = details.get("route")
+    if (
+        isinstance(route, str)
+        and len(route) == 10
+        and all(ch in "0123456789abcdef" for ch in route)
+    ):
+        parts.append(f"线路 {route}")
+    status = details.get("status_code")
+    if type(status) is int and 100 <= status <= 599:
+        parts.append(f"HTTP {status}")
+    attempts = details.get("attempts")
+    if type(attempts) is int:
+        parts.append(f"已请求 {attempts} 次")
+    return " · ".join([*parts, "未完成"])
 
 
 class InvalidRequestException(LLMException):
@@ -217,7 +233,7 @@ class ContextLengthExceededException(LLMException):
 
     @property
     def user_friendly_message(self) -> str:
-        return "输入内容过长，请缩短后重试。"
+        return "输入内容过长，请缩短输入、整理上下文、换用更大窗口模型或手动新建会话。"
 
 
 class ContentFilteredException(LLMException):

@@ -16,10 +16,11 @@ from typing import Any
 
 from nonebot.plugin import Plugin, _plugins
 
+from zhenxun.services.plugin_declarations import dependency_files
+
 from . import registry
 from .models import ReloadClassification
 
-DEPENDENCY_FILES = ("requirements.txt", "requirement.txt")
 _RESTART_FILE_REASONS = {
     "adapter_registration",
     "external_patch",
@@ -545,7 +546,7 @@ class PluginClassifier:
             new
             and not dependencies_verified
             and root.is_dir()
-            and any((root / name).is_file() for name in DEPENDENCY_FILES)
+            and dependency_files(root)
         ):
             reasons.add("dependencies_changed")
         return reasons

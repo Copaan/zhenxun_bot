@@ -39,6 +39,24 @@ def install_cors_middleware(app: FastAPI | None = None) -> bool:
         @target.middleware("http")
         async def startup_mutation_guard(request: Request, call_next):
             path = request.url.path
+            if (
+                not startup_coordinator.runtime_ready
+                and path.startswith("/zhenxun/api/main/")
+                and request.method == "GET"
+            ):
+                from zhenxun.services.db_context import database_ready
+
+                from .utils import request_authenticated
+
+                if not database_ready() and request_authenticated(request):
+                    return JSONResponse(
+                        content={
+                            "suc": False,
+                            "code": 503,
+                            "info": "数据库尚未就绪，暂时无法读取统计。",
+                            "data": None,
+                        }
+                    )
             recovery_prefixes = (
                 "/zhenxun/api/auth",
                 "/zhenxun/api/configure",

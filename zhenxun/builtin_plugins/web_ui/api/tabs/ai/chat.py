@@ -13,6 +13,7 @@ from zhenxun.services.log import logger
 from ....base_model import Result
 from ....utils import authentication
 from ..reply_status import current_reply
+from ._store import reference_write
 
 MODULE = "ai_chat"
 router = APIRouter()
@@ -25,13 +26,17 @@ class ChatSwitchRequest(BaseModel):
 
 @router.get("/chat/switch", dependencies=[authentication()], response_model=Result)
 async def chat_switch_state() -> Result:
-    from zhenxun.services.plugin_policy import plugin_policy_service
+    from zhenxun.services.plugin_policy import plugin_block_type, plugin_policy_service
 
     state = await plugin_policy_service.global_state()
+    enabled = state["switches"].get(MODULE, False)
+    block = state["plugins"].get(MODULE, {}).get("block_type")
     reply = current_reply(include_models=True)
     return Result.ok(
         {
-            "enabled": state["switches"].get(MODULE, False),
+            "enabled": enabled,
+            "block_type": plugin_block_type(enabled, block),
+            "supports_plugin_range": True,
             "revision": state["revision"],
             "executor": reply.executor,
             "reply": reply.model_dump(),
@@ -229,9 +234,10 @@ async def list_personas() -> Result:
 async def create_persona(payload: PersonaPayload) -> Result:
     from zhenxun.models.ai_persona import AIPersona
 
-    data = await _persona_data(payload, None)
-    is_default = not await AIPersona.filter(is_default=True).exists()
-    persona = await AIPersona.create(**data, is_default=is_default)
+    async with reference_write(payload.model):
+        data = await _persona_data(payload, None)
+        is_default = not await AIPersona.filter(is_default=True).exists()
+        persona = await AIPersona.create(**data, is_default=is_default)
     return Result.ok(_persona_item(persona), info="人设已创建。")
 
 
@@ -241,14 +247,15 @@ async def create_persona(payload: PersonaPayload) -> Result:
 async def update_persona(persona_id: int, payload: PersonaPayload) -> Result:
     from zhenxun.models.ai_persona import AIPersona
 
-    persona = await AIPersona.get_or_none(id=persona_id)
-    if persona is None:
-        raise _persona_error(404, "persona_not_found", "人设不存在。")
-    if payload.expected_updated_at not in (None, persona.updated_at.isoformat()):
-        raise _persona_error(
-            409, "persona_revision_conflict", "人设已被其他操作修改，请重新加载。"
-        )
-    await persona.update_from_dict(await _persona_data(payload, persona_id)).save()
+    async with reference_write(payload.model):
+        persona = await AIPersona.get_or_none(id=persona_id)
+        if persona is None:
+            raise _persona_error(404, "persona_not_found", "人设不存在。")
+        if payload.expected_updated_at not in (None, persona.updated_at.isoformat()):
+            raise _persona_error(
+                409, "persona_revision_conflict", "人设已被其他操作修改，请重新加载。"
+            )
+        await persona.update_from_dict(await _persona_data(payload, persona_id)).save()
     return Result.ok(_persona_item(persona), info="人设已保存，下一条消息生效。")
 
 
@@ -477,10 +484,15 @@ async def list_chat_groups(proactive_only: bool = False) -> Result:
         rows = await AIChatGroup.all().values("group_id", "disabled", "proactive")
         overrides = {row["group_id"]: row for row in rows}
         ids = set(groups) | set(overrides)
-        for scene in await AIChatScene.all().values_list("scene_id", flat=True):
+        scene_overrides = set()
+        for scene, settings in await AIChatScene.all().values_list(
+            "scene_id", "settings"
+        ):
             bot_id, group_id, _ = parse_session(scene)
             if group_id and bot_id != "dsh":
                 ids.add(group_id)
+                if any(not key.startswith("_") for key in settings or {}):
+                    scene_overrides.add(group_id)
         return Result.ok(
             [
                 {
@@ -488,6 +500,7 @@ async def list_chat_groups(proactive_only: bool = False) -> Result:
                     "group_name": groups.get(gid, ""),
                     "enabled": not overrides.get(gid, {}).get("disabled"),
                     "proactive": overrides.get(gid, {}).get("proactive"),
+                    "has_scene_overrides": gid in scene_overrides,
                 }
                 for gid in sorted(ids)
             ]
@@ -571,19 +584,20 @@ async def update_chat_group(group_id: str, payload: GroupSettingPayload) -> Resu
         bases = list(dict.fromkeys(payload.knowledge_bases))
         if len(bases) != await AIKnowledgeBase.filter(id__in=bases).count():
             raise _persona_error(422, "knowledge_base_missing", "知识库不存在。")
-    await AIChatGroup.save_setting(
-        group_id,
-        wake_words=words,
-        model=(payload.model or "").strip() or None,
-        voice_reply=payload.voice_reply,
-        knowledge_bases=bases,
-        disabled=None if payload.enabled else True,
-        **(
-            {"active_probability": payload.active_probability}
-            if "active_probability" in payload.model_fields_set
-            else {}
-        ),
-    )
+    async with reference_write(payload.model):
+        await AIChatGroup.save_setting(
+            group_id,
+            wake_words=words,
+            model=(payload.model or "").strip() or None,
+            voice_reply=payload.voice_reply,
+            knowledge_bases=bases,
+            disabled=None if payload.enabled else True,
+            **(
+                {"active_probability": payload.active_probability}
+                if "active_probability" in payload.model_fields_set
+                else {}
+            ),
+        )
     for persona in await AIPersona.all():
         bound = group_id in (persona.group_ids or [])
         if bound != (persona.id == payload.persona_id):

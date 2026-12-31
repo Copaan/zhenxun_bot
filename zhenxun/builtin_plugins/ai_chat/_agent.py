@@ -12,7 +12,11 @@ from zhenxun.services.ai.capabilities.base import (
     WrapModelRequestHandler,
     WrapToolExecuteHandler,
 )
-from zhenxun.services.ai.core.exceptions import ControlFlowExit, LLMException
+from zhenxun.services.ai.core.exceptions import (
+    ControlFlowExit,
+    LLMException,
+    error_summary,
+)
 from zhenxun.services.ai.core.messages import TextPart
 from zhenxun.services.ai.llm import get_default_model
 from zhenxun.services.ai.run.context import RunContext
@@ -212,11 +216,11 @@ async def record_run(
     status, message = "ok", ""
     if error is not None:
         status = "stopped" if isinstance(error, asyncio.CancelledError) else "error"
-        message = (
-            context.run.user_notice or error.user_friendly_message
-            if isinstance(error, LLMException)
-            else f"{type(error).__name__}: {error}"
-        )
+        message = error_summary(error, "执行")
+        if isinstance(error, LLMException):
+            message = context.run.user_notice or error.user_friendly_message
+            if error.details.get("route"):
+                message += " " + error_summary(error, "模型请求")
     elif result is not None and result.stopped:
         status, message = "stopped", str(result.stopped)
     elif context.state.get("_delivery", {}).get("reply_kind") == "silent" or (
@@ -248,13 +252,16 @@ async def record_run(
             "unknown",
         }:
             status = delivery["status"]
+        model = context.run.actual_model or context.run.current_model
+        if not model and "dsh" not in context.run.operations:
+            model = get_default_model("chat")
         values = {
             "source": source,
             "session_id": context.session_id or "",
             "user_id": context.get_user_id() or context.state.get(USER_KEY) or "",
             "group_id": context.get_group_id(),
             "persona": persona,
-            "model": context.run.current_model or get_default_model("chat"),
+            "model": model[:255] if model else None,
             "input": _shorten(text, 2000),
             "output": _shorten(
                 Safety.filter_output(str(result.output) if result else "")[0], 4000

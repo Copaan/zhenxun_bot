@@ -166,6 +166,16 @@ async def _timed_probe(
 
 
 async def _probe_database() -> RuntimeServiceStatus:
+    from zhenxun.services.db_context import database_ready
+
+    if not database_ready():
+        return RuntimeServiceStatus(
+            status="warning",
+            code="database_not_ready",
+            label="数据库",
+            detail="业务数据库尚未初始化，暂不探测连接。",
+        )
+
     async def select_one() -> None:
         connection = Tortoise.get_connection("default")
         await connection.execute_query("SELECT 1")

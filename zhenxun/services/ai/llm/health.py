@@ -9,6 +9,7 @@ from contextvars import Token
 import hashlib
 import json
 import os
+import re
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -22,12 +23,55 @@ from zhenxun.services.ai.core.exceptions import (
 )
 from zhenxun.services.ai.utils.logger import log_llm as logger
 from zhenxun.services.lifecycle.deadline import current_budget
-from zhenxun.utils.pydantic_compat import model_dump, parse_as
+from zhenxun.utils.pydantic_compat import model_copy, model_dump, parse_as
 
 if TYPE_CHECKING:
-    from zhenxun.services.ai.config.models import ProviderConfig
+    from zhenxun.services.ai.config.models import ModelConfig, ProviderConfig
 
 HEALTH_FILE = DATA_PATH / "ai" / "api_key.json"
+
+
+def effective_provider(provider: "ProviderConfig", model: "ModelConfig | None" = None):
+    """固定请求实际使用的协议和地址，旧请求按原目标结算。"""
+    return model_copy(
+        provider,
+        update={
+            "api_keys": list(provider.api_keys),
+            "auto_break_keys": list(provider.auto_break_keys),
+            "headers": dict(provider.headers),
+            "protocol": (model and model.protocol) or provider.protocol,
+            "base_url": ((model and model.base_url) or provider.base_url).rstrip("/"),
+        },
+    )
+
+
+def scope_id(provider: "ProviderConfig", model: str | None = None) -> str:
+    """以最终目标区分密钥池；线路额外区分模型，不在状态中保存地址。"""
+    parts = [provider.name, provider.protocol, provider.base_url.rstrip("/"), model]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
+
+
+def credential_hint(message: str) -> str | None:
+    """只将明确指向密钥的拒绝视为失效，不能仅凭 HTTP 401 永久停用。"""
+    text = re.sub(r"[_-]+", " ", message.lower())
+    if re.search(r"(?:key|token) (?:has |is )?expired|(?:令牌|密钥)已?过期", text):
+        return "expired_key"
+    if re.search(
+        r"(?:invalid|incorrect|revoked|disabled) (?:api )?(?:key|token)\b"
+        r"|\b(?:key|token) (?:is |was |has been )?"
+        r"(?:invalid|not valid|revoked|disabled)"
+        r"|无效的?(?:令牌|密钥)|(?:令牌|密钥)(?:已)?(?:无效|错误|撤销|禁用)",
+        text,
+    ):
+        return "invalid_key"
+    return None
+
+
+def _error_label(error: Exception) -> str:
+    """健康记录会持久化，不能包含上游正文、请求头或凭据。"""
+    status = getattr(error, "details", {}).get("status_code")
+    name = type(error).__name__
+    return f"{name} (HTTP {status})" if type(status) is int else name
 
 
 def key_id(api_key: str) -> str:
@@ -84,10 +128,11 @@ class RouteState(BaseModel):
 class HealthState(BaseModel):
     """全部健康状态"""
 
+    version: Literal[2] = 2
     keys: dict[str, dict[str, KeyState]] = Field(default_factory=dict)
-    """提供商名称 -> 密钥标识 -> 状态"""
+    """凭据作用域 -> 密钥标识 -> 状态"""
     routes: dict[str, RouteState] = Field(default_factory=dict)
-    """线路全名 -> 状态"""
+    """线路作用域 -> 状态"""
 
 
 class HealthManager:
@@ -105,10 +150,18 @@ class HealthManager:
         if HEALTH_FILE.exists():
             try:
                 data = json.loads(HEALTH_FILE.read_text(encoding="utf-8") or "{}")
-                self.state = parse_as(HealthState, data)
-                self._dirty = "providers" in data
-            except Exception as e:
-                logger.warning(f"密钥状态文件无法解析，已重新开始记录: {e}")
+                # 旧记录只有服务商名称，无法证明当时使用的协议和地址。
+                self._dirty = data.get("version") != 2
+                self.state = (
+                    HealthState() if self._dirty else parse_as(HealthState, data)
+                )
+                for route in self.state.routes.values():
+                    if route.state == "half_open":
+                        route.state = "open"
+                        self._dirty = True
+            except Exception:
+                self.state = HealthState()
+                logger.warning("密钥状态文件无法解析，已重新开始记录")
                 self._dirty = True
         if self._task is None or self._task.done():
             token: Token = current_budget.set(None)
@@ -163,8 +216,8 @@ class HealthManager:
                 self._dirty = True
                 logger.error(f"保存密钥状态失败: {e}", e=e)
 
-    def _key_state(self, provider: str, api_key: str) -> KeyState:
-        return self.state.keys.setdefault(provider, {}).setdefault(
+    def _key_state(self, provider: "ProviderConfig", api_key: str) -> KeyState:
+        return self.state.keys.setdefault(scope_id(provider), {}).setdefault(
             key_id(api_key), KeyState()
         )
 
@@ -192,8 +245,7 @@ class HealthManager:
             and (
                 not self._breaks(provider, api_key)
                 or (
-                    (state := self._key_state(provider.name, api_key)).status
-                    != "invalid"
+                    (state := self._key_state(provider, api_key)).status != "invalid"
                     and state.cooldown_until <= now
                 )
             )
@@ -210,15 +262,16 @@ class HealthManager:
         available = self.available_keys(provider, exclude)
         if not available:
             return None
+        scope = scope_id(provider)
         if affinity:
             return max(
                 available,
                 key=lambda key: hashlib.sha256(
-                    f"{provider.name}\0{affinity}\0{key_id(key)}".encode()
+                    f"{scope}\0{affinity}\0{key_id(key)}".encode()
                 ).digest(),
             )
-        cursor = self._cursor.get(provider.name, 0)
-        self._cursor[provider.name] = cursor + 1
+        cursor = self._cursor.get(scope, 0)
+        self._cursor[scope] = cursor + 1
         return available[cursor % len(available)]
 
     def key_recovery_time(self, provider: "ProviderConfig") -> float | None:
@@ -227,11 +280,11 @@ class HealthManager:
         for api_key in provider.api_keys:
             if not self._breaks(provider, api_key):
                 times.append(0.0)
-            elif (state := self._key_state(provider.name, api_key)).status != "invalid":
+            elif (state := self._key_state(provider, api_key)).status != "invalid":
                 times.append(state.cooldown_until)
         return min(times) if times else None
 
-    def record_key_success(self, provider: str, api_key: str) -> None:
+    def record_key_success(self, provider: "ProviderConfig", api_key: str) -> None:
         """记录密钥调用成功"""
         state = self._key_state(provider, api_key)
         state.successes += 1
@@ -255,56 +308,76 @@ class HealthManager:
             error: 失败原因
             cooldowns: rate_limit / quota 两类冷却秒数
         """
-        state = self._key_state(provider.name, api_key)
+        state = self._key_state(provider, api_key)
         state.failures += 1
-        state.last_error = str(error)[:256]
+        state.last_error = _error_label(error)
         self._dirty = True
-        logger.debug(f"密钥 {mask_key(api_key)} 调用失败: {error}")
+        logger.debug(f"密钥调用失败: {state.last_error}")
         if not self._breaks(provider, api_key):
             return
         retry_after = getattr(error, "details", {}).get("retry_after")
         if isinstance(error, AuthenticationException):
-            state.status = "invalid"
-            logger.warning(
-                f"密钥 {mask_key(api_key)} 认证失败，已自动熔断，"
-                f"测试通过或关闭自动熔断后恢复: {error}"
-            )
+            hint = error.details.get("hint")
+            if "hint" not in error.details:
+                hint = credential_hint(error.message)
+            if hint in {"invalid_key", "expired_key"}:
+                state.status = "invalid"
+                state.cooldown_until = 0
+                logger.warning("当前密钥已失效，自动熔断")
+                return
+            seconds = retry_after or 10
         elif isinstance(error, QuotaExceededException | RateLimitException):
             kind = "quota" if isinstance(error, QuotaExceededException) else "rate"
             seconds = retry_after or cooldowns[kind]
-            if seconds:
-                state.status = "cooldown"
-                state.cooldown_until = time.time() + float(seconds)
+        else:
+            return
+        if seconds and state.status != "invalid":
+            state.status = "cooldown"
+            state.cooldown_until = max(
+                state.cooldown_until, time.time() + float(seconds)
+            )
 
     def key_stats(self, provider: "ProviderConfig") -> dict[str, Any]:
         """获取提供商的密钥统计，以脱敏密钥为键；未开启自动熔断的密钥始终可用"""
         stats: dict[str, Any] = {}
         for api_key in provider.api_keys:
-            data = model_dump(self._key_state(provider.name, api_key))
+            data = model_dump(self._key_state(provider, api_key))
             data["auto_break"] = self._breaks(provider, api_key)
-            if not data["auto_break"]:
+            if not data["auto_break"] or (
+                data["status"] == "cooldown" and data["cooldown_until"] <= time.time()
+            ):
                 data.update(status="healthy", cooldown_until=0.0)
             stats[mask_key(api_key)] = data
         return stats
 
-    def route_available(self, route: str) -> bool:
-        """判断线路是否可用，熔断冷却结束后放行一次探测"""
+    def route_available(
+        self, route: str, *, reserve: bool = True, force: bool = False
+    ) -> bool:
+        """查看备用线路时不占用半开探测，仅在实际尝试时预留。"""
         state = self.state.routes.get(route)
         if state is None or state.state == "closed":
             return True
-        if state.state == "open" and time.time() >= state.cooldown_until:
-            state.state = "half_open"
-            logger.info(f"线路 {route} 熔断冷却结束，放行一次探测请求")
+        if state.state == "open" and (force or time.time() >= state.cooldown_until):
+            if reserve:
+                state.state = "half_open"
+                logger.info(f"线路 {route} 放行一次探测请求")
             return True
         return False
 
-    def best_fallback(self, routes: list[str]) -> str:
-        """在全部熔断的线路中选择最早恢复的一条"""
+    def release_probe(self, route: str) -> None:
+        """取消或本地校验失败时，归还没有拿到服务端结论的探测机会。"""
+        state = self.state.routes.get(route)
+        if state and state.state == "half_open":
+            state.state = "open"
+            self._dirty = True
+
+    def best_fallback(self, routes: list[str]) -> str | None:
+        """全部熔断时选择最早恢复的线路，不重复占用正在探测的线路。"""
+        states = self.state.routes
         return min(
-            routes,
-            key=lambda name: (
-                state.cooldown_until if (state := self.state.routes.get(name)) else 0
-            ),
+            (name for name in routes if states[name].state == "open"),
+            key=lambda name: states[name].cooldown_until,
+            default=None,
         )
 
     def record_route_success(self, route: str) -> None:
@@ -324,7 +397,7 @@ class HealthManager:
         state = self.state.routes.setdefault(route, RouteState())
         state.failures += 1
         state.consecutive_failures += 1
-        state.last_error = str(error)[:256]
+        state.last_error = _error_label(error)
         self._dirty = True
         if cooldown and (
             state.state == "half_open"
@@ -332,11 +405,13 @@ class HealthManager:
         ):
             state.state = "open"
             state.cooldown_until = time.time() + cooldown
-            logger.warning(f"线路 {route} 请求失败，熔断 {cooldown} 秒: {error}")
+            logger.warning(
+                f"线路 {route} 请求失败，熔断 {cooldown} 秒: {state.last_error}"
+            )
             return
         logger.warning(
             f"线路 {route} 请求失败 ({state.consecutive_failures}"
-            f"/{ROUTE_FAILURE_THRESHOLD}): {error}"
+            f"/{ROUTE_FAILURE_THRESHOLD}): {state.last_error}"
         )
 
 

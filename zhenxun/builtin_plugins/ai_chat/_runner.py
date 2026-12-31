@@ -85,19 +85,88 @@ def dsh_reusable(
 
     del text
     status, attachment = delivery.get("status"), delivery.get("attachment")
-    if suppressed or (status == "skipped" and not attachment):
-        if delivery.get("uncertain") or delivery.get("operation_uncertain"):
-            return False
-        if suppressed:
-            return status == "sent"
-        return outcome == "completed" and not blocked and parse_silent(raw) is None
-    return (
-        status == "sent"
-        and outcome == "completed"
-        and not blocked
-        and not delivery.get("uncertain")
-        and (attachment.get("status") == "sent" if attachment else True)
-    )
+    if blocked or delivery.get("operation_uncertain") or delivery.get("tool_uncertain"):
+        return False
+    if delivery.get("uncertain"):
+        # 仅普通正文缺少平台回执时可明确告知未知；工具或附件不能据此放行。
+        return (
+            outcome == "completed"
+            and status in {"unknown", "partial"}
+            and delivery.get("reply_kind") == "answer"
+            and not (attachment or suppressed or delivery.get("tool_delivery_failure"))
+        )
+    if outcome != "completed":
+        if outcome == "failed" and delivery.get("reply_kind") == "failure":
+            return not attachment and status == "failed" and parse_silent(raw) is None
+        return False
+    # 已明确失败的投递不改变远端历史，下一轮按实际收据提示，不重发。
+    if attachment and attachment.get("status") not in {
+        "sent",
+        "failed",
+        "invalid",
+        "unsupported",
+    }:
+        return False
+    if suppressed:
+        return status in {"sent", "partial"}
+    if status == "skipped" and not attachment:
+        return parse_silent(raw) is None
+    return status in {"sent", "failed", "partial"}
+
+
+def delivery_receipt(delivery, tools, suppressed=False, *, interrupted=False):
+    """仅用平台收据描述上一轮，绝不回注模型未投递的草稿。"""
+    status = delivery.get("status")
+    attachment = (delivery.get("attachment") or {}).get("status")
+    if not (
+        suppressed
+        or interrupted
+        or delivery.get("tool_delivery_failure")
+        or status in {"failed", "partial", "unknown"}
+        or attachment in {"failed", "invalid", "unsupported"}
+    ):
+        return None
+    notes = []
+    if interrupted:
+        notes.append("上一轮生成中断。")
+    if tools:
+        completed = sum(row.get("status") == "completed" for row in tools.values())
+        notes.append(f"工具共调用 {len(tools)} 次，确认成功 {completed} 次。")
+    if delivery.get("text") and delivery.get("effective_reply"):
+        text = delivery["text"]
+        notes.append(
+            "已确认发送：" + text
+            if len(text) <= 512
+            else "已确认发送正文（节选）：" + text[:512]
+        )
+    if delivery.get("uncertain"):
+        notes.append("最后一次正文送达状态未知。")
+    elif not delivery.get("effective_reply"):
+        notes.append("未确认有答复送达。" if interrupted else "答复正文未送达。")
+    if suppressed:
+        notes.append("工具答复后的收尾文本未转发。")
+    if attachment:
+        notes.append("附件已送达。" if attachment == "sent" else "附件未送达。")
+    if not delivery.get("uncertain") and (
+        status == "partial" or delivery.get("tool_delivery_failure")
+    ):
+        notes.append(
+            "仅部分内容送达。" if delivery.get("effective_reply") else "发送未完成。"
+        )
+    return "\n".join([*notes, "不要自动补发或重复执行操作。"])
+
+
+def previous_delivery(binding):
+    """读取一次性收据，兼容尚未消费的旧版记录。"""
+    if binding.get("sdk_isolated") and not binding.get("created"):
+        return None
+    if receipt := binding.get("delivery_receipt"):
+        return receipt
+    if binding.get("delivery_issue"):
+        return "上一轮回复或附件未完整送达，不要自动重做操作。"
+    if text := binding.get("delivery_note"):
+        return "工具已发送以下答复，收尾文本未转发：\n" + text
+    return None
 
 
 def dsh_settings() -> DshSettings:
@@ -129,17 +198,30 @@ async def _sandbox_hint() -> str:
 
 
 async def recovery_history(backend, session_id, binding, new, current_id):
-    """只为新建的托管远端补入最近可见对话，丢弃旧背景和重复用户输入。"""
-    if not (new and backend and binding.get("origin") == "managed") or binding.get(
-        "inherited"
+    """为新托管远端按轮分组回填，保证裁剪、去重时不会只留下孤立答复。"""
+    if (
+        not (new and backend and binding.get("origin") == "managed")
+        or binding.get("inherited")
+        or binding.get("sdk_isolated")
     ):
         return []
+    scope = binding.get("sdk_scope")
     history = []
     seen = {tuple(current_id)} if current_id else set()
+    answers = {}
     for msg in reversed(await backend.get_messages(session_id, limit=40)):
         if msg.role not in {"user", "assistant"}:
             continue
         meta = msg.metadata or {}
+        run = meta.get("chat_run")
+        if (
+            meta.get("is_summary")
+            or meta.get("dsh_recoverable") is False
+            or (scope and (not run or meta.get("dsh_scope") != scope))
+            or (run and not (meta.get("chat_settled") and meta.get("chat_visible")))
+            or (run and msg.role == "assistant" and not meta.get("chat_final"))
+        ):
+            continue
         key = meta.get("dsh_input_id")
         if (
             msg.role == "user"
@@ -150,19 +232,23 @@ async def recovery_history(backend, session_id, binding, new, current_id):
             if tuple(key) in seen:
                 continue
             seen.add(tuple(key))
-        clean = (
-            history_text
-            if msg.role == "user" and meta.get("background_claim")
-            else media_summary
-        )
+        clean = history_text if msg.role == "user" else media_summary
+        parts = msg.content
+        if meta.get("tool_delivery_failure") and meta.get("chat_final"):
+            # visible_messages 追加的只读状态不是用户收到的正文。
+            parts = parts[:-1]
         text = "".join(
             clean(p.text) if isinstance(p, TextPart) else "[附件]"
-            for p in msg.content
+            for p in parts
             if isinstance(p, TextPart)
             or getattr(p, "type", "") in {"image", "audio", "video", "file"}
         )
         if text and len(text) <= 8192:
-            history.append({"type": "text", "text": f"此前对话：{msg.role}: {text}"})
+            block = {"type": "text", "text": f"此前对话：{msg.role}: {text}"}
+            if run and msg.role == "assistant":
+                answers[run] = block
+                continue
+            history.append((block, answers.pop(run)) if run in answers else (block,))
     return history[::-1]
 
 
@@ -184,19 +270,24 @@ def fit_input(blocks, optional, definitions, binding, *, instruction_bytes=0):
             return len(block["text"].encode())
         return 8192
 
-    size += sum(cost(block) for block in blocks)
+    costs = {}
+    for block in blocks:
+        costs[id(block)] = costs.get(id(block), 0) + cost(block)
+    size += sum(costs.values())
     # 可选历史不应挤掉静态工具说明；必要输入始终优先。
     reserve = min(HINT_LIMIT, max(256, instruction_bytes))
-    for candidate in optional:
+    for group in optional:
         if size <= available - reserve:
             break
-        for index, block in enumerate(blocks):
-            if block is candidate:
-                size -= cost(block)
-                blocks.pop(index)
-                break
+        for candidate in group if isinstance(group, tuple) else (group,):
+            size -= costs.pop(id(candidate), 0)
+    blocks[:] = [block for block in blocks if id(block) in costs]
     if size > available:
-        raise LLMException("本轮必要输入超过 DSH 输入预算，未提交。")
+        from zhenxun.services.ai.run.dsh_desktop import DshUnavailable
+
+        raise DshUnavailable(
+            "本轮必要输入超过 DSH 输入预算，未提交。请缩短输入或换用更大窗口的模型。"
+        )
     return min(HINT_LIMIT, available - size)
 
 
@@ -302,6 +393,7 @@ async def adopt_dsh_session(
                         "workspace": workspace_key(session_id),
                         "home": selected["home"],
                         "home_identity": selected["home_identity"],
+                        "sdk_route": selected.get("sdk_route"),
                         "cwd": selected.get("cwd"),
                         "title": selected.get("title"),
                         "model": selected.get("model"),
@@ -492,6 +584,11 @@ async def _run_dsh(
                 if before_run:
                     await before_run()
                 settings = dsh_settings()
+                diagnostics = context.run.operations.setdefault("dsh", {})
+                diagnostics["transport"] = settings.transport
+                if settings.transport == "sdk":
+                    diagnostics["configured_provider"] = settings.sdk_provider
+                    diagnostics["configured_model"] = settings.sdk_model
                 if settings.transport != binding.get("transport", "desktop"):
                     raise LLMException("排队期间 DSH 连接方式已切换，请重新发送。")
                 search_allowed = not context.state.get("_sticker_only") and (
@@ -534,7 +631,12 @@ async def _run_dsh(
                         from ._sessions import Conversations
 
                         await Conversations.check(snapshot)
-                    return await dsh_mode(context, current)
+                    mode = await dsh_mode(context, current)
+                    if agent_runner() != "dsh" or dsh_settings() != settings:
+                        return "denied"
+                    if remote and settings.transport == "sdk":
+                        remote.client.check_target(settings, binding)
+                    return mode
 
                 context.state["_dsh_authorization_check"] = authorization_check
                 from zhenxun.services.ai.run.dsh_tools import ChatToolBridge
@@ -570,7 +672,6 @@ async def _run_dsh(
                 token.raise_if_cancelled()
                 if any(not isinstance(p, TextPart) for p in prepared) and (
                     await authorization_check() != binding["mode"]
-                    or dsh_settings() != settings
                 ):
                     raise LLMException("处理附件期间会话或权限已变化，请重新提问。")
                 backend = chat_backend(AIChatManager.get_agent(selected).memory_config)
@@ -579,7 +680,8 @@ async def _run_dsh(
                 remote = await DshRuntime.start(
                     context, binding, settings, approve, ask
                 )
-                diagnostics = context.run.operations.setdefault("dsh", {})
+                new = new or remote_id != binding["remote_id"]
+                diagnostics["session_action"] = "new" if new else "resume"
                 diagnostics["session_id"] = binding["remote_id"]
                 diagnostics.setdefault("mode", binding["mode"])
                 if recovery := binding.get("pending_recovery"):
@@ -587,17 +689,13 @@ async def _run_dsh(
                         recovered=recovery, recovery_submission="not_submitted"
                     )
                 remote.usage += media_usage
-                new = new or remote_id != binding["remote_id"]
+                new = new or bool(recovery)
                 blocks = []
-                if receipt := binding.get("delivery_note"):
+                if receipt := previous_delivery(binding):
                     blocks.append(
                         {
                             "type": "text",
-                            "text": "<投递记录>上一轮最终答复已由工具发送，"
-                            "随后生成的收尾文本没有转发给 QQ 用户，"
-                            "不要当成已经对用户说过的话。已确认发送内容：\n"
-                            + receipt
-                            + "\n</投递记录>",
+                            "text": f"<投递记录>{receipt}</投递记录>",
                         }
                     )
                 persona_text = AIChatManager.build_instruction(selected)
@@ -612,21 +710,24 @@ async def _run_dsh(
                             "text": f"<本轮人设>\n{persona_text}\n</本轮人设>",
                         }
                     )
-                history_blocks = await recovery_history(
+                history_turns = await recovery_history(
                     backend,
                     session_id,
                     binding,
                     new,
                     context.state.get("_dsh_input_id"),
                 )
+                if new and binding.get("sdk_isolated") and not recovery and backend:
+                    if await backend.get_messages(session_id, limit=1):
+                        diagnostics["route_change"] = "source_unknown"
                 if recovery:
-                    blocks.append(
-                        {
-                            "type": "text",
-                            "text": "本轮已更换 DSH 会话。此前对话仅供参考，"
-                            "原生待办和工具状态未迁移，不能据此判断待办为空。",
-                        }
-                    )
+                    recovery_note = {
+                        "type": "text",
+                        "text": "本轮已恢复 DSH 会话，仅补入下方可见对话。"
+                        "原生待办和工具状态未迁移，不能据此判断待办为空。",
+                    }
+                    blocks.append(recovery_note)
+                history_blocks = [block for pair in history_turns for block in pair]
                 blocks.extend(history_blocks)
                 if not binding.get("native"):
                     blocks.append({"type": "text", "text": _time_prompt(context)})
@@ -658,7 +759,7 @@ async def _run_dsh(
                         if block.get("type") == "text":
                             block["text"] = media_summary(block["text"])
                     optional = [
-                        *history_blocks,
+                        *history_turns,
                         input_blocks[0] if has_background and input_blocks else None,
                     ]
                     optional.extend(reminders)
@@ -674,6 +775,11 @@ async def _run_dsh(
                         diagnostics["recovery_messages"] = sum(
                             id(block) in kept for block in history_blocks
                         )
+                        if not diagnostics["recovery_messages"]:
+                            recovery_note["text"] = (
+                                "本轮已更换 DSH 会话，未补入旧对话。"
+                                "原生待办和工具状态不可用，不代表待办为空。"
+                            )
                     bridge.reminders = [
                         b["text"]
                         for b in reminders
@@ -691,11 +797,7 @@ async def _run_dsh(
                                 )
                             )
                     token.raise_if_cancelled()
-                    if (
-                        agent_runner() != "dsh"
-                        or dsh_settings() != settings
-                        or await authorization_check() != binding["mode"]
-                    ):
+                    if await authorization_check() != binding["mode"]:
                         raise LLMException(
                             "等待执行器期间路由或授权发生变化，本轮未提交。"
                         )
@@ -719,13 +821,13 @@ async def _run_dsh(
                     control = context.run.reply_control
                     if (
                         control
-                        and not blocked
+                        and not context.state.get("_output_filtered")
                         and reason == "completed"
                         and is_silent_marker(raw)
                         and remote.can_continue()
                         and (hint := await control.correction_prompt(context, text))
                     ):
-                        if agent_runner() != "dsh" or dsh_settings() != settings:
+                        if await authorization_check() != binding["mode"]:
                             raise LLMException("执行器配置已变化，未提交续答。")
                         correction = [{"type": "text", "text": hint}]
                         fit_input(correction, [], [], binding)
@@ -743,6 +845,7 @@ async def _run_dsh(
                     diagnostics["filtered_chars"] = len(text)
                     if slot and not blocked:
                         text = collect_export(context, slot, text)
+                context.state["_dsh_history_scope"] = binding.get("sdk_scope")
                 if backend:
                     assistant = LLMMessage.assistant_text_response(text)
                     assistant.metadata = {
@@ -765,6 +868,10 @@ async def _run_dsh(
                     DshConnection.repair()
                 if isinstance(error, DshUnavailable):
                     context.run.user_notice = str(error)
+                    if remote is None:
+                        context.run.operations.setdefault("dsh", {})[
+                            "session_action"
+                        ] = "paused"
                     if error.details:
                         context.run.operations.setdefault("dsh", {})["failure"] = {
                             key: error.details[key]
@@ -799,14 +906,37 @@ async def _run_dsh(
                 try:
                     if finalize:
                         await finalize(None, error)
+                    if (
+                        remote
+                        and context.run.operations.get("dsh_tools")
+                        and not binding.get("inflight")
+                        and binding.get("quarantined")
+                        in {"interrupted", "context_overflow"}
+                    ):
+                        await remote.update_binding(
+                            delivery_receipt=delivery_receipt(
+                                context.state.get("_delivery", {}),
+                                context.run.operations["dsh_tools"],
+                                interrupted=True,
+                            )
+                        )
                 finally:
                     if remote:
                         await DshRuntime.release(remote)
                 raise
+            delivery_error = None
             try:
                 context.run.outcome = run_outcome(context.run, result, None)
                 if finalize:
-                    await finalize(result, None)
+                    try:
+                        await finalize(result, None)
+                    except RunInterrupted as exc:
+                        # QQ 发送未确认会中断本轮，但已结算的投递收据仍可安全保存。
+                        if exc.stage not in {"delivery", "delivery_unknown"} or not (
+                            context.state.get("_delivery") or {}
+                        ).get("uncertain"):
+                            raise
+                        delivery_error = exc
                 delivery = context.state.get("_delivery", {})
                 from ._reply import parse_silent
 
@@ -816,27 +946,36 @@ async def _run_dsh(
                     and parse_silent(text)
                 )
                 context.run.operations["dsh"]["final_text_suppressed"] = suppressed
+                reusable = dsh_reusable(
+                    result.outcome,
+                    delivery,
+                    text,
+                    raw,
+                    suppressed,
+                    blocked=blocked,
+                )
+                # 原生历史未经本体打码；只允许显式从可见历史恢复，不能直接续接。
+                quarantine = None if reusable else "delivery_or_filter_changed"
+                if context.state.get("_output_filtered") and not (
+                    delivery.get("operation_uncertain")
+                    or delivery.get("tool_uncertain")
+                    or delivery.get("uncertain")
+                    or context.run.operations.get("uncertain_tools")
+                ):
+                    quarantine = "output_filtered"
                 await remote.update_binding(
                     inflight=None,
-                    quarantined=None
-                    if dsh_reusable(
-                        result.outcome,
-                        delivery,
-                        text,
-                        raw,
-                        suppressed,
-                        blocked=blocked,
-                    )
-                    else "delivery_or_filter_changed",
+                    quarantined=quarantine,
                     delivery_uncertain=bool(delivery.get("uncertain"))
                     or delivery.get("status") != "sent",
-                    delivery_note=(delivery.get("text") or "")[:8000]
-                    if suppressed
+                    delivery_receipt=delivery_receipt(
+                        delivery, context.run.operations.get("dsh_tools"), suppressed
+                    )
+                    if reusable
                     else None,
                     applied_persona=stamp,
                     persona=persona_key,
                 )
-                return result
             except BaseException:
                 try:
                     await remote.update_binding(
@@ -847,6 +986,9 @@ async def _run_dsh(
                 raise
             finally:
                 await DshRuntime.release(remote)
+            if delivery_error:
+                raise delivery_error
+            return result
 
         return await run_until_deadline(context, turn())
 

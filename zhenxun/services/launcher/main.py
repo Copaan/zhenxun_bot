@@ -304,6 +304,7 @@ class Launcher:
             bool: 是否通过验证
         """
         from zhenxun.services.update.update_service import (
+            expected_restore_mode,
             finalize_applied_update,
             rollback_applied_update,
         )
@@ -383,6 +384,7 @@ class Launcher:
             launcher_log(
                 "迁移回滚尚未确认，保留管理服务。请在 WebUI 备份恢复中核对失败原因，"
                 "不要删除任务记录或回滚文件。"
+                "文件冲突可停机后执行 uv run zx recover-restore 检查。"
             )
         elif self.transactions.needs_verification:
             launcher_log("waiting for managed plugin transaction verification")
@@ -402,7 +404,10 @@ class Launcher:
             launcher_log("waiting for updated worker health verification")
             self.pending_bot_verification = False
             if not await sidecars.wait_worker_ready(
-                worker, self.qq_settings, scheme=scheme
+                worker,
+                self.qq_settings,
+                scheme=scheme,
+                expected_restore=expected_restore_mode(restore_tasks.load()),
             ):
                 await stop_process(worker)
                 self.worker = None

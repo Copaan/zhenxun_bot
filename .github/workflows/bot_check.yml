@@ -4,12 +4,20 @@ on:
   push:
     branches: ["main"]
     paths:
+      - pyproject.toml
+      - uv.lock
+      - requirements.txt
+      - scripts/sync_requirements.py
       - zhenxun/**
       - tests/**
       - .github/workflows/bot_check.yml
   pull_request:
     branches: ["main"]
     paths:
+      - pyproject.toml
+      - uv.lock
+      - requirements.txt
+      - scripts/sync_requirements.py
       - zhenxun/**
       - tests/**
       - .github/workflows/bot_check.yml
@@ -48,8 +56,10 @@ jobs:
           path: data
           key: data-cache-${{ runner.os }}
 
-      - name: Install dependencies
-        run: uv sync --frozen
+      - name: Check lock and direct requirements
+        run: |
+          uv sync --locked
+          uv run --no-sync python scripts/sync_requirements.py --check
 
       - name: Install playwright
         if: steps.cache-playwright.outputs.cache-hit != 'true'

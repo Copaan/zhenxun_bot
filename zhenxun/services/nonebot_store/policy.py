@@ -1,6 +1,7 @@
 """Shared boundaries for scoped dependency changes and compatibility trials."""
 
 from hashlib import sha256
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -11,28 +12,89 @@ from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
-# nonebot-plugin-orm 的数据库迁移依赖的包，已安装时只能在控制台改变版本
+# 正式安装允许正常求解；自动补齐、放宽上限和通用卸载不接管迁移工具。
 ORM_PACKAGES = frozenset({"nonebot-plugin-orm", "sqlalchemy", "alembic"})
 
 
-def guard_orm_changes(before: dict, after: dict) -> None:
-    """保留兼容入口，允许通过常规依赖流程管理 ORM 包版本
+def addition_conflicts(
+    requirements: dict[str, list[str]], versions: dict[str, str]
+) -> dict[str, tuple[str, str]]:
+    """先排除已装版本不兼容项，再同时报告互斥双方，不能按插件顺序选赢家。"""
+    reasons: dict[str, tuple[str, str]] = {}
+    groups: dict[str, dict[str, SpecifierSet]] = {}
+    for key, values in requirements.items():
+        for value in values:
+            req = Requirement(value)
+            current = versions.get(req.name)
+            if current:
+                if not req.specifier.contains(current, prereleases=True):
+                    reasons[key] = (
+                        "dependency_existing_change",
+                        f"已装 {req.name}=={current}，需要 {req.name}{req.specifier}",
+                    )
+            elif req.specifier:
+                group = groups.setdefault(req.name, {})
+                group[key] = group.get(key, SpecifierSet()) & req.specifier
+    # packaging 26.1 起可证明无解；旧环境的未知情况仍交给原求解器。
+    impossible = getattr(SpecifierSet, "is_unsatisfiable", lambda _: False)
+    for name, group in groups.items():
+        for key, spec in group.items():
+            if impossible(spec):
+                reasons.setdefault(
+                    key,
+                    ("dependency_resolution_failed", f"本插件声明无交集：{name}{spec}"),
+                )
+    excluded = set(reasons)
+    for name, group in groups.items():
+        constraints = {k: v for k, v in group.items() if k not in excluded}
+        if len(constraints) < 2:
+            continue
+        combined = SpecifierSet(",".join(map(str, constraints.values())))
+        if not impossible(combined):
+            continue
+        involved = set()
+        for (left, a), (right, b) in combinations(constraints.items(), 2):
+            if impossible(a & b):
+                involved.update((left, right))
+        # 多方共同无解时，不能任意选择其中一方放行。
+        involved = involved or set(constraints)
+        detail = "；".join(f"{k} 需要 {name}{constraints[k]}" for k in sorted(involved))
+        for key in involved:
+            reasons.setdefault(
+                key, ("dependency_resolution_failed", f"版本约束无交集：{detail}")
+            )
+    return reasons
 
-    参数:
-        before: 变更前的包版本
-        after: 变更后的包版本
-    """
-    _ = (before, after)
+
+def startup_additions(snapshot, target: dict) -> set[str]:
+    """确认安装层和旧清单一致，目标层仅增加当前环境没有的包。"""
+    from .dependencies import FORBIDDEN_LAYER_PACKAGES, DependencyAnalysisError
+
+    old = snapshot.manifest["packages"]
+    packages = target["packages"]
+    if {key: item["version"] for key, item in old.items()} != {
+        key: dist.version for key, dist in snapshot.layer.items()
+    }:
+        raise DependencyAnalysisError("dependency_layer_state_mismatch")
+    if any(packages.get(key) != item for key, item in old.items()):
+        raise DependencyAnalysisError("dependency_existing_change")
+    added = packages.keys() - old.keys()
+    if not added:
+        raise DependencyAnalysisError("dependency_no_additions")
+    if (
+        added.intersection(snapshot.selected)
+        or added & (ORM_PACKAGES | FORBIDDEN_LAYER_PACKAGES)
+        or target.get("base_removals")
+    ):
+        raise DependencyAnalysisError("dependency_existing_change")
+    return added
 
 
-def guard_orm_request(names, installed) -> None:
-    """保留兼容入口，允许通过常规依赖流程请求 ORM 包变更
+def removal_protected() -> set[str]:
+    """通用管理不可移除的包；保护卸载不等于禁止共享依赖参与正式求解。"""
+    from .dependencies import FORBIDDEN_LAYER_PACKAGES, project_closure
 
-    参数:
-        names: 本次操作的包名
-        installed: 当前已安装的包
-    """
-    _ = (names, installed)
+    return set(project_closure()) | FORBIDDEN_LAYER_PACKAGES | ORM_PACKAGES
 
 
 def scoped_roots(requirements, scope) -> list[str]:
@@ -180,9 +242,7 @@ def trial_evidence(
     }
 
 
-def unresolved_conflict(
-    snapshot, conflict: dict, permitted: list[dict], *, migrations=None
-) -> dict | None:
+def unresolved_conflict(snapshot, conflict: dict, permitted: list[dict]) -> dict | None:
     """判断依赖冲突是否必须阻断安装
 
     仅对涉及本体核心保护包或 Python 版本不兼容的冲突进行阻断；历史残留或非核心
@@ -190,7 +250,6 @@ def unresolved_conflict(
     """
     from .dependencies import protected_core
 
-    _ = migrations
     if conflict.get("kind") in {"requires_python", "missing"}:
         return conflict
     core = protected_core()
@@ -207,14 +266,19 @@ def summary_revision(value: dict) -> str:
     """Fingerprint user-visible effects independently of transient preview IDs."""
     keys = (
         "changes",
+        "declaration_only",
+        "no_change",
+        "impact_warnings",
         "adjustments",
         "base_removals",
         "removed_plugins",
+        "released_owners",
         "missing_registrations",
         "resolution",
         "impacts",
         "retained",
         "manual_requirements",
+        "remaining_conflicts",
         "package_changes",
         "compatibility_overrides",
         "source_build_required",

@@ -40,7 +40,7 @@ def claim(request: dict) -> None:
 
     with tasks.mutation.mutation_guard(request["operation_id"]):
         current = tasks.load(request["operation_id"])
-        if current["revision"] != request["revision"]:
+        if not current or current["revision"] != request["revision"]:
             raise RuntimeError("migration_record_changed")
         previous = request.get("preparation_worker")
         worker = _worker_identity()
@@ -169,10 +169,13 @@ async def _dependencies(request: dict, package: Path, choices: policy.Choices) -
                 choices.skip(kind, key, reason, related)
             excluded.update(related)
 
+        files = (
+            io_path(package / "files") if "plugins" in request["categories"] else None
+        )
         report = await restore_deps.stage_restore(
             saved,
             request["skip_failed"],
-            io_path(package / "files") if "plugins" in request["categories"] else None,
+            files,
             parent_operation_id=request["operation_id"],
             omitted=omitted,
             on_failure=decide,
@@ -181,6 +184,14 @@ async def _dependencies(request: dict, package: Path, choices: policy.Choices) -
         )
         skipped = report["skipped_plugins"] + report["skipped_requirements"]
         links = {key: associations[key] for key in skipped if key in associations}
+        if links:
+            await blocking(
+                restore_deps.bind_skipped_sources,
+                links,
+                files,
+                saved,
+                choices.supplement,
+            )
         for issue in choices.pending:
             if issue["kind"] in {"plugin", "requirement"}:
                 issue.update(links.get(issue["name"], {}))
@@ -214,11 +225,15 @@ async def _dependencies(request: dict, package: Path, choices: policy.Choices) -
             storage.transaction_lock(),
         ):
             current = _child(request)
-            if current.get("record_revision") != child.get("record_revision"):
+            if not current or current.get("record_revision") != child.get(
+                "record_revision"
+            ):
                 storage.remove_generation(build["generation"])
                 raise RuntimeError("migration_preparation_child_changed")
             runtime.stage_generation(current, build)
             child = _child(request)
+            if not child:
+                raise RuntimeError("migration_preparation_child_changed")
     tasks.save(
         request,
         prepared_candidate={
@@ -317,6 +332,7 @@ async def run(
     )
     package, _ = restore._paths(request)
     extraction_pending = False
+    fingerprint = request.get("archive_digest")
     try:
         checkpoint(request)
         if request["kind"] == "restore":

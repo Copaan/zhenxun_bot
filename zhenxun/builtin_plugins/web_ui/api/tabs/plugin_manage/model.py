@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from zhenxun.utils.enum import BlockType
 
@@ -13,8 +13,8 @@ class PluginSwitch(BaseModel):
     module: str
     """模块"""
     status: bool
-    expected_revision: str | None = Field(default=None, min_length=64, max_length=64)
     """开关状态"""
+    expected_revision: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class PluginUnload(BaseModel):
@@ -34,22 +34,36 @@ class UpdatePlugin(BaseModel):
     """
 
     module: str
-    expected_revision: str | None = Field(default=None, min_length=64, max_length=64)
     """模块"""
-    default_status: bool
+    expected_revision: str | None = Field(default=None, min_length=64, max_length=64)
+    """旧客户端提交的全局策略修订号"""
+    expected_detail_revision: str | None = Field(
+        default=None, min_length=64, max_length=64
+    )
+    """插件详情编辑时读取的单条记录修订号"""
+    default_status: bool | None = None
     """是否默认开启"""
-    limit_superuser: bool
+    limit_superuser: bool | None = None
     """是否仅限超级用户调用"""
-    level: int
+    level: int | None = None
     """等级"""
-    cost_gold: int
+    cost_gold: int | None = None
     """花费金币"""
-    menu_type: str
+    menu_type: str | None = None
     """菜单类型"""
     block_type: BlockType | None = None
     """禁用类型"""
     ignore_statistics: bool | None = None
     """是否不统计调用次数，为空时保留现有设置"""
+
+    @field_validator(
+        "default_status", "limit_superuser", "level", "cost_gold", "menu_type"
+    )
+    @classmethod
+    def not_null(cls, value):
+        if value is None:
+            raise ValueError("基础设置不能为 null")
+        return value
 
 
 class PluginInfo(BaseModel):
@@ -59,6 +73,8 @@ class PluginInfo(BaseModel):
 
     id: int
     policy_revision: str | None = None
+    detail_revision: str | None = None
+    ambiguous: bool = False
     store_key: str | None = None
     runtime_module: str | None = None
     uninstall_supported: bool = False
@@ -98,6 +114,8 @@ class PluginInfo(BaseModel):
     """是否为内置插件"""
     allow_switch: bool = True
     """是否允许开关"""
+    supports_plugin_range: bool = True
+    """本体提供按范围启用及跨群管理接口"""
     allow_setting: bool = True
     """是否允许设置"""
     parked: bool = False
