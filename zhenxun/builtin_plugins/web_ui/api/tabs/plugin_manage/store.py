@@ -35,7 +35,7 @@ from zhenxun.utils.repo_utils.utils import redact_git_output
 from ....apply_result import update_pending_restart
 from ....base_model import Result
 from ....restart_service import current_access_status
-from ....utils import authentication
+from ....utils import authentication, plugin_read_access
 from .model import PluginIr, PluginReloadPayload
 
 router = APIRouter(prefix="/store")
@@ -458,7 +458,7 @@ async def _finish_operation(
 
 @router.get(
     "/get_plugin_store",
-    dependencies=[authentication()],
+    dependencies=[plugin_read_access(cached=True)],
     response_model=Result[dict],
     response_class=JSONResponse,
     description="获取插件商店插件信息",  # type: ignore

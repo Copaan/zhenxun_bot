@@ -38,32 +38,61 @@ def _log(message: str) -> None:
 
 
 def sync_env_missing_items(project_root: Path) -> None:
-    """从 .env.example 补齐 .env.dev 缺失的配置项，不改动已有值
+    """补齐当前环境文件的缺失项；仅在没有环境文件时初始化 .env.dev
 
     参数:
         project_root: 项目目录
     """
+    from zhenxun.services.migration.state import configuration_guard
+    from zhenxun.services.runtime_mutation import (
+        INSTANCE_ROOT,
+        RuntimeMutationBusyError,
+    )
+
     example_path = project_root / ".env.example"
-    env_path = project_root / ".env.dev"
     if not example_path.exists():
         return
+    if project_root.resolve() != INSTANCE_ROOT:
+        _log("实例目录不一致，已推迟环境配置补齐")
+        return
+    try:
+        with configuration_guard() as migration:
+            if not migration:
+                target = environment_file(root=project_root)
+                if not target.exists():
+                    target = project_root / ".env.dev"
+                _sync_environment(target, example_path)
+    except RuntimeMutationBusyError as error:
+        _log(f"无法确认配置写入条件，已推迟环境配置补齐：{error}")
+
+
+def _sync_environment(env_path: Path, example_path: Path) -> None:
+    example = example_path.read_text(encoding="utf-8")
     if not env_path.exists():
-        env_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+        env_path.write_text(example, encoding="utf-8")
         _log("已根据 .env.example 生成 .env.dev")
         return
+    result, added_keys = complete_environment(
+        env_path.read_text(encoding="utf-8"), example
+    )
+    if added_keys:
+        env_path.write_text(result, encoding="utf-8")
+        _log(f"已补齐 {env_path.name} 缺失配置: {', '.join(added_keys)}")
 
+
+def complete_environment(content: str, example: str) -> tuple[str, list[str]]:
+    """按启动时的文本读取语义计算补齐结果和新增键，不展开变量或写文件。"""
     from io import StringIO
 
     from dotenv.parser import parse_stream
 
-    content = env_path.read_text(encoding="utf-8")
     existing_keys = {
         item.key.upper() for item in parse_stream(StringIO(content)) if item.key
     }
     additions: list[str] = []
     added_keys: list[str] = []
     comments: list[str] = []
-    for item in parse_stream(StringIO(example_path.read_text(encoding="utf-8"))):
+    for item in parse_stream(StringIO(example)):
         if item.error:
             raise ValueError("env_example_parse_failed")
         if item.key is None:
@@ -75,11 +104,8 @@ def sync_env_missing_items(project_root: Path) -> None:
             added_keys.append(item.key)
         comments.clear()
     if not additions:
-        return
-    env_path.write_text(
-        content.rstrip("\r\n") + "\n\n" + "".join(additions), encoding="utf-8"
-    )
-    _log(f"已补齐 .env.dev 缺失配置: {', '.join(added_keys)}")
+        return content, []
+    return content.rstrip("\r\n") + "\n\n" + "".join(additions), added_keys
 
 
 def migrate_orm_data_dir(root: Path | None = None) -> None:

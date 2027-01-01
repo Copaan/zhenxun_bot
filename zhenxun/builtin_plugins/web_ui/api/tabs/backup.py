@@ -566,7 +566,7 @@ async def review_recovery() -> Result[dict]:
     try:
         return Result.ok(await asyncio.to_thread(restore.review_recovery))
     except restore.RestoreError as error:
-        return Result.fail(str(error), 409)
+        return Result.fail(str(error), 409, details=error.details)
 
 
 @router.post("/recovery", description="确认另存冲突配置并在停机后继续回滚")
@@ -576,7 +576,7 @@ async def confirm_recovery(payload: RecoveryConfirmation) -> Result[dict]:
             payload.operation_id, payload.revision, payload.digest
         )
     except restore.RestoreError as error:
-        return Result.fail(str(error), 409)
+        return Result.fail(str(error), 409, details=error.details)
     return Result.ok({"restore": restore.status()}, "已提交，等待停机核验")
 
 

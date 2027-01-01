@@ -11,6 +11,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from zhenxun.services.runtime_mutation import managed_mutation
+
 from ....base_model import Result
 from ....utils import authentication
 
@@ -447,6 +449,7 @@ async def switch_skill(name: str, payload: SkillSwitch) -> Result:
 @router.delete(
     "/chat/skills/{name}", dependencies=[authentication()], response_model=Result
 )
+@managed_mutation("skill_delete")
 async def delete_skill(name: str) -> Result:
     from zhenxun.builtin_plugins.ai_chat._skills import Skills
 

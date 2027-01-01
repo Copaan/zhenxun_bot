@@ -316,8 +316,7 @@ async def update_mode(payload: ModePayload) -> Result:
     from zhenxun.configs.config import Config
     from zhenxun.services.log import logger
 
-    Config.set_config(MODULE, "MEMORY_MODE", payload.mode)
-    Config.save(save_simple_data=True)
+    Config.set_config(MODULE, "MEMORY_MODE", payload.mode, auto_save=True)
     if payload.mode == "off":
         await Memory.stop()
     logger.info(f"WebUI 修改了长期记忆模式: {payload.mode}", "WebUi")
@@ -331,8 +330,7 @@ async def update_embedding(payload: EmbeddingPayload) -> Result:
     from zhenxun.configs.config import Config
     from zhenxun.services.log import logger
 
-    Config.set_config(MODULE, "MEMORY_EMBEDDING", payload.enabled)
-    Config.save(save_simple_data=True)
+    Config.set_config(MODULE, "MEMORY_EMBEDDING", payload.enabled, auto_save=True)
     logger.info(f"WebUI 修改了长期记忆向量召回: 开启={payload.enabled}", "WebUi")
     return Result.ok(
         info="已开启向量召回。"
@@ -349,8 +347,7 @@ async def update_impression_switch(payload: EmbeddingPayload) -> Result:
     from zhenxun.configs.config import Config
     from zhenxun.services.log import logger
 
-    Config.set_config(MODULE, "MEMORY_IMPRESSION", payload.enabled)
-    Config.save(save_simple_data=True)
+    Config.set_config(MODULE, "MEMORY_IMPRESSION", payload.enabled, auto_save=True)
     logger.info(f"WebUI 修改了用户印象: 开启={payload.enabled}", "WebUi")
     return Result.ok(info="已开启用户印象。" if payload.enabled else "已关闭用户印象。")
 

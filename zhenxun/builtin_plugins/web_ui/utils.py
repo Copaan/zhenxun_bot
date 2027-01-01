@@ -178,6 +178,32 @@ def authentication():
     return Depends(inner)
 
 
+def plugin_read_access(*, cached: bool = False):
+    """鉴权后核对插件读取所需的运行环境，不在维护模式下初始化业务数据。"""
+
+    async def check(_=authentication()):
+        from zhenxun.services.db_context import database_ready
+        from zhenxun.services.startup import startup_coordinator
+
+        if not database_ready() or not startup_coordinator.runtime_ready:
+            raise HTTPException(
+                status_code=503,
+                detail="插件服务尚未就绪，请查看启动状态或「备份与迁移」中的任务。",
+            )
+        if cached:
+            from zhenxun.services.cache.runtime_cache import PluginInfoMemoryCache
+            from zhenxun.services.db_context.write import CacheUnavailable
+
+            try:
+                await PluginInfoMemoryCache.ensure_loaded()
+            except CacheUnavailable as error:
+                raise HTTPException(
+                    status_code=503, detail="插件缓存尚未就绪，请稍后重试。"
+                ) from error
+
+    return Depends(check)
+
+
 def request_authenticated(request: Request) -> bool:
     """请求是否携带有效的 WebUI 登录凭证
 

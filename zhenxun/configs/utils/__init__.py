@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 import copy
 from io import StringIO
 from pathlib import Path
@@ -460,6 +461,16 @@ class ConfigsManager:
             return _MISSING
         return module_data[simple_key]
 
+    def stored_value(self, module: str, key: str) -> Any:
+        """声明注册前读取旧配置，简易配置优先，不补入新声明的默认值。"""
+        value = self._get_simple_config_value(module, key)
+        if value is not _MISSING:
+            return copy.deepcopy(value)
+        group = self._data.get(module)
+        if group and (name := self._find_mapping_key(group.configs, key)):
+            return copy.deepcopy(group.configs[name].value)
+        return None
+
     def _apply_simple_data(self, *, warn_unknown: bool) -> None:
         for module, module_data in self._simple_data.items():
             if not isinstance(module_data, dict):
@@ -635,18 +646,37 @@ class ConfigsManager:
             value: 值
             auto_save: 自动保存.
         """
+        if auto_save:
+            self.update_configs(module, {key: value})
+        elif module in self._data:
+            self._assign(module, key, value)
+
+    def _assign(self, module: str, key: str, value: Any) -> None:
         key = key.upper()
-        if module in self._data:
-            value = copy.deepcopy(value)
-            if module not in self._simple_data:
-                self._simple_data[module] = {}
-            if self._data[module].configs.get(key):
-                self._data[module].configs[key].value = value
-            else:
-                self.add_plugin_config(module, key, value)
-            self._simple_data[module][key] = value
-            if auto_save:
-                self.save(save_simple_data=True)
+        value = copy.deepcopy(value)
+        # 首次注册时会从简易配置取值，不能让旧值反向覆盖本次赋值。
+        simple = self._simple_data.setdefault(module, {})
+        simple[self._find_mapping_key(simple, key) or key] = value
+        if config := self._data[module].configs.get(key):
+            config.value = value
+        else:
+            self.add_plugin_config(module, key, value)
+
+    @staticmethod
+    def _edit(startup: bool = False):
+        """主动变更先核验再改内存；启动补项只在提交文件时核验。"""
+        from zhenxun.services.migration.state import configuration_guard
+
+        return nullcontext() if startup else configuration_guard(manual=True)
+
+    def update_configs(self, module: str, values: dict[str, Any]) -> None:
+        """主动修改同一模块的配置，在修改内存前核验迁移归属并一次保存。"""
+        if module not in self._data:
+            return
+        with self._edit():
+            for key, value in values.items():
+                self._assign(module, key, value)
+            self._save_files(self.file, True)
 
     def get_config(
         self,
@@ -736,16 +766,34 @@ class ConfigsManager:
             self._data[key] = ConfigGroup(module=key)
         return self._data[key]
 
-    def save(self, path: str | Path | None = None, save_simple_data: bool = False):
+    def save(
+        self,
+        path: str | Path | None = None,
+        save_simple_data: bool = False,
+        *,
+        startup: bool = False,
+    ):
         """保存数据
 
         参数:
             path: 路径.
             save_simple_data: 同时保存至config.yaml.
+            startup: 启动补项允许推迟或交由验证 Worker 记入回滚日志。
         """
+        with self._edit(startup):
+            self._save_files(Path(path or self.file), save_simple_data, startup=startup)
+
+    def _save_files(
+        self, path: Path, save_simple_data: bool, *, startup: bool = False
+    ) -> None:
+        from zhenxun.services.migration.state import (
+            configuration_guard,
+            write_worker_configurations,
+        )
+
+        documents = {}
         if save_simple_data:
-            self._save_yaml(self._simple_file, self._simple_data)
-        path = path or self.file
+            documents[self._simple_file] = self._dump_yaml(self._simple_data)
         save_data = {
             module: {
                 config_key: model_dump(config_model, exclude={"type", "arg_parser"})
@@ -753,42 +801,57 @@ class ConfigsManager:
             }
             for module, config_group in self._data.items()
         }
-        self._save_yaml(Path(path), save_data)
+        documents[path] = self._dump_yaml(save_data)
+        for target, content in list(documents.items()):
+            try:
+                if target.read_text(encoding="utf8") == content:
+                    del documents[target]
+            except OSError:
+                pass
+        if not documents:
+            return
+        with configuration_guard() if startup else nullcontext() as migration:
+            if migration:
+                write_worker_configurations(migration, documents)
+            else:
+                for target, content in documents.items():
+                    target.write_text(content, encoding="utf8")
 
     @staticmethod
-    def _save_yaml(path: Path, data: dict) -> None:
-        """保存配置，内容未变化时跳过落盘，并为迁移验证记录回退证据"""
-        from zhenxun.services.migration.state import write_startup_configuration
-
-        target = Path(path)
+    def _dump_yaml(data: dict) -> str:
         if isinstance(data, CommentedBase):
             stream = StringIO()
             _yaml.dump(data, stream)
-            content = stream.getvalue()
-        else:
-            content = fast_dump_yaml(data)
-        if target.exists():
-            try:
-                if target.read_text(encoding="utf8") == content:
-                    return
-            except OSError:
-                pass
-        if not write_startup_configuration(target, content):
-            target.write_text(content, encoding="utf8")
+            return stream.getvalue()
+        return fast_dump_yaml(data)
 
     def remove_groups(
-        self, modules: set[str], keys: dict[str, set[str]] | None = None
+        self,
+        modules: set[str],
+        keys: dict[str, set[str]] | None = None,
+        *,
+        startup: bool = False,
     ) -> None:
         """删除配置组或其中的配置项，并保存 plugins2config.yaml 与 config.yaml
 
         参数:
             modules: 整组删除的配置组名称
             keys: 只删除部分配置项的配置组及其配置键
+            startup: 是否由启动清理触发
         """
+        with self._edit(startup):
+            changed = self.discard_groups(modules, keys)
+            if changed is not None:
+                self._save_files(self.file, changed, startup=startup)
+
+    def discard_groups(
+        self, modules: set[str], keys: dict[str, set[str]] | None = None
+    ) -> bool | None:
+        """仅清理内存，返回简易配置是否变化；没有匹配的配置组时返回 None。"""
         keys = {module: set(items) for module, items in (keys or {}).items() if items}
         targets = (modules | set(keys)) & (set(self._data) | set(self._simple_data))
         if not targets:
-            return
+            return None
         simple_changed = bool(modules & set(self._simple_data))
         dropped = {f"{module}:".lower() for module in modules}
         self.add_module = [
@@ -813,7 +876,7 @@ class ConfigsManager:
                     simple_changed = True
                 if not stored:
                     self._simple_data.pop(module)
-        self.save(save_simple_data=simple_changed)
+        return simple_changed
 
     def plugin_groups(self, plugins: set[str]) -> set[str]:
         """只属于这些插件的配置组：由它们注册且没有其他插件共用，或与插件同名且
@@ -876,12 +939,13 @@ class ConfigsManager:
                 if config := group.configs.get(key):
                     config.value = copy.deepcopy(value)
 
-    def reload(self, *, strict: bool = False) -> None:
+    def reload(self, *, strict: bool = False, startup: bool = False) -> None:
         """重新加载配置文件"""
-        if not self._load_simple_data(raise_on_error=strict):
-            return
-        self._apply_simple_data(warn_unknown=True)
-        self.save()
+        with self._edit(startup):
+            if not self._load_simple_data(raise_on_error=strict):
+                return
+            self._apply_simple_data(warn_unknown=True)
+            self._save_files(self.file, False, startup=startup)
 
     def load_data(self):
         """加载数据

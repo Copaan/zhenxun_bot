@@ -203,7 +203,7 @@ async def _clean_plugins(module_paths: set[str], tasks: set[str]) -> list[str]:
                 data.pop(module, None)
         manager.save_file()
         registered = {item.split(":", 1)[0] for item in Config.add_module}
-        Config.remove_groups(modules - registered)
+        Config.remove_groups(modules - registered, startup=True)
     await PluginInfo.filter(module_path__in=module_paths).delete()
     return sorted(f"{record.name}({record.module_path})" for record in records)
 

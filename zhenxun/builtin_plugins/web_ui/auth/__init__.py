@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from zhenxun.configs.config import Config
 from zhenxun.services.log import logger
+from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.utils.network import public_client_address
 from zhenxun.utils.webui_session import decode_token, session_response
 
@@ -110,6 +111,9 @@ async def login_get_token(
         upgraded = await asyncio.to_thread(hash_password, form_data.password)
         try:
             await asyncio.to_thread(persist_webui_credentials, str(username), upgraded)
+        except RuntimeMutationBusyError:
+            # 维护期间仍允许登录，密码哈希升级留到下次正常登录。
+            pass
         except Exception as error:
             logger.warning(
                 f"WebUI 管理密码哈希迁移失败（{error.__class__.__name__}）",
@@ -202,6 +206,10 @@ async def reset_password(payload: PasswordResetRequest) -> Result:
             password_hash,
             new_secret,
         )
+    except RuntimeMutationBusyError as error:
+        raise HTTPException(
+            409, detail="迁移尚未结束或无法确认写入条件，未重置密码，请稍后重试。"
+        ) from error
     except Exception as error:
         logger.error(
             f"WebUI 管理密码重置失败（{error.__class__.__name__}）",

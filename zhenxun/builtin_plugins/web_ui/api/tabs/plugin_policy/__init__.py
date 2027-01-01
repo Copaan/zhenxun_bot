@@ -14,6 +14,7 @@ from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.utils.enum import BlockType
 
 from ....base_model import Result
+from ....config import MUTATION_BUSY_MESSAGE
 from ....utils import authentication
 from .model import (
     AccountPolicyUpdate,
@@ -152,11 +153,10 @@ async def update_account_group(
 
 
 def _raise_api_error(error: Exception) -> None:
+    busy = isinstance(error, RuntimeMutationBusyError)
     if isinstance(error, PluginPolicyNotFound):
         status_code = 404
-    elif isinstance(error, PluginPolicyConflict | PluginPolicyInUse):
-        status_code = 409
-    elif isinstance(error, RuntimeMutationBusyError):
+    elif busy or isinstance(error, PluginPolicyConflict | PluginPolicyInUse):
         status_code = 409
     else:
         status_code = 422
@@ -164,7 +164,7 @@ def _raise_api_error(error: Exception) -> None:
         status_code=status_code,
         detail={
             "code": getattr(error, "code", "runtime_mutation_busy"),
-            "message": str(error),
+            "message": MUTATION_BUSY_MESSAGE if busy else str(error),
             "details": getattr(error, "details", {}),
         },
     ) from error

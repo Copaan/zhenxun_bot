@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import nonebot
 
+from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.services.startup import startup_coordinator
 
 if sys.version_info >= (3, 11):
@@ -12,6 +13,8 @@ if sys.version_info >= (3, 11):
 else:
     from strenum import StrEnum
 
+
+MUTATION_BUSY_MESSAGE = "暂时无法执行此操作。请检查迁移或其他变更的进度，稍后刷新再试。"
 
 PRIVATE_ORIGIN_REGEX = (
     r"^https?://(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|"
@@ -101,7 +104,20 @@ def install_cors_middleware(app: FastAPI | None = None) -> bool:
                         },
                     },
                 )
-            return await call_next(request)
+            try:
+                return await call_next(request)
+            except RuntimeMutationBusyError:
+                if not path.startswith("/zhenxun/api/"):
+                    raise
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "suc": False,
+                        "code": 409,
+                        "info": MUTATION_BUSY_MESSAGE,
+                        "detail": MUTATION_BUSY_MESSAGE,
+                    },
+                )
 
         target.state.zhenxun_startup_guard = True
     return True

@@ -200,7 +200,7 @@ def migrate_legacy_ai_config() -> bool:
         Config.set_config("AI", "WEB_SEARCH", web_search)
         changed = True
     if changed:
-        Config.save(save_simple_data=True)
+        Config.save(save_simple_data=True, startup=True)
         logger.info("已将旧版 AI 配置转换为新结构并写回配置文件", LOG_COMMAND)
     return changed
 

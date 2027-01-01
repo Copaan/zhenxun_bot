@@ -41,48 +41,56 @@ def task_path(operation_id: str) -> Path:
     return ROOT / "tasks" / operation_id
 
 
-def load(operation_id: str | None = None) -> dict | None:
+def _read_record(operation_id: str | None = None) -> dict | None:
     path = task_path(operation_id) / "request.json" if operation_id else REQUEST
     value = read_json_locked(path, None, strict=True)
-    owner = mutation.mutation_owner() if not operation_id else None
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not value.get("state"):
+        raise AtomicJsonRecordError("migration_record_invalid")
+    if operation_id and value.get("operation_id") != operation_id:
+        raise AtomicJsonRecordError("migration_task_record_inconsistent")
+    if value.get("record_version") == 2:
+        if not isinstance(value.get("operation_id"), str) or not value["operation_id"]:
+            raise AtomicJsonRecordError("migration_operation_id_required")
+        if type(value.get("revision")) is not int:
+            raise AtomicJsonRecordError("migration_revision_invalid")
+    return value
+
+
+def _current(owner: dict | None) -> dict | None:
+    """索引负责发现任务，归属可补足尚未发布的索引，修订以任务主记录为准。"""
+    index = _read_record()
     if (
         owner
         and owner.get("kind") == "restore"
-        and (not value or value.get("operation_id") != owner["operation_id"])
+        and owner.get("phase") != "terminal_cleanup"
+        and (not index or index.get("operation_id") != owner["operation_id"])
     ):
-        value = read_json_locked(
-            task_path(owner["operation_id"]) / "request.json", None, strict=True
-        )
-        if value is None:
+        record = _read_record(owner["operation_id"])
+        if not record:
             raise AtomicJsonRecordError("migration_owner_record_missing")
-    if value is None:
-        if owner and owner.get("kind") == "restore":
-            value = read_json_locked(
-                task_path(owner["operation_id"]) / "request.json", None, strict=True
-            )
-            if value is None:
-                raise AtomicJsonRecordError("migration_owner_record_missing")
-        else:
-            return None
-    if not isinstance(value, dict) or not value.get("state"):
-        raise AtomicJsonRecordError("migration_record_invalid")
-    if value.get("record_version") == 2:
-        task_path(str(value.get("operation_id") or ""))
-        if not isinstance(value.get("revision"), int):
-            raise AtomicJsonRecordError("migration_revision_invalid")
-        if not operation_id:
-            canonical = read_json_locked(
-                task_path(value["operation_id"]) / "request.json", None, strict=True
-            )
-            if (
-                not isinstance(canonical, dict)
-                or canonical.get("operation_id") != value["operation_id"]
-            ):
-                raise AtomicJsonRecordError("migration_task_record_missing")
-            if canonical.get("revision", 0) < value["revision"]:
-                raise AtomicJsonRecordError("migration_task_record_inconsistent")
-            value = canonical
-    return value
+        return record
+    if not index or index.get("record_version") != 2:
+        return index
+    record = _read_record(index["operation_id"])
+    if not record or record.get("record_version") != 2:
+        raise AtomicJsonRecordError("migration_task_record_missing")
+    if record["revision"] < index["revision"]:
+        raise AtomicJsonRecordError("migration_task_record_inconsistent")
+    return record
+
+
+def current_snapshot() -> tuple[dict | None, dict | None]:
+    """在调用方的变更短锁内共用一次归属读取，返回当前任务和变更归属。"""
+    owner = mutation.mutation_owner()
+    return _current(owner), owner
+
+
+def load(operation_id: str | None = None) -> dict | None:
+    if operation_id:
+        return _read_record(operation_id)
+    return _current(mutation.mutation_owner())
 
 
 def _check_changes() -> None:
@@ -128,7 +136,7 @@ def reserve(operation_id: str, inputs: dict, values: dict) -> tuple[dict, bool]:
         json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     with mutation.mutation_guard(operation_id) as owner:
-        current = load()
+        current = _current(owner)
         historical = (
             current
             if current and current.get("operation_id") == operation_id
@@ -184,45 +192,82 @@ def reserve(operation_id: str, inputs: dict, values: dict) -> tuple[dict, bool]:
                 "kind": "restore",
             },
         )
-        write_json_locked(directory / "request.json", record)
-        write_json_locked(REQUEST, record)
+        try:
+            write_json_locked(directory / "request.json", record)
+        except (OSError, TypeError, ValueError):
+            if load(operation_id) is None:
+                mutation.release_mutation(operation_id)
+            raise
+        _publish_index(record)
         return record, False
+
+
+def _publish_index(record: dict) -> None:
+    """主记录已经提交。索引写失败时，按启动器的读取路径核对可见性。"""
+    try:
+        write_json_locked(REQUEST, record)
+    except OSError:
+        try:
+            # 终态即将释放归属，不能依靠 owner 回退找到本次任务。
+            visible = _current(None) if record["state"] in TERMINAL else load()
+        except (OSError, RuntimeError) as error:
+            raise RuntimeError("migration_record_visibility_unknown") from error
+        if visible != record:
+            raise RuntimeError("migration_record_visibility_unknown") from None
 
 
 def save(record: dict, **changes: Any) -> dict:
     """比较任务修订后保存，旧执行者和迟到写入不得覆盖当前记录"""
     identity = str(record.get("operation_id") or "")
-    with mutation.mutation_guard(identity):
-        current = load()
+    with mutation.mutation_guard(identity) as owner:
+        return _commit(record, _current(owner), changes)
+
+
+def _commit(
+    record: dict, current: dict | None, changes: dict, *, publish: bool = True
+) -> dict:
+    """锁内比较修订并提交主记录；历史任务结算不得重新发布为当前任务。"""
+    identity = str(record.get("operation_id") or "")
+    if (
+        not current
+        or current.get("operation_id") != identity
+        or current.get("revision") != record.get("revision")
+    ):
+        raise RuntimeError("migration_record_changed")
+    updated = {
+        **current,
+        **changes,
+        "updated_at": now(),
+        "revision": current["revision"] + 1,
+    }
+    if current["state"] != updated["state"] or (
+        (current.get("preparation") or {}).get("phase")
+        != (updated.get("preparation") or {}).get("phase")
+    ):
+        updated["stage_started_at"] = updated["updated_at"]
+    if current["state"] == "recovery_required":
+        # 确认只适用于登记时的修订，其他更新不得继承停机回滚意向。
         if (
-            not current
-            or current.get("operation_id") != identity
-            or current.get("revision") != record.get("revision")
+            current.get("recovery_confirmation")
+            and "recovery_confirmation" not in changes
         ):
-            raise RuntimeError("migration_record_changed")
-        updated = {
-            **current,
-            **changes,
-            "updated_at": now(),
-            "revision": current["revision"] + 1,
-        }
-        if current["state"] != updated["state"] or (
-            (current.get("preparation") or {}).get("phase")
-            != (updated.get("preparation") or {}).get("phase")
-        ):
-            updated["stage_started_at"] = updated["updated_at"]
-        if current["state"] == "recovery_required":
-            # 历史记录没有进入维护模式的时间，接管前先保存旧时间戳。
-            updated["recovery_since"] = current.get("recovery_since") or current.get(
-                "updated_at"
-            )
-        elif updated["state"] == "recovery_required":
-            updated["recovery_since"] = updated["updated_at"]
+            updated["recovery_confirmation"] = None
+            updated["recovery_notice"] = "任务已变化，请刷新后重新检查。"
+        # 历史记录没有进入维护模式的时间，接管前先保存旧时间戳。
+        updated["recovery_since"] = current.get("recovery_since") or current.get(
+            "updated_at"
+        )
+    elif updated["state"] == "recovery_required":
+        updated["recovery_since"] = updated["updated_at"]
+    try:
         write_json_locked(task_path(identity) / "request.json", updated)
-        write_json_locked(REQUEST, updated)
-        record.clear()
-        record.update(updated)
-        return record
+    except OSError as error:
+        raise RuntimeError("migration_record_not_saved") from error
+    if publish:
+        _publish_index(updated)
+    record.clear()
+    record.update(updated)
+    return record
 
 
 @contextmanager
@@ -303,24 +348,15 @@ def finish(record: dict, **changes: Any) -> dict:
 def save_terminal(record: dict, **changes: Any) -> dict:
     """只补写已结束任务的结算字段，不覆盖当前或其他任务"""
     with mutation.mutation_guard():
-        current = load(record["operation_id"])
-        if not current or current.get("revision") != record.get("revision"):
-            raise RuntimeError("migration_record_changed")
-        if current.get("state") not in TERMINAL:
+        identity = record["operation_id"]
+        current = load(identity)
+        if current and current["state"] not in TERMINAL:
             raise RuntimeError("migration_not_terminal")
-        updated = {
-            **current,
-            **changes,
-            "revision": current["revision"] + 1,
-            "updated_at": now(),
-        }
-        write_json_locked(task_path(record["operation_id"]) / "request.json", updated)
-        index = read_json_locked(REQUEST, None, strict=True)
-        if index and index.get("operation_id") == record["operation_id"]:
-            write_json_locked(REQUEST, updated)
-        record.clear()
-        record.update(updated)
-    return record
+        index = _read_record()
+        publish = index is not None and index.get("operation_id") == identity
+        if publish and index.get("revision", 0) > record["revision"]:
+            raise AtomicJsonRecordError("migration_task_record_inconsistent")
+        return _commit(record, current, changes, publish=publish)
 
 
 def publish_progress(record: dict, progress: dict) -> None:
@@ -394,22 +430,58 @@ def request_cancellation(operation_id: str) -> None:
 STARTUP_CONFIGS = frozenset({"data/config.yaml", "data/configs/plugins2config.yaml"})
 
 
+@contextmanager
+def configuration_guard(*, manual: bool = False):
+    """与迁移占位互斥，返回当前未结算的迁移；调用者只在锁内提交小文件。"""
+    with mutation.mutation_guard_lock():
+        try:
+            record, owner = current_snapshot()
+            active = record if record and record["state"] not in TERMINAL else None
+            if active:
+                if (
+                    not owner
+                    or owner.get("kind") != "restore"
+                    or owner["operation_id"] != active.get("operation_id")
+                ):
+                    raise AtomicJsonRecordError("migration_owner_mismatch")
+            elif owner and owner.get("kind") != "runtime":
+                raise AtomicJsonRecordError("migration_owner_unsettled")
+        except (OSError, RuntimeError, TypeError, KeyError, AttributeError) as error:
+            raise mutation.RuntimeMutationBusyError(
+                "migration_configuration_unconfirmed"
+            ) from error
+        if manual and active:
+            raise mutation.RuntimeMutationBusyError("migration_operation_in_progress")
+        yield active
+
+
 def write_startup_configuration(path: Path, content: str) -> bool:
     """处理迁移中的自动保存。返回 True 时调用方不得再直接写入。"""
     root = mutation.INSTANCE_ROOT
     path = path.resolve()
     if path not in {root / name for name in STARTUP_CONFIGS}:
         return False
-    record = load()
-    if not record or record["state"] in TERMINAL or record["state"] == "preparing":
-        return False
-    # 回滚、停机交接和管理模式只用内存配置，不能在日志之外补写默认值。
-    if record["state"] not in {"importing", "verifying"} or record.get(
-        "commit_decision"
-    ):
+    with configuration_guard() as record:
+        if not record:
+            path.write_text(content, encoding="utf-8")
+        else:
+            write_worker_configurations(record, {path: content})
         return True
-    with owned(record), mutation.mutation_guard(record["operation_id"]):
-        current = load()
+
+
+def write_worker_configurations(record: dict, documents: dict[Path, str]) -> None:
+    """在配置锁内按批核验验证 Worker，逐份记录两类启动配置的回退证据。"""
+    if record.get("commit_decision") or record["state"] not in {
+        "importing",
+        "verifying",
+    }:
+        return
+    root = mutation.INSTANCE_ROOT
+    targets = {path.resolve(): content for path, content in documents.items()}
+    if not targets.keys() <= {root / name for name in STARTUP_CONFIGS}:
+        raise RuntimeError("migration_configuration_path_invalid")
+    with owned(record), mutation.mutation_guard(record["operation_id"]) as owner:
+        current = _current(owner)
         if (
             not current
             or current["revision"] != record["revision"]
@@ -422,10 +494,10 @@ def write_startup_configuration(path: Path, content: str) -> bool:
         directory = task_path(record["operation_id"]) / "rollback"
         files = Files(root, directory)
         with tempfile.TemporaryDirectory(prefix="config-", dir=directory) as staging:
-            source = Path(staging) / "config.yaml"
-            source.write_bytes(content.encode("utf-8"))
-            files.write(path.relative_to(root).as_posix(), source)
-    return True
+            for path, content in targets.items():
+                source = Path(staging) / path.name
+                source.write_bytes(content.encode("utf-8"))
+                files.write(path.relative_to(root).as_posix(), source)
 
 
 class Files:
@@ -580,6 +652,12 @@ class Files:
 
     def rollback(self, *, archived: dict[str, str] | None = None) -> None:
         record, conflicts = self.review_rollback()
+        for relative, expected in (archived or {}).items():
+            if (
+                conflicts.get(relative) != expected
+                or self.target(relative) != self.root / relative
+            ):
+                raise RuntimeError("migration_file_rollback_target_changed:" + relative)
         for relative, digest in conflicts.items():
             if not digest or (archived or {}).get(relative) != digest:
                 raise RuntimeError("migration_file_rollback_target_changed:" + relative)
@@ -723,17 +801,18 @@ def restore_sqlite(
 
 def reconcile_terminal() -> None:
     """终态已落盘但归属尚未释放时补齐任务索引并释放占位"""
-    owner = mutation.mutation_owner()
-    if not owner or owner.get("kind") != "restore":
-        return
-    record = load()
-    if (
-        not record
-        or record.get("record_version") != 2
-        or record.get("operation_id") != owner.get("operation_id")
-        or record.get("state") not in TERMINAL
-    ):
-        return
-    with mutation.mutation_guard(record["operation_id"]):
-        write_json_locked(task_path(record["operation_id"]) / "request.json", record)
-        mutation.release_mutation(record["operation_id"])
+    with mutation.mutation_guard_lock():
+        owner = mutation.mutation_owner()
+        if not owner or owner.get("kind") != "restore":
+            return
+        cleanup = owner.get("phase") == "terminal_cleanup"
+        record = load(owner["operation_id"]) if cleanup else _current(owner)
+        if (
+            not record
+            or record.get("record_version") != 2
+            or record["state"] not in TERMINAL
+        ):
+            return
+        if not cleanup:
+            _publish_index(record)
+        mutation.release_mutation(owner["operation_id"])

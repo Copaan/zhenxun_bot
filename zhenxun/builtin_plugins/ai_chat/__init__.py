@@ -401,6 +401,18 @@ async def sync_ai_runtime(enabled: bool | None = None) -> None:
 
 
 @PriorityLifecycle.on_startup(
+    priority=-1,
+    stage="runtime",
+    component_id="runtime:ai_chat_config_upgrade",
+    depends_on=("management:database",),
+    failure_policy="degrade",
+)
+def _upgrade_chat_config():
+    # 优先于 runtime:reconcile_config，避免重建简易配置时丢弃旧键。
+    Proactive.upgrade_config()
+
+
+@PriorityLifecycle.on_startup(
     priority=89,
     stage="runtime",
     component_id="runtime:ai_chat_runs",
@@ -445,7 +457,6 @@ async def _start_ai_runs(context):
     failure_policy="degrade",
 )
 async def _():
-    Proactive.upgrade_config()
     await AITasks.upgrade_options()
     await AIChatManager.upgrade_personas()
     if not await AIChatManager.is_globally_enabled():

@@ -46,6 +46,7 @@ from zhenxun.services.ai.utils.doc_parse import (
     parse,
 )
 from zhenxun.services.log import logger
+from zhenxun.services.runtime_mutation import managed_mutation
 
 from ._data_source import MODULE
 from ._kb_index import BM25_WEIGHT, Hit, _Index, split_text, to_blob, tokenize
@@ -387,6 +388,7 @@ class KnowledgeManage:
         return kb
 
     @classmethod
+    @managed_mutation("knowledge_base_delete")
     async def delete_base(cls, kb_id: int) -> None:
         """删除知识库及其文档、分块和文件，并从全局与按群设置中移除
 
@@ -926,8 +928,7 @@ def set_global_base(kb_id: int, enabled: bool) -> None:
     if enabled:
         ids.append(kb_id)
     if ids != global_bases():
-        Config.set_config(MODULE, "KNOWLEDGE_BASES", ids)
-        Config.save(save_simple_data=True)
+        Config.set_config(MODULE, "KNOWLEDGE_BASES", ids, auto_save=True)
 
 
 async def session_bases(group_id: str | None) -> list[int]:

@@ -583,10 +583,18 @@ async def database_check(
                 package / "database",
                 identity.get("schema"),
             )
+        # 外键查询没有固定行序；保留每列的位置和约束身份，只规范摘要输入。
         return {
             "identity": identity,
             **({"estimated_bytes": await _database_bytes(client)} if estimate else {}),
-            "structure": digest([structure, sorted(existing, key=str), keys, preview]),
+            "structure": digest(
+                [
+                    structure,
+                    sorted(existing, key=str),
+                    sorted(keys, key=digest),
+                    preview,
+                ]
+            ),
             "tables": sorted(tables),
             "preview": preview,
             "warnings": warnings,

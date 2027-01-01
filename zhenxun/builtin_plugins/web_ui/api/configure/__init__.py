@@ -10,6 +10,7 @@ import nonebot
 from zhenxun.configs.config import BotConfig, Config
 from zhenxun.configs.webui_display import display_status
 from zhenxun.configs.webui_tls import runtime_webui_settings
+from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.services.startup import startup_coordinator
 from zhenxun.utils._restart_utils import issue_restart_ticket
 from zhenxun.utils.network import InterfaceSnapshot
@@ -202,6 +203,10 @@ async def _apply_setup_locked(payload: ApplyRequest, session: SetupSession) -> R
 
     try:
         applied = await asyncio.to_thread(apply_configuration, payload)
+    except RuntimeMutationBusyError as error:
+        raise HTTPException(
+            409, detail="迁移尚未结束或无法确认写入条件，未保存配置，请刷新后重试。"
+        ) from error
     except ValueError as error:
         raise HTTPException(
             422, detail="配置格式或所选网卡无效，请检查后重试。"

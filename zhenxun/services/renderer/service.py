@@ -28,6 +28,7 @@ from zhenxun.services.renderer.types import (
     RenderResult,
     RenderStrategy,
 )
+from zhenxun.services.runtime_mutation import managed_mutation
 from zhenxun.utils.exception import RenderingError
 from zhenxun.utils.log_sanitizer import sanitize_for_logging
 from zhenxun.utils.pydantic_compat import _dump_pydantic_obj
@@ -585,6 +586,7 @@ class RendererService:
             cleared["template_file_env"] = strategy_cache_size
         return cleared
 
+    @managed_mutation("theme_switch")
     async def switch_theme(self, theme_name: str) -> str:
         """
         切换UI主题，加载新主题并持久化配置。

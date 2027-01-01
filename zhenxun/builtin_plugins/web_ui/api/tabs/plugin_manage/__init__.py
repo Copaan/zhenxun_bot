@@ -18,7 +18,7 @@ from ....apply_result import (
     apply_result_data,
 )
 from ....base_model import Result
-from ....utils import authentication
+from ....utils import authentication, plugin_read_access
 from .data_source import ApiDataSource
 from .model import (
     ArchiveInstallPayload,
@@ -39,7 +39,7 @@ router = APIRouter(prefix="/plugin")
 
 @router.get(
     "/get_plugin_list",
-    dependencies=[authentication()],
+    dependencies=[plugin_read_access()],
     response_model=Result[list[PluginInfo]],
     response_class=JSONResponse,
     description="获取插件列表",  # type: ignore
@@ -57,7 +57,7 @@ async def _(
 
 @router.get(
     "/get_plugin_count",
-    dependencies=[authentication()],
+    dependencies=[plugin_read_access(cached=True)],
     response_model=Result[PluginCount],
     response_class=JSONResponse,
     description="获取插件数量",  # type: ignore
@@ -189,7 +189,7 @@ async def _(param: PluginUnload) -> Result:
 
 @router.get(
     "/get_plugin_menu_type",
-    dependencies=[authentication()],
+    dependencies=[plugin_read_access(cached=True)],
     response_model=Result[list[str]],
     response_class=JSONResponse,
     description="获取插件类型",
@@ -214,7 +214,7 @@ async def _() -> Result[list[str]]:
 
 @router.get(
     "/get_plugin",
-    dependencies=[authentication()],
+    dependencies=[plugin_read_access()],
     response_model=Result[PluginDetail],
     response_class=JSONResponse,
     description="获取插件详情",

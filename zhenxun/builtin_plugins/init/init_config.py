@@ -106,7 +106,7 @@ def _generate_simple_config(exists_module: list[str]) -> bool:
                 raise AttributeError(f"{e}\n可能为config.yaml配置文件填写不规范") from e
         if not _tmp_data[module]:
             _tmp_data.pop(module)
-    Config.save()
+    Config.save(startup=True)
     try:
         commented = CommentedMap()
         for module, values in _tmp_data.items():
@@ -142,6 +142,6 @@ def reconcile_config_runtime() -> set[Path]:
         if plugin.metadata:
             _handle_config(plugin, exists_module)
     changed = _generate_simple_config(_normalize_config_keys(exists_module))
-    Config.reload()
+    Config.reload(startup=True)
     Config._reconciled = True
     return {SIMPLE_CONFIG_FILE.resolve()} if changed else set()

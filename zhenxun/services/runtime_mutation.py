@@ -156,6 +156,18 @@ class RuntimeMutationCoordinator:
             }
         return None if self._state == "open" else {"coordinator_state": self._state}
 
+    async def wait_for_maintenance_end(self) -> bool:
+        """等迁移释放归属，关闭期间返回 False；实际写入仍须经过 operation。"""
+        delay = 1.0
+        while self._state == "open":
+            # 准备期仍可收消息，终态又可能由另一进程提交，只看跨进程归属。
+            owner = await asyncio.to_thread(mutation_owner)
+            if not owner or owner.get("kind") != "restore":
+                return self._state == "open"
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5.0)
+        return False
+
     @property
     def cancellation_requested(self) -> bool:
         return bool(self._cancel_event and self._cancel_event.is_set())

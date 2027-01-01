@@ -48,6 +48,20 @@ def _service_error(error: UpdateServiceError) -> HTTPException:
         return HTTPException(status_code=404, detail="更新任务不存在。")
     if code == "resource_update_disabled":
         return HTTPException(status_code=409, detail="请先在高级设置中开启资源更新。")
+    if code == "migration_operation_in_progress":
+        return HTTPException(
+            status_code=409, detail="恢复或数据库切换尚未结束，暂不能更新资源。"
+        )
+    if code == "migration_recovery_required":
+        return HTTPException(
+            status_code=409, detail="请先在「备份与迁移」核对未完成的任务，再更新资源。"
+        )
+    if code == "resource_management_only":
+        return HTTPException(
+            status_code=409, detail="当前仅开放管理功能，业务恢复后才能更新资源。"
+        )
+    if code == "runtime_mutation_in_progress":
+        return HTTPException(status_code=409, detail="其他变更正在进行，请稍后重试。")
     if code == "resource_update_busy":
         return HTTPException(
             status_code=409, detail="请先取消资源更新或等待任务完成，再关闭资源更新。"

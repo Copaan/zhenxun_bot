@@ -9,6 +9,11 @@ from typing import Any
 
 from zhenxun.configs.config import Config
 from zhenxun.configs.environment import environment_file, environment_target
+from zhenxun.services.migration.state import (
+    configuration_guard,
+    write_worker_configurations,
+)
+from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.utils.webui_session import (
     PLUGIN_CONFIG,
     SIMPLE_CONFIG,
@@ -97,6 +102,12 @@ def _write_transaction(files: list[tuple[Path, bytes]]) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _commit_configuration(files: list[tuple[Path, bytes]]) -> None:
+    """首次配置和账户变更不得跨过迁移占位写入实例配置。"""
+    with configuration_guard(manual=True):
+        _write_transaction(files)
+
+
 def persist_webui_credentials(
     username: str,
     password_hash: str,
@@ -107,11 +118,28 @@ def persist_webui_credentials(
         password_hash,
         secret,
     )
-    _write_transaction([(PLUGIN_CONFIG, plugin_bytes), (SIMPLE_CONFIG, simple_bytes)])
+    _commit_configuration(
+        [(PLUGIN_CONFIG, plugin_bytes), (SIMPLE_CONFIG, simple_bytes)]
+    )
     Config.set_config("web-ui", "username", username)
     Config.set_config("web-ui", "password", password_hash)
     if secret is not None:
         Config.set_config("web-ui", "secret", secret)
+
+
+def _save_startup_secret(username: str, password_hash: str, secret: str) -> None:
+    """仅在正常启动或受迁移日志保护的验证阶段持久化密钥。"""
+    with configuration_guard() as migration:
+        if migration and migration["state"] not in {"importing", "verifying"}:
+            return
+        simple, plugins = _credential_documents(username, password_hash, secret)
+        documents = [(PLUGIN_CONFIG, plugins), (SIMPLE_CONFIG, simple)]
+        if not migration:
+            _write_transaction(documents)
+            return
+        write_worker_configurations(
+            migration, {path: data.decode("utf-8") for path, data in documents}
+        )
 
 
 def ensure_webui_secret() -> bool:
@@ -121,19 +149,13 @@ def ensure_webui_secret() -> bool:
         return False
     if Config.get_config("web-ui", "secret"):
         return False
-    from zhenxun.services.migration.restore import business_blocked
-    from zhenxun.services.migration.state import write_startup_configuration
-
     secret = secrets.token_urlsafe(32)
-    if business_blocked():
-        # 导入时由父任务记录两份配置；回滚或待人工核对时只在内存中启用密钥。
-        simple, plugins = _credential_documents(username, password_hash, secret)
-        if write_startup_configuration(PLUGIN_CONFIG, plugins.decode("utf-8")):
-            if not write_startup_configuration(SIMPLE_CONFIG, simple.decode("utf-8")):
-                raise RuntimeError("migration_record_changed")
-        Config.set_config("web-ui", "secret", secret)
-    else:
-        persist_webui_credentials(username, password_hash, secret)
+    try:
+        _save_startup_secret(username, password_hash, secret)
+    except RuntimeMutationBusyError:
+        # 归属无法确认时仍需开放维护入口，密钥仅在本进程生效。
+        pass
+    Config.set_config("web-ui", "secret", secret)
     return True
 
 
@@ -191,7 +213,7 @@ def apply_configuration(setting: ApplyRequest) -> dict[str, Any]:
         )
 
     # config.yaml is the commit point and is replaced last.
-    _write_transaction(
+    _commit_configuration(
         [
             (PLUGIN_CONFIG, plugin_bytes),
             *display_files,

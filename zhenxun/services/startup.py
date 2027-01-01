@@ -150,6 +150,12 @@ class StartupCoordinator:
             return self._state
 
     @property
+    def runtime_unavailable(self) -> bool:
+        """本次启动仅保留管理面或首次配置，不包括正常启动中的等待。"""
+        with self._lock:
+            return self._setup_required or self._state == "failed"
+
+    @property
     def runtime_ready(self) -> bool:
         from zhenxun.services.migration.restore import business_blocked
 

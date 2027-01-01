@@ -454,10 +454,10 @@ async def update_agent_settings(payload: AgentSettingsPayload) -> Result:
         not item.strip() or len(item) > 512 for item in payload.restricted
     ):
         raise HTTPException(422, detail={"message": "无效的工具标识。"})
-    Config.set_config(
-        MODULE, "SUPERUSER_TOOLS", sorted({item.strip() for item in payload.restricted})
+    Config.update_configs(
+        MODULE,
+        {"SUPERUSER_TOOLS": sorted({item.strip() for item in payload.restricted})},
     )
-    Config.save(save_simple_data=True)
     logger.info("WebUI 修改了聊天工具的权限限制", "WebUi")
     return Result.ok(info="Agent 设置已保存。")
 

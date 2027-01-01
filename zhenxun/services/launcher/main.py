@@ -379,19 +379,20 @@ class Launcher:
                     raise RuntimeError("migration_worker_task_changed")
                 pending = current
                 with restore_tasks.owned(pending):
-                    restore_tasks.save(
-                        pending,
-                        error=pending.get("error")
-                        or "migration_worker_verification_failed",
-                        verification_failures=failed,
-                    )
                     if pending["state"].startswith("rollback"):
                         restore_tasks.save(
                             pending,
                             state="recovery_required",
                             rollback_error="rollback_worker_verification_failed",
+                            rollback_verification_failures=failed,
                         )
                     else:
+                        restore_tasks.save(
+                            pending,
+                            error=pending.get("error")
+                            or "migration_worker_verification_failed",
+                            verification_failures=failed,
+                        )
                         await blocking(
                             restore.rollback_after_stop, pending, stop_on_cancel=False
                         )

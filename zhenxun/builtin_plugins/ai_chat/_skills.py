@@ -150,8 +150,7 @@ class Skills:
             enabled: 是否启用
         """
         disabled = cls.disabled() - {name} if enabled else cls.disabled() | {name}
-        Config.set_config(MODULE, "DISABLED_SKILLS", sorted(disabled))
-        Config.save(save_simple_data=True)
+        Config.update_configs(MODULE, {"DISABLED_SKILLS": sorted(disabled)})
 
     @classmethod
     def install(cls, filename: str, data: bytes) -> Skill:

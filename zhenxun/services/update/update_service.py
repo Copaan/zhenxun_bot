@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
@@ -45,10 +45,14 @@ from zhenxun.services.resource_install import (
     validate_resources,
 )
 from zhenxun.services.runtime_mutation import (
+    RuntimeMutationBusyError,
+    mutation_guard_lock,
     mutation_owner,
     runtime_mutation_coordinator,
 )
+from zhenxun.services.startup import startup_coordinator
 from zhenxun.utils.atomic_json import (
+    AtomicJsonLockTimeout,
     mutate_json_locked,
     read_json_locked,
     write_json_locked,
@@ -72,6 +76,11 @@ _STATUS_CACHE_SECONDS = 300
 _WEBUI_API_VERSION = 1
 _RESOURCE_LEGACY_VERSION = Version("1.1.1")
 _RESOURCE_RETRY_SECONDS = 600
+_RESOURCE_RESTORE_WAIT_SECONDS = 15
+_RESOURCE_TRANSIENT_BLOCKS = {
+    "migration_operation_in_progress",
+    "runtime_mutation_in_progress",
+}
 _QUICK_RETRY_SECONDS = 180
 _QUICK_FAILURE_SECONDS = 30
 _RESOURCE_STARTUP_TASK: asyncio.Task[None] | None = None
@@ -122,6 +131,10 @@ class _BotUpdateRolledBack(UpdateServiceError):
 
 class ResourceHotSwapUnavailable(UpdateServiceError):
     pass
+
+
+class _ResourcePaused(UpdateServiceError):
+    """尚未进入资源文件事务，因维护或迁移让出调度。"""
 
 
 def _blocked_version_reason(
@@ -1231,16 +1244,49 @@ def resource_startup_status() -> dict[str, Any] | None:
         raise UpdateServiceError("resource_startup_record_invalid") from exc
 
 
+@contextmanager
+def _resource_window():
+    """与迁移占位互斥，只在锁内核对状态、登记任务或写入待重启指针。"""
+    from zhenxun.services.migration import state
+
+    try:
+        with mutation_guard_lock():
+            try:
+                record, owner = state.current_snapshot()
+            except AtomicJsonLockTimeout as error:
+                raise _ResourcePaused("runtime_mutation_in_progress") from error
+            except (OSError, RuntimeError) as error:
+                raise _ResourcePaused("migration_recovery_required") from error
+            if record and record["state"] == "recovery_required":
+                raise _ResourcePaused("migration_recovery_required")
+            if (record and record["state"] not in state.TERMINAL) or (
+                owner and owner.get("kind") == "restore"
+            ):
+                raise _ResourcePaused("migration_operation_in_progress")
+            if startup_coordinator.runtime_unavailable:
+                raise _ResourcePaused("resource_management_only")
+            yield
+    except RuntimeMutationBusyError as error:
+        raise _ResourcePaused("runtime_mutation_in_progress") from error
+
+
+def _check_resource_access() -> None:
+    """耗时工作只做前置检查，不跨扫描或下载持锁。"""
+    with _resource_window():
+        pass
+
+
 async def _recover_resource_components() -> None:
     """资源可用后依次恢复资源检查和被阻塞的渲染组件。"""
     if lifecycle_kernel.shutdown_requested:
         raise asyncio.CancelledError
+    await _webui_disk(_check_resource_access)
     await lifecycle_kernel.start_components({"warmup:resources", "warmup:renderer"})
     lifecycle_kernel.component_context("warmup:renderer")
 
 
 async def _retry_resource_update() -> None:
-    """串行提交资源更新，失败等待十分钟，未知写入保留现场。"""
+    """暂时占用时原任务等待，维护时暂停，实际更新失败才退避重试。"""
     global _RESOURCE_ACTIVE_TASK
     try:
         previous = resource_startup_status()
@@ -1248,13 +1294,25 @@ async def _retry_resource_update() -> None:
         logger.exception("资源自动更新记录无法读取，已暂停自动覆盖")
         return
     if previous and previous["state"] in {"applying", "recovery_required"}:
-        _update_job(previous["job_id"], state="recovery_required", next_retry_at=None)
+        if previous["state"] == "applying":
+            _update_job(
+                previous["job_id"], state="recovery_required", next_retry_at=None
+            )
         logger.error("资源更新结果待核验，已暂停自动覆盖：%s", previous["job_id"])
         return
-    while not lifecycle_kernel.shutdown_requested and not resource_updates_disabled():
+    if resource_updates_disabled() or startup_coordinator.runtime_unavailable:
+        return
+    # 管理阶段先登记任务。运行阶段成功和失败都会唤醒，首次配置则跳过。
+    await startup_coordinator.wait_runtime_ready()
+    while (
+        not lifecycle_kernel.shutdown_requested
+        and not startup_coordinator.runtime_unavailable
+        and not resource_updates_disabled()
+    ):
         job_id = None
         started = time.monotonic()
         try:
+            await _webui_disk(_check_resource_access)
             if not await _webui_disk(resource_update_required):
                 current = resource_startup_status()
                 if current:
@@ -1274,9 +1332,6 @@ async def _retry_resource_update() -> None:
                     asyncio.shield(_ACTIVE_TASK), return_exceptions=True
                 )
                 continue
-            owner = await _webui_disk(mutation_owner)
-            if owner and owner.get("kind") == "restore":
-                raise UpdateServiceError("migration_operation_in_progress")
             job = await create_update_job(
                 component="resource",
                 channel="main",
@@ -1295,7 +1350,10 @@ async def _retry_resource_update() -> None:
             if job["state"] == "recovery_required":
                 return
             if job["state"] == "cancelled":
-                logger.info("资源自动更新已手动取消，本次运行不再自动重试")
+                if job.get("error") in _RESOURCE_TRANSIENT_BLOCKS:
+                    raise _ResourcePaused(job["error"])
+                if job.get("error") == "update_cancelled":
+                    logger.info("资源自动更新已手动取消，本次运行不再自动重试")
                 return
             if job["state"] != "completed":
                 raise UpdateServiceError(job.get("error") or "resource_update_failed")
@@ -1305,6 +1363,10 @@ async def _retry_resource_update() -> None:
             return
         except asyncio.CancelledError:
             raise
+        except _ResourcePaused as exc:
+            if str(exc) not in _RESOURCE_TRANSIENT_BLOCKS:
+                return
+            await asyncio.sleep(_RESOURCE_RESTORE_WAIT_SECONDS)
         except Exception as exc:
             code = (
                 str(exc) if isinstance(exc, UpdateServiceError) else type(exc).__name__
@@ -2045,6 +2107,8 @@ async def _prepare_job(job_id: str) -> None:
         else _STAGING_ROOT / job_id
     )
     try:
+        if component == "resource":
+            await _webui_disk(_check_resource_access)
         _update_job(job_id, state="preparing", progress=10)
         dirty = (
             await _webui_disk(_git_dirty)
@@ -2087,6 +2151,8 @@ async def _prepare_job(job_id: str) -> None:
         attempted_sources = [job["source"]]
         _update_job(job_id, attempted_sources=attempted_sources)
         if job["method"] == "git":
+            if component == "resource":
+                await _webui_disk(_check_resource_access)
             startup = job.get("startup_resource") or job.get("startup_webui")
             effective_source = job["source"]
             source_root = stage / "source"
@@ -2107,6 +2173,8 @@ async def _prepare_job(job_id: str) -> None:
                 effective_source = "github"
                 await asyncio.to_thread(_remove_tree, source_root)
                 if not startup:
+                    if component == "resource":
+                        await _webui_disk(_check_resource_access)
                     cloned = await _clone(component, ref, source_root, "github")
             if cloned is not None:
                 _update_job(job_id, effective_source=effective_source)
@@ -2114,6 +2182,8 @@ async def _prepare_job(job_id: str) -> None:
             root = cloned
         else:
             archive = stage / "package.zip"
+            if component == "resource":
+                await _webui_disk(_check_resource_access)
             _update_job(job_id, state="preparing", phase="downloading", ref=ref)
             logger.info("开始下载更新包 component=%s ref=%s", component, ref)
             checksum = await _download_archive(component, ref, archive)
@@ -2174,7 +2244,6 @@ async def _prepare_job(job_id: str) -> None:
 
         fallback_reason: str | None = None
         if component == "resource":
-            _update_job(job_id, state="applying", progress=82)
             try:
                 async with runtime_mutation_coordinator.operation(
                     "resource_update",
@@ -2182,6 +2251,8 @@ async def _prepare_job(job_id: str) -> None:
                     owner="webui.update",
                     phase="hot_apply",
                 ):
+                    await _webui_disk(_check_resource_access)
+                    _update_job(job_id, state="applying", progress=82)
                     result = await _apply_resource_update_hot(job_id, root)
             except ResourceHotSwapUnavailable as error:
                 if job.get("startup_resource"):
@@ -2215,7 +2286,8 @@ async def _prepare_job(job_id: str) -> None:
             pending["package_digest"] = await _webui_disk(
                 _installed_package_digest, root
             )
-        _write_json(_PENDING_FILE, pending)
+        with _resource_window() if component == "resource" else nullcontext():
+            _write_json(_PENDING_FILE, pending)
         launcher_managed = bool(os.getenv("ZHENXUN_LAUNCHER_PID"))
         _update_job(
             job_id,
@@ -2235,6 +2307,17 @@ async def _prepare_job(job_id: str) -> None:
         await _webui_disk(_remove_tree, stage)
         raise
     except Exception as exc:
+        if component == "resource" and (
+            isinstance(exc, _ResourcePaused)
+            or (
+                isinstance(exc, RuntimeMutationBusyError)
+                and str(exc) in _RESOURCE_TRANSIENT_BLOCKS
+                and read_job(job_id)["state"] == "staged"
+            )
+        ):
+            _update_job(job_id, state="cancelled", error=str(exc), next_retry_at=None)
+            await asyncio.to_thread(_remove_tree, stage)
+            return
         code = (
             str(exc)
             if isinstance(exc, UpdateServiceError | ResourceInstallError)
@@ -2286,6 +2369,7 @@ async def create_update_job(
             previous = resource_startup_status()
             if previous and previous["state"] in {"applying", "recovery_required"}:
                 raise UpdateServiceError("resource_recovery_required")
+            await _webui_disk(_check_resource_access)
         requested_source, requested_method = source, method
         if source == "aliyun" and not aliyun_mirrored(component):
             source = "github"
@@ -2339,9 +2423,12 @@ async def create_update_job(
             "created_at": _now_iso(),
             "updated_at": _now_iso(),
         }
-        _write_json(_job_path(job_id), job)
-        if job["startup_resource"]:
-            _write_json(_JOBS_ROOT.parent / "resource-startup.json", {"job_id": job_id})
+        with _resource_window() if component == "resource" else nullcontext():
+            _write_json(_job_path(job_id), job)
+            if job["startup_resource"]:
+                _write_json(
+                    _JOBS_ROOT.parent / "resource-startup.json", {"job_id": job_id}
+                )
         _ACTIVE_TASK = lifecycle_kernel.spawn_task(
             "management:resource-update"
             if job["startup_resource"]

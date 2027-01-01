@@ -10,13 +10,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import time
 import zipfile
 
 from . import policy
 from . import progress as activity
 from . import state as tasks
-from .paths import io_path
+from .paths import io_path, is_link
 
 STATE_DIR = tasks.ROOT
 REQUEST = tasks.REQUEST
@@ -76,6 +77,23 @@ Restart = Callable[[], Awaitable[tuple[bool, str]]]
 class RestoreError(RuntimeError):
     """恢复或切换数据库失败"""
 
+    details: dict | None = None
+
+
+class RecoveryBlocked(RestoreError):
+    """只携带可公开的回滚阻断原因，不把本地异常作为响应。"""
+
+    def __init__(self, reason: str, message: str, files=()):
+        super().__init__(message)
+        self.details = {"reason": reason}
+        if files:
+            self.details["blocked_count"] = len(files)
+            self.details["files"] = sorted(
+                name
+                for name in files
+                if name in tasks.STARTUP_CONFIGS or name == ".env.dev"
+            )
+
 
 def _load() -> dict | None:
     return tasks.load()
@@ -120,18 +138,31 @@ def status(operation_id: str | None = None) -> dict:
 
     try:
         request = tasks.load(operation_id)
-    except (OSError, RuntimeError) as error:
-        return {"state": "recovery_required", "error": _message(error)}
+    except (OSError, RuntimeError):
+        return {
+            "state": "recovery_required",
+            "error": "无法读取迁移记录，请保留现场并在本机检查任务文件。",
+        }
     if request is None:
         return {"state": "idle"}
-    report = request.get("dependencies") or {}
+    report = request.get("dependencies")
     remaining = _supplement_items(request)
     engine = (request.get("target_identity") or {}).get("engine")
-    if report.get("revision"):
-        request["dependencies"] = {
+    if report and report.get("revision"):
+        try:
+            layer = restore_deps.layer_status(report["revision"], request=request)
+        except (OSError, tasks.AtomicJsonRecordError):
+            layer = {"state": "unknown"}
+        report = {**report, "layer": layer}
+    if report and report.get("skip_reasons"):
+        report = {
             **report,
-            "layer": restore_deps.layer_status(report["revision"]),
+            "skip_reasons": {
+                name: restore_deps.public_diagnostic(reason)
+                for name, reason in report["skip_reasons"].items()
+            },
         }
+    verification = restore_deps.verification_failure(request)
     return {
         **{
             key: value
@@ -147,7 +178,6 @@ def status(operation_id: str | None = None) -> dict:
                 "categories",
                 "created_at",
                 "updated_at",
-                "dependencies",
                 "report",
                 "unrestorable_files",
                 "omissions",
@@ -157,19 +187,13 @@ def status(operation_id: str | None = None) -> dict:
                 "file_counts",
                 "selected_count",
                 "source_skipped_files",
-                "error",
                 "error_code",
-                "error_detail",
-                "rollback_error",
-                "cleanup_error",
                 "verification_confirmed",
                 "rollback_confirmed",
                 "commit_decision",
                 "cancel_requested",
                 "rollback_components",
                 "recovery_archive",
-                "recovery_notice",
-                "recovery_reason",
                 "preparation",
                 "original_modified",
                 "restart_info",
@@ -183,6 +207,20 @@ def status(operation_id: str | None = None) -> dict:
                 "target_mutation_state",
             }
         },
+        **({"dependencies": report} if "dependencies" in request else {}),
+        **{
+            key: restore_deps.public_diagnostic(request[key])
+            for key in (
+                "error",
+                "error_detail",
+                "cleanup_error",
+                "recovery_notice",
+                "rollback_error",
+                "recovery_reason",
+            )
+            if isinstance(request.get(key), str) and request[key]
+        },
+        **({"verification_failure": verification} if verification else {}),
         "historical_result": request.get("record_version") != 2,
         "supplement_of": (request.get("supplement") or {}).get("parent"),
         "remaining": remaining,
@@ -1041,10 +1079,12 @@ def _write_files(request: dict, root: Path, files: tasks.Files) -> None:
         return
     if "plugins" in request["categories"]:
         saved = json.loads((package / backup.DEPENDENCIES).read_text("utf-8"))
-        receipts = read_json_locked(root / RECEIPT_FILE, {}, strict=True)
-        candidate = staged / "receipts.json"
-        write_json_locked(candidate, {**receipts, **saved["store_receipts"]})
-        files.write(RECEIPT_FILE.as_posix(), candidate)
+        # 手动放入的插件可能没有商店收据，空集合不产生待写入文件。
+        if incoming := saved.get("store_receipts"):
+            receipts = read_json_locked(root / RECEIPT_FILE, {}, strict=True)
+            candidate = staged / "receipts.json"
+            write_json_locked(candidate, {**receipts, **incoming})
+            files.write(RECEIPT_FILE.as_posix(), candidate)
     environment = _environment_file(root)
     candidate = staged / "environment"
     target = root / environment
@@ -1271,6 +1311,7 @@ def bind_worker(startup_id: str) -> None:
 
 
 _gate_cache: tuple | None = None
+_gate_task: Path | None = None
 _gate_blocked = False
 _gate_checked = 0.0
 
@@ -1301,14 +1342,17 @@ def business_blocked(max_age: float = 0.0) -> bool:
     返回:
         bool: 是否阻止业务处理，任务记录无法读取时为 True
     """
-    global _gate_cache, _gate_blocked, _gate_checked
+    global _gate_cache, _gate_task, _gate_blocked, _gate_checked
 
     now = time.monotonic()
     if max_age and _gate_cache is not None and now - _gate_checked < max_age:
         return _gate_blocked
     try:
         signature = []
-        for path in (tasks.REQUEST, tasks.mutation.OWNER_FILE):
+        # 索引可能落后于主记录；只在有活动任务时额外检查主文件。
+        for path in (tasks.REQUEST, tasks.mutation.OWNER_FILE, _gate_task):
+            if path is None:
+                continue
             try:
                 info = path.stat()
                 signature.append(
@@ -1319,6 +1363,13 @@ def business_blocked(max_age: float = 0.0) -> bool:
         key = tuple(signature)
         if _gate_cache != key:
             request = _load()
+            _gate_task = (
+                tasks.task_path(request["operation_id"]) / "request.json"
+                if request
+                and request.get("record_version") == 2
+                and request["state"] in RUNNING
+                else None
+            )
             _gate_blocked = bool(
                 request and request["state"] in RUNNING - {"preparing"}
             )
@@ -1376,6 +1427,61 @@ def _recovery_task() -> dict:
     return request
 
 
+def _environment_completion_evidence(
+    request: dict, files: tasks.Files, entry: dict, current: str
+) -> str:
+    """只认可由本任务最终环境文件和当前模板精确重现的启动补项。"""
+    from io import StringIO
+
+    from zhenxun.configs.environment import complete_environment
+
+    name = ".env.dev"
+    prepared = request.get("prepared_target_files") or {}
+    target = files.root / name
+    template = files.root / ".env.example"
+    staged = files.directory / "staged/environment"
+    backup = files.directory / "files" / name
+    invalid = RecoveryBlocked(
+        "environment_changed",
+        "无法证明环境文件仅由启动补项产生变化。请保留当前文件，人工核对原备份、暂存文件和模板。",
+        [name],
+    )
+    if (
+        not entry["before"]
+        or prepared.get(name) != entry["before"]
+        or "planned" in entry
+        or _environment_file(files.root) != name
+        or any(
+            not path.is_file()
+            or is_link(path)
+            or path.resolve() != path
+            or path.stat().st_nlink != 1
+            for path in (target, template, staged, backup)
+        )
+    ):
+        raise invalid
+    # review_rollback 已校验原备份；另核对 DB_URL 写入后的最终暂存内容。
+    source = staged.read_bytes()
+    if sha256(source).hexdigest() != entry["after"]:
+        raise invalid
+    example = template.read_bytes()
+    try:
+        result, added = complete_environment(
+            StringIO(source.decode("utf-8"), newline=None).read(),
+            StringIO(example.decode("utf-8"), newline=None).read(),
+        )
+    except ValueError as error:
+        raise invalid from error
+    expected = result.replace("\n", os.linesep).encode("utf-8")
+    if (
+        not added
+        or sha256(expected).hexdigest() != current
+        or target.read_bytes() != expected
+    ):
+        raise invalid
+    return sha256(example).hexdigest()
+
+
 def _review_recovery(request: dict) -> tuple[tasks.Files, dict, str]:
     """共用只读核验；确认绑定任务、文件日志、冲突内容和数据库回滚点。"""
     from zhenxun.services.nonebot_store import storage
@@ -1390,30 +1496,45 @@ def _review_recovery(request: dict) -> tuple[tasks.Files, dict, str]:
         or request.get("report")
         or request.get("target_rollback")
         or request.get("target_native_backup")
-        or storage.pending_transaction()
         or owner.get("kind") != "restore"
         or owner.get("operation_id") != request["operation_id"]
-        or components.get("files") != "pending"
-        or not str(request.get("rollback_error")).startswith(
-            "migration_file_rollback_target_changed:"
-        )
-        or any(
-            components.get(k) not in {"confirmed", "not_applicable"}
-            for k in ("dependencies", "orm")
-        )
         or (
             request.get("import_started")
             and not request.get("import_rollback_confirmed")
         )
     ):
-        raise RestoreError("本任务并非已确认导入回退的文件冲突，请保留现场人工核验")
+        raise RecoveryBlocked(
+            "recovery_ineligible",
+            "本任务并非已确认导入回退的文件冲突，请保留现场人工核验。",
+        )
+    if storage.pending_transaction() or any(
+        components.get(k) not in {"confirmed", "not_applicable"}
+        for k in ("dependencies", "orm")
+    ):
+        raise RecoveryBlocked(
+            "dependency_unsettled",
+            "依赖或插件数据库回退尚未确认，请先核对关联事务，勿重复导入。",
+        )
+    previous = str(request.get("rollback_error") or "")
+    if components.get("files") != "pending" or not previous.startswith(
+        "migration_file_rollback_target_changed:"
+    ):
+        raise _recovery_failure(RuntimeError(previous))
     _require_settled_dependency(request)
     _, rollback = _paths(request)
     files = tasks.Files(tasks.mutation.INSTANCE_ROOT, rollback)
-    journal, conflicts = files.review_rollback()
+    try:
+        journal, conflicts = files.review_rollback()
+    except (OSError, KeyError, TypeError, tasks.AtomicJsonRecordError) as error:
+        raise RecoveryBlocked(
+            "journal_unavailable",
+            "文件日志或相关材料无法读取，请保留任务目录并人工核对。",
+        ) from error
     original = request["rollback_error"].split(":", 1)[1]
     if original not in journal["files"]:
-        raise RestoreError("文件冲突与回滚日志不一致")
+        raise RecoveryBlocked(
+            "journal_mismatch", "文件冲突与回滚日志不一致，请人工核对任务目录。"
+        )
     snapshot = None
     if request.get("schema_started") or request.get("import_started"):
         snapshot = request.get("target_sqlite_snapshot")
@@ -1432,15 +1553,6 @@ def _review_recovery(request: dict) -> tuple[tasks.Files, dict, str]:
             backup_root=rollback,
             check_only=True,
         )
-    if any(
-        not digest
-        or path not in tasks.STARTUP_CONFIGS
-        or files.target(path) != files.root / path
-        for path, digest in conflicts.items()
-    ):
-        raise RestoreError(
-            "存在不能自动处理的文件冲突，请人工核对：" + "、".join(conflicts)
-        )
     evidence = [
         request["operation_id"],
         journal,
@@ -1450,20 +1562,74 @@ def _review_recovery(request: dict) -> tuple[tasks.Files, dict, str]:
         request.get("rollback_error"),
         request.get("rollback_components"),
     ]
+    blocked = [
+        path
+        for path, current in conflicts.items()
+        if not current
+        or files.target(path) != files.root / path
+        or path not in tasks.STARTUP_CONFIGS | {".env.dev"}
+    ]
+    if blocked:
+        raise RecoveryBlocked(
+            "file_conflict",
+            "存在非配置文件冲突、目标缺失或路径变化，请在本机人工核对，不能自动覆盖。",
+            blocked,
+        )
+    if ".env.dev" in conflicts:
+        evidence.append(
+            _environment_completion_evidence(
+                request, files, journal["files"][".env.dev"], conflicts[".env.dev"]
+            )
+        )
     digest = sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     return files, conflicts, digest
 
 
-def _recovery_failure(error: Exception) -> str:
+def _recovery_failure(error: Exception) -> RecoveryBlocked:
     """管理面只返回可操作的提示，不传递本地路径、连接串和异常原文。"""
-    reason = str(error).split(":", 1)[0]
-    if reason.startswith("migration_sqlite_") or reason.startswith("目标 SQLite"):
-        return "SQLite 回滚点缺失、身份不符或数据已变化，请保留数据库和快照人工核对。"
-    if reason.startswith(("migration_file_", "存在不能自动处理的文件冲突")):
-        return "文件日志、原文件备份或非配置文件存在异常，不能自动覆盖，请人工核对。"
+    if isinstance(error, RecoveryBlocked):
+        return error
+    reason, _, path = str(error).partition(":")
+    if reason.startswith(("migration_sqlite_", "目标 SQLite")) or isinstance(
+        error, sqlite3.Error
+    ):
+        return RecoveryBlocked(
+            "sqlite_checkpoint",
+            "SQLite 回滚点缺失、身份不符或数据已变化，请保留数据库和快照人工核对。",
+        )
+    if reason == "migration_file_rollback_backup_changed":
+        return RecoveryBlocked(
+            "backup_changed",
+            "原文件备份缺失或校验不符，请保留现有文件并人工核对备份。",
+            [path],
+        )
+    if reason.startswith("migration_file_journal_"):
+        return RecoveryBlocked(
+            "journal_unavailable", "文件日志缺失或损坏，请保留任务目录并人工核对。"
+        )
+    if reason == "migration_dependency_rollback_unconfirmed":
+        return RecoveryBlocked(
+            "dependency_unsettled", "找不到本任务对应的依赖回退凭据，请核对关联事务。"
+        )
+    if reason in {"migration_file_archive_path_changed", "冲突配置另存校验失败"}:
+        return RecoveryBlocked(
+            "archive_failed",
+            "冲突配置另存未通过校验，未继续回滚。请核对目录权限和剩余空间。",
+        )
+    if reason.startswith("migration_file_"):
+        return RecoveryBlocked(
+            "file_conflict",
+            "文件或路径已变化，请保留现场并人工核对。",
+            [path] if path else [],
+        )
     if reason in {"migration_record_changed", "没有待处理的迁移回滚任务"}:
-        return "任务或文件已变化，请刷新后重新检查。"
-    return "无法确认回滚条件，请保留任务目录和原备份，人工核对导入、依赖和文件记录。"
+        return RecoveryBlocked(
+            "evidence_changed", "任务或文件已变化，请刷新后重新检查。"
+        )
+    return RecoveryBlocked(
+        "unknown",
+        "无法确认回滚条件，请保留任务目录和原备份，人工核对导入、依赖和文件记录。",
+    )
 
 
 def review_recovery() -> dict:
@@ -1483,8 +1649,10 @@ def review_recovery() -> dict:
             ),
             "managed": bool(os.environ.get("ZHENXUN_LAUNCHER_PID")),
         }
+    except RecoveryBlocked:
+        raise
     except Exception as error:
-        raise RestoreError(_recovery_failure(error)) from error
+        raise _recovery_failure(error) from error
 
 
 async def request_recovery(operation_id: str, revision: int, digest: str) -> None:
@@ -1508,8 +1676,20 @@ async def request_recovery(operation_id: str, revision: int, digest: str) -> Non
             recovery_notice=None,
             restart_info=None,
         )
+    except RecoveryBlocked:
+        raise
     except Exception as error:
-        raise RestoreError(_recovery_failure(error)) from error
+        if str(error) == "migration_record_not_saved":
+            raise RecoveryBlocked(
+                "confirmation_not_saved",
+                "未能保存回滚确认，未请求重启。请检查任务目录权限和剩余空间后重新核验。",
+            ) from error
+        if str(error) == "migration_record_visibility_unknown":
+            raise RecoveryBlocked(
+                "confirmation_unknown",
+                "回滚确认已写入主记录，但无法核对当前状态。请先刷新，勿重复提交或自行重启。",
+            ) from error
+        raise _recovery_failure(error) from error
     accepted = False
     try:
         accepted, _ = await _restart()
@@ -1517,7 +1697,13 @@ async def request_recovery(operation_id: str, revision: int, digest: str) -> Non
         raise RestoreError("重启调度失败，请检查启动器后重试。") from error
     finally:
         if not accepted:
-            _save(request, recovery_confirmation=None)
+            try:
+                _save(request, recovery_confirmation=None)
+            except (OSError, RuntimeError) as error:
+                raise RecoveryBlocked(
+                    "confirmation_unknown",
+                    "重启未确认，无法核对回滚意向是否已撤销。请先刷新，勿重复提交或自行重启。",
+                ) from error
     if not accepted:
         raise RestoreError("重启未受理，请检查启动器后重试。")
 
@@ -1535,16 +1721,49 @@ def _consume_recovery(request: dict) -> None:
     except Exception as error:
         if request["state"] != "recovery_required":
             raise
-        _save(request, recovery_notice=_recovery_failure(error))
+        _save(request, recovery_notice=str(_recovery_failure(error)))
 
 
 def recover_restore(*, apply: bool, archive_config: bool) -> str:
     """在本机独占实例锁时核验并重试中断的文件回滚，默认不变更任务。"""
+    from .restore_deps import public_diagnostic, verification_failure
+
     request = _recovery_task()
-    files, conflicts, _ = _review_recovery(request)
+    start_error = {
+        "worker": "Bot 进程未通过启动健康检查",
+        "plugin": "插件未通过启动验证",
+        "unknown": "启动验证未通过，具体原因待核验",
+    }
+    cause = start_error.get(verification_failure(request)) or public_diagnostic(
+        request.get("error") or request.get("error_code") or "原因待核验"
+    )
+    summary = f"原任务：{cause}\n"
+    components = request.get("rollback_components") or {}
+    confirmed = [
+        label
+        for key, label in (
+            ("dependencies", "依赖候选"),
+            ("orm", "插件 ORM"),
+            ("files", "文件"),
+            ("target_database", "目标数据库"),
+        )
+        if components.get(key) == "confirmed"
+    ]
+    if confirmed:
+        summary += "回退已确认：" + "、".join(confirmed) + "\n"
+    try:
+        files, conflicts, _ = _review_recovery(request)
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+        reason = _recovery_failure(error)
+        code = str(error).partition(":")[0]
+        prefix = (
+            f"{code}：" if code.startswith("migration_") and code.isidentifier() else ""
+        )
+        raise RestoreError(summary + prefix + str(reason)) from error
     if not apply:
         return (
-            "仅检查，未执行回滚。冲突文件："
+            summary
+            + "仅检查，未执行回滚。冲突文件："
             + ("、".join(conflicts) or "无")
             + "。确认回滚请加 --apply；"
             "若需先另存冲突配置再回滚，请同时加 --archive-config。"
@@ -1570,11 +1789,20 @@ def _apply_recovery(request: dict, files: tasks.Files, conflicts: dict) -> str:
         directory = tasks.task_path(request["operation_id"]) / (
             "conflicts-" + str(request["revision"])
         )
-        directory.mkdir(mode=0o700)
+        destination = io_path(directory)
+        if destination.parent.resolve() != destination.parent:
+            raise RestoreError("migration_file_archive_path_changed")
+        destination.mkdir(mode=0o700)
         for relative, digest in conflicts.items():
-            saved = directory / Path(relative).name
-            shutil.copyfile(files.target(relative), saved)
-            if files.digest(saved) != digest:
+            saved = destination / Path(relative).name
+            source = files.target(relative)
+            if source != files.root / relative or is_link(source):
+                raise RestoreError("migration_file_rollback_target_changed:" + relative)
+            with source.open("rb") as stream, saved.open("xb") as output:
+                shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
+            if files.digest(saved) != digest or files.digest(source) != digest:
                 raise RestoreError("冲突配置另存校验失败")
             archived[relative] = digest
         message = f"冲突配置已另存至 {directory}，请妥善保管。"

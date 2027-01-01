@@ -28,6 +28,7 @@ from zhenxun.configs.utils import PluginExtraData, RegisterConfig
 from zhenxun.models.group_console import GroupConsole
 from zhenxun.services import group_settings_service
 from zhenxun.services.log import logger
+from zhenxun.services.runtime_mutation import RuntimeMutationBusyError
 from zhenxun.services.tags import tag_manager
 from zhenxun.utils.enum import PluginType
 from zhenxun.utils.message import MessageUtils
@@ -593,7 +594,7 @@ async def handle_set(
                 f"插件 '{plugin_name_str}' 没有可配置的全局项。"
             ).finish()
 
-        changes_made = False
+        changes = {}
         success_messages = []
         for key, value_str in settings.result.items():
             config_model = config_group.configs.get(key.upper())
@@ -622,12 +623,13 @@ async def handle_set(
                     ).send()
                     continue
 
-            Config.set_config(plugin_name_str, key.upper(), converted_value)
+            changes[key.upper()] = converted_value
             success_messages.append(f"  - 配置项 '{key}' 已设置为: `{converted_value}`")
-            changes_made = True
-
-        if changes_made:
-            Config.save(save_simple_data=True)
+        if changes:
+            try:
+                Config.update_configs(plugin_name_str, changes)
+            except RuntimeMutationBusyError:
+                await pconf_cmd.finish("配置暂不可写，请核对迁移任务后重试。")
             response_msg = (
                 f"✅ 插件 '{plugin_name_str}' 的全局配置已更新:\n"
                 + "\n".join(success_messages)

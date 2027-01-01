@@ -75,19 +75,15 @@ async def update_character_settings(payload: SettingsPayload) -> Result:
     unknown = set(payload.sources) - set(SOURCES)
     if unknown:
         raise HTTPException(422, detail=f"未知的识别来源：{'、'.join(sorted(unknown))}")
-    Config.set_config(MODULE, "CHARACTER_RECOGNITION", payload.tier)
-    Config.set_config(MODULE, "CHARACTER_MIN_SCORE", payload.min_score)
-    Config.set_config(
-        MODULE,
-        "CHARACTER_SOURCES",
-        {k: v.model_dump() for k, v in payload.sources.items()},
-    )
+    changes = {
+        "CHARACTER_RECOGNITION": payload.tier,
+        "CHARACTER_MIN_SCORE": payload.min_score,
+        "CHARACTER_SOURCES": {k: v.model_dump() for k, v in payload.sources.items()},
+        "HF_ENDPOINT": payload.hf_endpoint.rstrip("/"),
+    }
     if payload.saucenao_key is not None:
-        Config.set_config(
-            MODULE, "CHARACTER_SAUCENAO_KEY", payload.saucenao_key.strip()
-        )
-    Config.set_config(MODULE, "HF_ENDPOINT", payload.hf_endpoint.rstrip("/"))
-    Config.save(save_simple_data=True)
+        changes["CHARACTER_SAUCENAO_KEY"] = payload.saucenao_key.strip()
+    Config.update_configs(MODULE, changes)
     logger.info(f"WebUI 修改了角色识别设置: 档位={payload.tier}", "WebUi")
     return Result.ok(_status(), info="角色识别设置已保存。")
 

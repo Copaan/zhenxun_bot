@@ -241,8 +241,9 @@ async def history_status():
 
 @router.put("/policy")
 async def save_policy(policy: Retention):
-    Config.set_config("chat_history", "RETENTION_DAYS", policy.rows)
-    Config.set_config("chat_history", "SEGMENT_DAYS", policy.segments, auto_save=True)
+    Config.update_configs(
+        "chat_history", {"RETENTION_DAYS": policy.rows, "SEGMENT_DAYS": policy.segments}
+    )
     return Result.ok(_policy())
 
 

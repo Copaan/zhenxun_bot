@@ -233,13 +233,14 @@ class Proactive:
 
     @classmethod
     def upgrade_config(cls) -> None:
-        """旧版用 PROACTIVE_ENABLED 开关主动插话，关闭过的改为 PROACTIVE_MODE=off
-        后删除旧配置项"""
-        if Config.get_config(MODULE, "PROACTIVE_ENABLED") is None:
+        """在声明注册前转换旧开关，交给本轮配置重建统一落盘。"""
+        enabled = Config.stored_value(MODULE, "PROACTIVE_ENABLED")
+        if enabled is None:
             return
-        if Config.get_config(MODULE, "PROACTIVE_ENABLED") is False:
-            Config.set_config(MODULE, "PROACTIVE_MODE", "off", auto_save=True)
-        Config.remove_groups(set(), {MODULE: {"PROACTIVE_ENABLED"}})
+        Config.discard_groups(set(), {MODULE: {"PROACTIVE_ENABLED"}})
+        if enabled is False and Config.stored_value(MODULE, "PROACTIVE_MODE") is None:
+            Config.get(MODULE)
+            Config.set_config(MODULE, "PROACTIVE_MODE", "off")
         logger.info("主动插话开关已改为插话模式", MODULE)
 
     @classmethod

@@ -1489,6 +1489,10 @@ class PluginHost:
             self._sync_again = False
             await asyncio.sleep(_PARK_DELAY)
             try:
+                if not await runtime_mutation_coordinator.wait_for_maintenance_end():
+                    return
+                # 等待期间的请求由这次读取覆盖；读取开始后的变更再同步一次。
+                self._sync_again = False
                 await self.sync_disabled()
             except Exception as error:
                 busy = isinstance(error, RuntimeMutationBusyError)
@@ -1498,7 +1502,7 @@ class PluginHost:
                 }:
                     return
                 if busy and waited < 60:
-                    # 恢复或其他变更收尾期间稍后再试
+                    # 等待结束与实际准入之间仍可能发生短暂竞争。
                     waited += 1
                     self._sync_again = True
                     await asyncio.sleep(5)

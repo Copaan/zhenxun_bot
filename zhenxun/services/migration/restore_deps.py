@@ -56,16 +56,74 @@ def describe(details) -> str:
     return "、".join(parts)
 
 
-def layer_status(revision: str) -> dict:
-    """恢复写入的依赖层事务的结果
+def public_diagnostic(value: str) -> str:
+    """展示已记录的业务说明，过滤本机路径、连接配置和凭证。"""
+    from zhenxun.services.nonebot_store.dependencies import safe_process_error
+
+    text = safe_process_error(str(value))
+    if re.search(
+        r"(?i)://|[a-z]:[\\/]|\\\\|(?:^|[\s:：'\"(])/|"
+        r"\b(?:db_url|api[_-]?key|passwd|cookie|dsn)\s*[:=]|[a-f0-9]{64}",
+        text,
+    ):
+        return "含敏感信息，详情请在本机核对"
+    return text
+
+
+def verification_failure(request: dict) -> str | None:
+    """只有父任务确实在启动验证失败时，才解释启动器记录的失败项。"""
+    if request.get("error") != "migration_worker_verification_failed":
+        return None
+    failures = [
+        item
+        for item in request.get("verification_failures") or []
+        if isinstance(item, dict)
+    ]
+    if any(item.get("code") == "worker_health_check_failed" for item in failures):
+        return "worker"
+    return "plugin" if failures else "unknown"
+
+
+def _failure_kind(transaction: dict, request: dict) -> str | None:
+    """区分依赖自身失败与父任务中止后撤销候选，不用 failed 反推安装失败。"""
+    code = transaction.get("error_code") or ""
+    if code == "worker_startup_failed":
+        return "worker"
+    if code in {
+        "dependency_recovery_unconfirmed",
+        "dependency_rollback_receipt_missing",
+    }:
+        return "unknown"
+    if code in {
+        "database_migration_failed",
+        "external_database_manual_migration_required",
+    }:
+        return "orm"
+    if code == "plugin_startup_verification_failed":
+        # 旧回滚流程即使没有插件失败，也会填入一个只有通用码的占位项。
+        if any(
+            item.get("module_name")
+            or item.get("store_key")
+            or item.get("code") not in {None, code}
+            for item in transaction.get("failure_reasons") or []
+            if isinstance(item, dict)
+        ):
+            return "plugin"
+        return verification_failure(request)
+    if code.startswith("dependency_") or code.endswith("_dependency_conflict"):
+        return "dependency"
+    return "unknown" if code or transaction.get("error") else None
+
+
+def layer_status(revision: str, *, request: dict | None = None) -> dict:
+    """读取依赖层结果，恢复视图区分原始失败类型和候选回退结果。
 
     参数:
         revision: 事务修订号
+        request: 需要核验归属的父任务
 
     返回:
-        dict: state 为 pending / done / failed / unknown（事务已被后续操作替换），
-            失败时带 error_code 与 detail，启动验证失败时 detail 列出导致失败的问题；
-            完成但有插件加载失败等告警时带 warnings
+        dict: 仅在父任务视图中细分 rolled_back 和 unconfirmed，保留原错误码。
     """
     from zhenxun.services.nonebot_store.storage import (
         is_settled,
@@ -73,33 +131,64 @@ def layer_status(revision: str) -> dict:
         settled_transactions,
     )
 
+    def matches(item):
+        return item.get("revision") == revision and (
+            request is None
+            or (
+                bool(request.get("operation_id"))
+                and item.get("parent_operation_id") == request["operation_id"]
+            )
+        )
+
     transaction = pending_transaction()
-    if not transaction or transaction.get("revision") != revision:
+    archived = not transaction or not matches(transaction)
+    if archived:
         transaction = next(
-            (item for item in settled_transactions() if item["revision"] == revision),
+            (item for item in settled_transactions() if matches(item)),
             None,
         )
-        if transaction is None:
-            return {"state": "unknown"}
-    elif transaction.get("state") != "failed" and not is_settled(transaction):
-        return {"state": "pending"}
-    if transaction.get("state") == "failed" or transaction.get("rollback_confirmed"):
+    if not transaction:
+        return {"state": "unknown"}
+    state = transaction.get("state")
+    settled = archived or is_settled(transaction)
+    if state in {
+        "failed",
+        "recovery_required",
+        "migration_blocked",
+        "rolling_back",
+    } or transaction.get("rollback_confirmed"):
         modules = [
             str(item.get("module_name") or item.get("store_key"))
             for item in transaction.get("failure_reasons") or []
             if isinstance(item, dict)
             and (item.get("module_name") or item.get("store_key"))
         ]
-        return {
+        detail = describe(transaction.get("error_details")) or transaction.get("error")
+        detail = detail or (f"加载失败的插件：{'、'.join(modules)}" if modules else "")
+        result = {
             "state": "failed",
-            "error_code": transaction.get("error_code")
-            or "nonebot_plugin_apply_failed",
-            "detail": describe(transaction.get("error_details"))
-            or transaction.get("error")
-            or (f"加载失败的插件：{'、'.join(modules)}" if modules else ""),
+            "error_code": transaction.get("error_code"),
+            "detail": public_diagnostic(detail),
         }
+        if request is not None:
+            rollback = (request.get("rollback_components") or {}).get("dependencies")
+            confirmed = (
+                settled
+                and transaction.get("rollback_confirmed")
+                and rollback not in {"pending", "unconfirmed"}
+            )
+            result["state"] = "rolled_back" if confirmed else "unconfirmed"
+            result["failure_kind"] = _failure_kind(transaction, request)
+        return result
+    if not settled:
+        return {"state": "pending"}
+    if not transaction.get("verification_confirmed"):
+        return {"state": "unknown"}
     warnings = transaction.get("warnings")
-    return {"state": "done", **({"warnings": warnings} if warnings else {})}
+    return {
+        "state": "done",
+        **({"warnings": [public_diagnostic(w) for w in warnings]} if warnings else {}),
+    }
 
 
 def _roots(saved: dict) -> dict[str, dict]:
