@@ -364,7 +364,10 @@ class _Turn:
             if flight.get("input_id"):
                 changes["accepted_input"] = flight["input_id"]
             if sdk_route is not None:
-                changes.update(created=True, sdk_route=sdk_route)
+                # 接入已有会话也会记录线路，只有 SDK 确认接收后才有提交凭据。
+                changes.update(
+                    created=True, sdk_route=sdk_route, sdk_route_submitted=True
+                )
                 if self.binding.get("sdk_isolated"):
                     changes.update(sdk_scope=self.context.run.run_id, sdk_isolated=None)
         if self.binding.get("pending_recovery"):
@@ -1858,7 +1861,9 @@ class DshRuntime:
             if data.get("policyKey") == "zhenxun-run-budget" or (
                 kind == "llm/retry-started" and turn.retries_used
             ):
-                progress.update(scope="run", retry=data.get("retry"), max_retries=4)
+                # 存档中的序号按步骤重新计数，控制台展示整轮预算。
+                used = turn.retries_used + int(kind == "llm/retry")
+                progress.update(scope="run", retry=min(used, 4), max_retries=4)
             if callback:
                 callback(
                     {"type": "retry", "run_id": turn.context.run.run_id, **progress}

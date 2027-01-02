@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from ..reply_status import ReplyStatus
+from zhenxun.services.ai.run.reply_status import ReplyStatus
 
 
 class BotConnectLogInfo(BaseModel):

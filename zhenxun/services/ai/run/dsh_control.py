@@ -717,7 +717,11 @@ class DshControl:
                     return f"当前思考等级：{effort or '默认（未单独指定）'}"
                 if isinstance(raw_model, dict):
                     model_id = raw_model.get("model") or "未知"
-                    provider = raw_model.get("provider")
+                    provider = (
+                        None
+                        if settings.transport == "sdk"
+                        else raw_model.get("provider")
+                    )
                     effort = raw_model.get("reasoningEffort")
                     label = f"{provider}/{model_id}" if provider else str(model_id)
                     if effort:

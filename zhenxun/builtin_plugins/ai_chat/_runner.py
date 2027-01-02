@@ -316,6 +316,23 @@ async def dsh_mode(context: RunContext, persona: AIPersona | None) -> str:
     )
 
 
+async def dsh_entry_status(context, persona, *, hint: bool) -> str:
+    """按实际入口授权说明工具范围，不把宿主就绪等同于授予权限。"""
+    try:
+        mode = await dsh_mode(context, persona)
+    except LLMException as error:
+        return f"当前入口：共享 Agent（受限） · {error}"
+    if mode == "agent":
+        return (
+            "当前入口：DSH（agent）共享 Agent · 可请求文件和终端工具，"
+            "实际执行受权限和环境限制。"
+        )
+    text = "当前入口：DSH（chat）普通聊天 · 不提供原生文件和终端工具。"
+    if hint:
+        text += "发送 /ai agent on 可接入实例共享对话。"
+    return text
+
+
 async def select_dsh_session(context: RunContext, persona: AIPersona | None) -> dict:
     """在排队前取得当前对话的 DSH 绑定，没有时预留新的远端会话
 
@@ -1041,7 +1058,7 @@ def _dsh_model_label(model: Any) -> str:
             return f"{name}（{effort}）" if effort else str(name)
     elif isinstance(model, str) and model:
         return model
-    return "默认"
+    return "模型未读取"
 
 
 async def dsh_command(context, argument: str) -> str:
@@ -1072,16 +1089,44 @@ async def dsh_command(context, argument: str) -> str:
     if mode == "agent":
         await require_admin(context)
     if action in {"", "status"}:
+        from zhenxun.services.ai.run.reply_status import inspect_reply
+
+        persona = None
+        if mode == "agent":
+            from ._sessions import Conversations
+
+            persona = await Conversations.persona(
+                context.state["_conversation"],
+                context.get_group_id(),
+                context.get_user_id(),
+            )
         state = await DshRuntime.status(settings)
-        backend = "DSH 独立 SDK" if state.get("transport") == "sdk" else "DSH 桌面端"
+        reply = inspect_reply(settings, state)
+        backend = "DSH 独立 SDK" if reply.transport == "sdk" else "DSH 桌面端"
+        labels = {
+            "ready": "已就绪",
+            "pending": "待生效",
+            "on_demand": "按需启动",
+            "blocked": "未就绪",
+            "configured": "已配置",
+            "unknown": "待确认",
+        }
+        connection = {True: "已连接", False: "未连接", None: "待确认"}
         lines = [
             f"后端：{backend}",
-            f"连接：{'已连接' if state.get('connected') else '未连接'}",
+            await dsh_entry_status(context, persona, hint=not context.get_group_id()),
+            f"连接：{connection[reply.connected]}",
             f"版本：{state.get('version') or '未知'}",
-            f"原生 Agent：{'已就绪' if state.get('native_ready') else '未就绪'}",
+            f"普通聊天：{labels[reply.chat]} · 共享 Agent 宿主：{labels[reply.agent]}",
         ]
-        if state.get("reason"):
-            lines.append(f"说明：{state['reason']}")
+        reason = reply.reason
+        if reply.reason_code in {"handoff", "restart"}:
+            if state.get("handoff_phase") != "waiting":
+                reason = state.get("restart_reason") or reason
+        elif reply.reason_code == "disconnected" or not reason:
+            reason = state.get("reason") or reason
+        if reason:
+            lines.append(f"说明：{reason}")
         return "\n".join(lines)
     current = await scene_binding(context, settings)
     if action in {"ls", "switch"}:

@@ -242,10 +242,13 @@ async def require_scene(context: RunContext, *, reset: bool = False) -> None:
         )
 
 
-def native_model_status(settings, binding: dict | None) -> str:
+def native_model_status(settings, binding: dict | None, *, show_route=False) -> str:
     """分别展示本次映射确认过的原生模型和 SDK 新会话默认设置。"""
     selected = (binding or {}).get("model")
-    if isinstance(selected, dict):
+    if settings.transport == "sdk" and isinstance(selected, dict):
+        # SDK 内部的 provider 是协议标识，不是实际请求线路。
+        selected = selected.get("model")
+    elif isinstance(selected, dict):
         selected = (
             "/".join(str(selected[k]) for k in ("provider", "model") if selected.get(k))
             if selected.get("model")
@@ -253,6 +256,17 @@ def native_model_status(settings, binding: dict | None) -> str:
         )
     text = f"当前原生会话模型（上次确认）：{selected or '尚未确认'}"
     if settings.transport == "sdk":
+        if show_route and binding and binding.get("sdk_route"):
+            from zhenxun.services.ai.run.dsh_sdk import sdk_route_provider
+
+            provider = sdk_route_provider(binding["sdk_route"])
+            if binding.get("sdk_route_submitted") or binding.get("accepted_input"):
+                label = "上次提交线路"
+            elif binding.get("inherited"):
+                label = "接入绑定线路"
+            else:
+                label = "会话绑定线路"
+            text += f"\n{label}：{provider or '无法匹配当前配置'}"
         default = settings.sdk_model or "取所选服务商首个启用的模型"
         text += f"\nSDK 新会话默认模型：{default}（不影响已有会话）。"
     return text
@@ -457,7 +471,7 @@ async def execute(bot, event, text: str) -> str:
             context, scene, {"on": True, "off": False}.get(argument)
         )
         return "本人在当前入口的共享 Agent：" + (
-            "开启。群回复可能引用其他超管或 WebUI 的共享上下文。"
+            "开启。此入口会与 WebUI 和其他已开启的超管共用对话上下文。"
             if personal
             else "关闭"
         )
@@ -510,7 +524,7 @@ async def execute(bot, event, text: str) -> str:
     )
     group, user = context.get_group_id(), context.get_user_id()
     setting = await AIChatGroup.get_setting(group) if group and not personal else None
-    from ._runner import dsh_settings, scene_binding
+    from ._runner import dsh_entry_status, dsh_settings, scene_binding
 
     runner = resolved["effective"]["runner"]
     key = (context.run.caller.platform, str(bot.self_id), user, scene)
@@ -531,8 +545,11 @@ async def execute(bot, event, text: str) -> str:
         active = session_id or no_session
         model_line = f"模型：{context.state['_configuration']['model']}"
         if remote:
-            mode = "agent" if personal else "chat"
-            model_line = f"DSH（{mode}）：" + native_model_status(remote, binding)
+            admin = not group and await PermissionUtils.check_superuser(context)
+            entry = await dsh_entry_status(context, persona, hint=admin)
+            model_line = (
+                entry + "\n" + native_model_status(remote, binding, show_route=admin)
+            )
             if binding and not binding.get("created"):
                 active += "（尚未在 DSH 端建立）"
         lines = [

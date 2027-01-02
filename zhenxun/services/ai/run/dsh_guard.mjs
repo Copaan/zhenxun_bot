@@ -327,16 +327,21 @@ export async function retryModelRequest(payload, run, lease, revision) {
   }
   const state = await budget('retry-check')
   if (state?.allowed !== true || !Number.isInteger(state.used) || !(state.used >= 0 && state.used < 4)) return undefined
-  const retry = state.used + 1
+  const budgetRetry = state.used + 1
   const hint = Number(failure.providerRetryAfterMs)
   const delayMs = Math.max(RETRY_DELAYS[state.used], Number.isFinite(hint) && hint > 0 ? hint : 0)
   if (!(delayMs < state.remainingMs)) return undefined
-  const retryId = randomUUID()
+  // SDK 按模型步骤校验重试链；跨步骤共享的整轮序号只用于预算授权。
+  if (!run.retryChain || run.retryChain.turn !== turn || run.retryChain.step !== step) {
+    run.retryChain = {turn, step, id:randomUUID(), count:0}
+  }
+  const retryId = run.retryChain.id
+  const retry = ++run.retryChain.count
   const safeFailure = {code:failure.code}
   if (Number.isInteger(status) && status >= 100 && status <= 599) safeFailure.status = status
   agent.session.append('llm/retry', {retryId,turn,step,provider,mode:'normal',policyKey:'zhenxun-run-budget',retry,maxRetries:4,delayMs,failure:safeFailure})
   await retryDelay(delayMs, signal)
-  if (run.uncertain || (await budget('retry-commit',retry))?.allowed !== true) return undefined
+  if (run.uncertain || (await budget('retry-commit',budgetRetry))?.allowed !== true) return undefined
   signal.throwIfAborted()
   agent.session.append('llm/retry-started', {retryId,turn,step,retry})
   return {kind:'retry'}

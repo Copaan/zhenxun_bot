@@ -1,6 +1,7 @@
 """桌面能力查询及只接受当前运行凭据的执行授权。"""
 
 import asyncio
+import shutil
 import time
 from typing import Literal
 
@@ -10,11 +11,11 @@ from pydantic import BaseModel, Field
 from zhenxun.services.ai.run.dsh import DshRuntime, DshSettings
 from zhenxun.services.ai.run.dsh_connection import DshConnection
 from zhenxun.services.ai.run.dsh_install import SdkInstallError, sdk_installer
+from zhenxun.services.ai.run.reply_status import connection_revision, inspect_reply
 from zhenxun.services.log import logger
 
 from ....base_model import Result
 from ....utils import authentication
-from ..reply_status import connection_revision, inspect_reply
 
 router = APIRouter()
 
@@ -42,6 +43,7 @@ async def sdk_install_status(check_update: bool = False) -> Result:
     except SdkInstallError as error:
         raise HTTPException(502, detail={"message": str(error)}) from error
     configured = dsh_settings().sdk_bin
+    status["path_available"] = shutil.which("dsh") is not None
     if sdk_installer.managed(configured):
         status["managed_reference"] = configured
     providers = [

@@ -144,6 +144,14 @@ def eligible_providers(providers=None):
     return [*official, *custom]
 
 
+def sdk_route_provider(route_id: str) -> str:
+    """只展示能与会话上次提交线路精确匹配的脱敏服务商名称。"""
+    for provider in eligible_providers():
+        if sdk_route_id(provider.name, provider.base_url) == route_id:
+            return _route_label(provider.name, provider.base_url, "")["provider"]
+    return ""
+
+
 def _route_label(provider, base, generation):
     """仅展示配置别名、主机名和绑定凭据的进程代次，不展示地址路径或密钥摘要。"""
     host = urlsplit(base).hostname or ""
@@ -378,8 +386,8 @@ class SdkClient:
         executable = sdk_installer.executable(settings.sdk_bin)
         if not executable or not Path(executable).expanduser().is_file():
             raise DshUnavailable(
-                "未找到 SDK 程序，请在「DSH 设置」中安装 SDK 或填写自定义程序路径"
-                "（不会自动退回桌面端）。"
+                "未找到所选 SDK 程序。请在「DSH 设置」中选择已安装的托管版，"
+                "或检查自定义路径和 Bot 的 PATH；尚未安装时请先安装。"
             )
         api_base = sdk_api_base(provider.base_url)
         route_id = sdk_route_id(provider.name, provider.base_url)
@@ -1169,7 +1177,8 @@ class SdkClient:
                 )
             if history == "unreadable":
                 raise DshUnavailable(
-                    "SDK 历史暂不可读，已保留原会话。请检查存档及 SDK 版本后重试。"
+                    "SDK 历史暂不可读（存档完整性检查失败），已保留原会话，未重放消息。"
+                    "请先备份并检查存档；可用 /switch 切换已有对话或 /new 新建对话。"
                 )
             if history not in (expected, "missing"):
                 raise DshUnavailable("SDK 未确认历史状态，已保留原绑定。")

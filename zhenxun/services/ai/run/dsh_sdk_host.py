@@ -22,7 +22,7 @@ import yaml
 
 LIMIT = 8 * 1024 * 1024
 SDK_API_BASE = "https://api.deepseek.com/anthropic"
-SDK_CONNECTION_REVISION = 32
+SDK_CONNECTION_REVISION = 33
 # 两次流式调用共享守卫的 90 秒预算，外层逐级留出回执时间。
 PROBE_CONTROL_TIMEOUT = 95
 VISION_ALIAS = "deepseek-v4-flash-vision-exp"
